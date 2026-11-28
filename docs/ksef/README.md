@@ -116,8 +116,11 @@ fallback is not XSD validation.
 
 ## Known limitations
 
-- `buildFa3Xml` covers domestic PLN VAT invoices only: no corrections, advances, margin, reverse charge, split
+- `buildFa3Xml` covers domestic PLN VAT invoices and their corrections (KOR: lines before with `StanPrzed`, lines
+  after, per-rate differences, reference to the original's KSeF number). No advances, margin, reverse charge, split
   payment flag (Adnotacje are fixed to "no"), foreign buyers, or other currencies.
+- A correction is sent only after the original is accepted by KSeF (`409 ksef_original_not_accepted`), because the
+  KOR must carry the original's KSeF number. Verified on TEST 2026-11-28: TEST-KOR accepted with status 200 and UPO.
 - The TEST UPO does not validate against the published `upo-v4-3.xsd`: `NazwaPodmiotuPrzyjmujacego` is
   "Ministerstwo Finansów - środowisko testowe (TE)" (XSD fixes "Ministerstwo Finansów") and the XSD has no slot
   for the enveloped `ds:Signature`. The parser does not depend on either. The UPO signature (MF Certum cert)

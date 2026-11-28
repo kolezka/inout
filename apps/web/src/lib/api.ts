@@ -102,4 +102,5 @@ const MESSAGES: Record<string, string> = {
   over_allocation: "Kwota przekracza pozostałą należność lub wolną część płatności.",
   invoice_frozen: "Wystawionej faktury nie można zmienić. Użyj korekty.",
   seller_not_configured: "Uzupełnij dane sprzedawcy w Ustawieniach.",
+  ksef_original_not_accepted: "Najpierw wyślij do KSeF fakturę korygowaną i poczekaj na jej przyjęcie.",
 };

@@ -11,6 +11,7 @@ const UPO_TEMPLATE = readFileSync(new URL("../../integrations/ksef/fixtures/upo-
 const FIXTURE_KSEF = "9134338650-20261128-7D28BC400001-AE";
 const FIXTURE_HASH = "XqlOOjkOYowZZJTmK5qGz9eZXjPa0tkHzlmRdW+LctM=";
 
+const fakeKsefNumber = (n: number) => `9134338650-20260601-${n.toString(16).toUpperCase().padStart(12, "0")}-AB`;
 const ke = (kind: any, message: string, status?: number) => new KsefError({ kind, operation: "fake", message, status });
 
 let ctx: TestCtx;
@@ -54,7 +55,7 @@ class FakeKsef implements KsefGateway {
     const mode = this.opts.sendMode ?? "ok";
     if (mode === "reject") throw ke("rejected", "Invalid XML", 400);
     if (mode === "timeout_before_accept") throw ke("timeout", "timeout");
-    const entry = { sessionRef: session.sessionRef, invoiceRef: `I-${++this.n}`, xml, hash, ksefNumber: `KSEF-${this.n}`, code: this.opts.statusCode ?? 200 };
+    const entry = { sessionRef: session.sessionRef, invoiceRef: `I-${++this.n}`, xml, hash, ksefNumber: fakeKsefNumber(this.n), code: this.opts.statusCode ?? 200 };
     if (this.received.some((r) => r.hash === hash && r.code === 200)) entry.code = 440;
     this.received.push(entry);
     if (mode === "timeout_after_accept") throw ke("timeout", "timeout");
@@ -107,14 +108,14 @@ describe("KSeF delivery", () => {
     await drain(gw);
     const d = await detail(id);
     expect(d.state).toBe("accepted");
-    expect(d.ksefNumber).toBe("KSEF-1");
+    expect(d.ksefNumber).toBe(fakeKsefNumber(1));
     expect(d.upoAvailable).toBe(true);
     const [sub] = await ctx.db`select xml, xml_sha256_b64 from ksef_submissions where invoice_id = ${id}`;
     expect(gw.received[0]!.xml).toBe(sub.xml);
     expect(gw.received[0]!.hash).toBe(sub.xml_sha256_b64);
     const upo = await c.get(`/api/v1/invoicing/invoices/${id}/ksef/upo`);
     expect(upo.status).toBe(200);
-    expect(String(upo.body)).toContain("KSEF-1");
+    expect(String(upo.body)).toContain(fakeKsefNumber(1));
   });
 
   test("repeated presses create one submission and one remote send", async () => {
@@ -233,7 +234,7 @@ describe("KSeF delivery", () => {
     expect((await detail(id)).state).toBe("needs_reconciliation");
   });
 
-  test("corrections are refused for KSeF with a clear reason", async () => {
+  test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {
     const id = await issuedInvoice();
     const k = await c.post(`/api/v1/invoicing/invoices/${id}/corrections`, {
       buyerId,
@@ -244,8 +245,25 @@ describe("KSeF delivery", () => {
       lines: [{ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }],
     });
     await c.post(`/api/v1/invoicing/invoices/${k.body.id}/issue`, {});
-    const r = await send(k.body.id);
-    expect(r.status).toBe(422);
-    expect(r.body.error.code).toBe("invoice_type_unsupported");
+    const early = await send(k.body.id);
+    expect(early.status).toBe(409);
+    expect(early.body.error.code).toBe("ksef_original_not_accepted");
+
+    const gw = new FakeKsef();
+    await send(id);
+    await drain(gw);
+    const orig = await detail(id);
+    expect(orig.state).toBe("accepted");
+
+    expect((await send(k.body.id)).status).toBe(202);
+    await drain(gw);
+    expect((await detail(k.body.id)).state).toBe("accepted");
+    const xml = gw.received.at(-1)!.xml;
+    expect(xml).toContain("<RodzajFaktury>KOR</RodzajFaktury><PrzyczynaKorekty>Rabat</PrzyczynaKorekty>");
+    expect(xml).toContain(`<NrKSeFFaKorygowanej>${orig.ksefNumber}</NrKSeFFaKorygowanej>`);
+    expect(xml).toContain("<P_13_1>-100.00</P_13_1><P_14_1>-23.00</P_14_1><P_15>-123.00</P_15>");
+    const { validateFa3 } = await import("../../integrations/ksef/validate.ts");
+    const v = await validateFa3(xml);
+    expect(v.errors).toEqual([]);
   });
 });

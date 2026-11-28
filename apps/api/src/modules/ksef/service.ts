@@ -8,8 +8,23 @@ import { isoDate } from "../invoices/service.ts";
 export const KSEF_QUEUE = "ksef";
 const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw" };
 
-export function fa3InputFromInvoice(inv: any): Fa3Input {
-  const t = inv.totals_snapshot as InvoiceTotals;
+const fa3Lines = (t: InvoiceTotals) =>
+  t.lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, netAmount: minorToDecimalString(l.netMinor), vatRate: RATE_MAP[l.vatRate]! }));
+
+/** Original invoice data a correction refers to. */
+export interface CorrectedRef {
+  number: string;
+  issueDate: string;
+  ksefNumber?: string;
+}
+
+export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Input {
+  // For a correction the snapshot holds { before, after, delta }: lines go out as before (StanPrzed) and after, totals as the delta.
+  const snap = inv.totals_snapshot;
+  const isKor = inv.kind === "correction";
+  if (isKor && !corrected) throw new Error("correction needs the corrected invoice reference");
+  const t = (isKor ? snap.after : snap) as InvoiceTotals;
+  const sums = (isKor ? snap.delta : snap) as { byRate: InvoiceTotals["byRate"]; grossMinor: number };
   const s = inv.seller_snapshot;
   const b = inv.buyer_snapshot;
   const issueDate = isoDate(inv.issue_date);
@@ -22,9 +37,20 @@ export function fa3InputFromInvoice(inv: any): Fa3Input {
     issuePlace: inv.place_of_issue || undefined,
     saleDate: saleDate !== issueDate ? saleDate : undefined,
     currency: "PLN",
-    lines: t.lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, netAmount: minorToDecimalString(l.netMinor), vatRate: RATE_MAP[l.vatRate]! })),
-    totals: t.byRate.map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: RATE_MAP[r.vatRate] === "0 KR" || r.vatRate === "zw" ? undefined : minorToDecimalString(r.vatMinor) })),
-    grossTotal: minorToDecimalString(t.grossMinor),
+    lines: fa3Lines(t),
+    totals: sums.byRate
+      .filter((r) => !isKor || r.netMinor !== 0 || r.vatMinor !== 0)
+      .map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: RATE_MAP[r.vatRate] === "0 KR" || r.vatRate === "zw" ? undefined : minorToDecimalString(r.vatMinor) })),
+    grossTotal: minorToDecimalString(sums.grossMinor),
+    correction: isKor
+      ? {
+          reason: inv.correction_reason,
+          originalNumber: corrected!.number,
+          originalIssueDate: corrected!.issueDate,
+          originalKsefNumber: corrected!.ksefNumber,
+          linesBefore: fa3Lines(snap.before as InvoiceTotals),
+        }
+      : undefined,
     createdAt: new Date(inv.issued_at),
     systemInfo: "InOut",
     payment: {
@@ -43,13 +69,21 @@ export async function enqueueKsef(db: Db, invoiceId: string) {
     const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
-    if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "Sending corrections (KOR) to KSeF is not implemented yet; the correction is issued in the app only", 422);
+    let corrected: CorrectedRef | undefined;
+    if (inv.kind === "correction") {
+      // A KOR must reference the original's KSeF number, so the original has to be accepted first.
+      const [orig] = await tx`
+        select i.number, i.issue_date, k.state, k.ksef_number from invoices i
+        left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
+      if (orig.state !== "accepted") throw fail("ksef_original_not_accepted", "Send the original invoice to KSeF and wait for acceptance before sending its correction", 409);
+      corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
+    }
     if (inv.environment === "prod" && process.env.KSEF_ALLOW_PRODUCTION !== "true") throw fail("forbidden", "Production KSeF delivery is disabled", 403);
     const seller = inv.seller_snapshot;
     if (seller.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
     let xml: string;
     try {
-      xml = buildFa3Xml(fa3InputFromInvoice(inv));
+      xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
     } catch (e: any) {
       throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
     }

@@ -286,3 +286,44 @@ describe("production guard", () => {
   });
 });
 
+
+describe("FA(3) correction (KOR)", () => {
+  // Original 2×100 @23%; correction lowers quantity to 1 → difference −100.00 net, −23.00 VAT.
+  const korInput = (ksef?: string): Fa3Input => ({
+    ...baseInput(),
+    invoiceNumber: "SYN-KOR/1",
+    lines: [{ name: "Usluga testowa", unit: "szt.", quantity: "1", unitNetPrice: "100.00", netAmount: "100.00", vatRate: "23" }],
+    totals: [{ vatRate: "23", net: "-100.00", vat: "-23.00" }],
+    grossTotal: "-123.00",
+    correction: {
+      reason: "Zmiana ilosci",
+      originalNumber: "SYN/1",
+      originalIssueDate: "2026-11-28",
+      originalKsefNumber: ksef,
+      linesBefore: baseInput().lines,
+    },
+  });
+
+  test("before lines carry StanPrzed and totals are the difference", () => {
+    const xml = buildFa3Xml(korInput("9256116092-20261128-7D963C400000-4E"));
+    expect(xml).toContain("<P_13_1>-100.00</P_13_1><P_14_1>-23.00</P_14_1><P_15>-123.00</P_15>");
+    expect(xml).toContain("<RodzajFaktury>KOR</RodzajFaktury><PrzyczynaKorekty>Zmiana ilosci</PrzyczynaKorekty>");
+    expect(xml).toContain("<NrKSeF>1</NrKSeF><NrKSeFFaKorygowanej>9256116092-20261128-7D963C400000-4E</NrKSeFFaKorygowanej>");
+    expect(xml).toContain("<P_11>200.00</P_11><P_12>23</P_12><StanPrzed>1</StanPrzed></FaWiersz>");
+    expect(xml.match(/<StanPrzed>/g)?.length).toBe(1);
+    expect(buildFa3Xml(korInput())).toContain("<NrKSeFN>1</NrKSeFN>");
+  });
+
+  test("difference totals must match after minus before", () => {
+    expect(() => buildFa3Xml({ ...korInput(), totals: [{ vatRate: "23", net: "100.00", vat: "23.00" }], grossTotal: "123.00" })).toThrow(/does not match lines/);
+    expect(() => buildFa3Xml({ ...korInput(), correction: { ...korInput().correction!, originalKsefNumber: "bad" } })).toThrow(/originalKsefNumber/);
+  });
+
+  test.skipIf(!findXmllint())("validates against the FA(3) XSD", async () => {
+    for (const k of ["9256116092-20261128-7D963C400000-4E", undefined]) {
+      const r = await validateFa3(buildFa3Xml(korInput(k)));
+      expect(r.errors).toEqual([]);
+      expect(r.valid).toBe(true);
+    }
+  });
+});

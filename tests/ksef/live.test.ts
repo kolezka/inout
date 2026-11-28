@@ -44,16 +44,20 @@ describe.skipIf(!live)("KSeF TEST live", () => {
       expect((await c.post(`/api/v1/invoicing/invoices/${inv.id}/ksef`, {})).status).toBe(202);
 
       const gw = createGateway(createKsefClient({ environment: "test" }), creds);
-      const deadline = Date.now() + 240_000;
-      let k: any;
-      while (Date.now() < deadline) {
-        await ctx.db`update jobs set run_at = now() where state = 'pending'`;
-        await runOnce(ctx.db, gw, "live");
-        k = (await c.get(`/api/v1/invoicing/invoices/${inv.id}/ksef`)).body;
-        if (k.upoAvailable || k.state === "rejected" || k.job?.state === "held") break;
-        await Bun.sleep(2000);
-      }
-      console.log(JSON.stringify({ invoice: inv.number, state: k.state, ksefNumber: k.ksefNumber, statusCode: k.statusCode, upo: k.upoAvailable, xmlSha256: k.xmlSha256, lastError: k.lastError }));
+      const deliver = async (invoiceId: string, number: string) => {
+        const deadline = Date.now() + 240_000;
+        let k: any;
+        while (Date.now() < deadline) {
+          await ctx.db`update jobs set run_at = now() where state = 'pending'`;
+          await runOnce(ctx.db, gw, "live");
+          k = (await c.get(`/api/v1/invoicing/invoices/${invoiceId}/ksef`)).body;
+          if (k.upoAvailable || k.state === "rejected" || k.job?.state === "held") break;
+          await Bun.sleep(2000);
+        }
+        console.log(JSON.stringify({ invoice: number, state: k.state, ksefNumber: k.ksefNumber, statusCode: k.statusCode, statusDescription: k.statusDescription, upo: k.upoAvailable, xmlSha256: k.xmlSha256, lastError: k.lastError }));
+        return k;
+      };
+      const k = await deliver(inv.id, inv.number);
       expect(k.state).toBe("accepted");
       expect(k.ksefNumber).toMatch(/^\d{10}-\d{8}-[0-9A-F]{12}-[0-9A-F]{2}$/);
       const upo = await c.get(`/api/v1/invoicing/invoices/${inv.id}/ksef/upo`);
@@ -61,7 +65,29 @@ describe.skipIf(!live)("KSeF TEST live", () => {
       expect(doc.ksefNumber).toBe(k.ksefNumber);
       expect(doc.invoiceHash).toBe(k.xmlSha256);
       expect(doc.invoiceNumber).toBe(inv.number);
+
+      // Correction 2 → 1 unit: KSeF itself checks it against the accepted original (number and KSeF number).
+      const kd = await c.post(`/api/v1/invoicing/invoices/${inv.id}/corrections`, {
+        buyerId: buyer,
+        issueDate: today,
+        saleDate: today,
+        dueDate: today,
+        correctionReason: "Zmiana ilości (dane syntetyczne)",
+        lines: [{ name: "Usługa testowa (dane syntetyczne)", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }],
+      });
+      await ctx.db`insert into numbering_counters (series_id, period, last_value)
+        select id, ${today.slice(0, 4)}, ${start} from numbering_series where code = 'KOR-TEST'`;
+      const kor = (await c.post(`/api/v1/invoicing/invoices/${kd.body.id}/issue`, {})).body.invoice;
+      expect(kor.number).toBe(`TEST-KOR/${start + 1}/${today.slice(0, 4)}`);
+      expect((await c.post(`/api/v1/invoicing/invoices/${kor.id}/ksef`, {})).status).toBe(202);
+      const kk = await deliver(kor.id, kor.number);
+      expect(kk.state).toBe("accepted");
+      const [sent] = await ctx.db`select xml from ksef_submissions where invoice_id = ${kor.id}`;
+      expect(sent.xml).toContain(`<NrKSeFFaKorygowanej>${k.ksefNumber}</NrKSeFFaKorygowanej>`);
+      const korDoc = parseUpo(String((await c.get(`/api/v1/invoicing/invoices/${kor.id}/ksef/upo`)).body)).documents[0]!;
+      expect(korDoc.ksefNumber).toBe(kk.ksefNumber);
+      expect(korDoc.invoiceHash).toBe(kk.xmlSha256);
     },
-    300_000,
+    600_000,
   );
 });

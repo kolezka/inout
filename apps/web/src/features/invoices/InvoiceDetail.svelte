@@ -14,7 +14,7 @@
     error = "";
     try {
       inv = await get(`/invoicing/invoices/${id}`);
-      ksef = inv.status === "issued" && inv.kind === "vat" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
+      ksef = inv.status === "issued" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
     } catch (e) {
       error = errorText(e);
     }

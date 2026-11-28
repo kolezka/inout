@@ -16,6 +16,7 @@ export const ERROR_CODES = [
   "idempotency_conflict",
   "invoice_frozen",
   "invoice_type_unsupported",
+  "ksef_original_not_accepted",
   "over_allocation",
   "linked_to_invoice",
   "ai_disabled",

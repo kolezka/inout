@@ -1,5 +1,5 @@
 // FA(3) invoice XML builder (schema http://crd.gov.pl/wzor/2025/06/25/13775/, KodFormularza "FA (3)" 1-0E).
-// Scope: domestic VAT invoice (RodzajFaktury VAT), PLN, no corrections/advances/margin schemes.
+// Scope: domestic VAT invoice (RodzajFaktury VAT) and its correction (KOR, before/after lines), PLN, no advances/margin schemes.
 // The caller computes all amounts; this module only checks formats and that per-rate totals add up.
 export { sha256Base64 } from "./crypto.ts";
 
@@ -69,12 +69,25 @@ export interface Fa3Input {
   createdAt?: Date;
   systemInfo?: string;
   payment?: { dueDate?: string; form?: "1" | "2" | "3" | "4" | "5" | "6" | "7"; bankAccount?: string };
+  /** Present for a KOR invoice. `lines` then hold the state after correction and `totals`/`grossTotal` the differences. */
+  correction?: Fa3Correction;
+}
+
+export interface Fa3Correction {
+  reason: string;
+  originalNumber: string;
+  originalIssueDate: string;
+  /** KSeF number of the corrected invoice; omit when it was issued outside KSeF (NrKSeFN). */
+  originalKsefNumber?: string;
+  /** Lines of the corrected invoice as they stood before this correction (emitted with StanPrzed=1). */
+  linesBefore: Fa3Line[];
 }
 
 const AMOUNT = /^-?\d{1,16}(\.\d{1,2})?$/;
 const QTY = /^-?\d{1,16}(\.\d{1,6})?$/;
 const PRICE = /^-?\d{1,16}(\.\d{1,8})?$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const KSEF_NUMBER = /^\d{10}-\d{8}-[0-9A-F]{12}-[0-9A-F]{2}$/;
 
 function xmlText(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -118,16 +131,28 @@ export function buildFa3Xml(inv: Fa3Input): string {
   check(!inv.saleDate || DATE.test(inv.saleDate), "saleDate format");
   check(inv.invoiceNumber.length > 0 && inv.invoiceNumber.length <= 256, "invoiceNumber length");
   check(inv.lines.length > 0, "at least one line");
-
-  // Per-rate totals must match the line nets, and P_15 must equal net + VAT.
-  const lineNet = new Map<string, bigint>();
-  for (const l of inv.lines) {
-    check(QTY.test(l.quantity), `quantity "${l.quantity}"`);
-    check(PRICE.test(l.unitNetPrice), `unitNetPrice "${l.unitNetPrice}"`);
-    const f = RATE_FIELDS[l.vatRate];
-    check(!!f, `unsupported rate ${l.vatRate}`);
-    lineNet.set(f.net, (lineNet.get(f.net) ?? 0n) + toCents(l.netAmount));
+  const kor = inv.correction;
+  if (kor) {
+    check(kor.reason.length > 0 && kor.reason.length <= 256, "correction reason length");
+    check(DATE.test(kor.originalIssueDate), "originalIssueDate format");
+    check(kor.originalNumber.length > 0 && kor.originalNumber.length <= 256, "originalNumber length");
+    check(!kor.originalKsefNumber || KSEF_NUMBER.test(kor.originalKsefNumber), "originalKsefNumber format");
+    check(kor.linesBefore.length > 0, "correction needs the lines before");
   }
+
+  // Per-rate totals must match the line nets (after minus before for a correction), and P_15 must equal net + VAT.
+  const lineNet = new Map<string, bigint>();
+  const addLines = (ls: Fa3Line[], sign: bigint) => {
+    for (const l of ls) {
+      check(QTY.test(l.quantity), `quantity "${l.quantity}"`);
+      check(PRICE.test(l.unitNetPrice), `unitNetPrice "${l.unitNetPrice}"`);
+      const f = RATE_FIELDS[l.vatRate];
+      check(!!f, `unsupported rate ${l.vatRate}`);
+      lineNet.set(f.net, (lineNet.get(f.net) ?? 0n) + sign * toCents(l.netAmount));
+    }
+  };
+  addLines(inv.lines, 1n);
+  if (kor) addLines(kor.linesBefore, -1n);
   const summary = new Map<string, string>();
   let gross = 0n;
   for (const t of inv.totals) {
@@ -150,14 +175,24 @@ export function buildFa3Xml(inv: Fa3Input): string {
   const sums = SUMMARY_ORDER.filter((k) => summary.has(k))
     .map((k) => `<${k}>${summary.get(k)}</${k}>`)
     .join("");
-  const lines = inv.lines
+  const allLines = [...(kor?.linesBefore.map((l) => ({ l, before: true })) ?? []), ...inv.lines.map((l) => ({ l, before: false }))];
+  const lines = allLines
     .map(
-      (l, i) =>
+      ({ l, before }, i) =>
         `<FaWiersz><NrWierszaFa>${i + 1}</NrWierszaFa><P_7>${xmlText(l.name)}</P_7>` +
         (l.unit ? `<P_8A>${xmlText(l.unit)}</P_8A>` : "") +
-        `<P_8B>${l.quantity}</P_8B><P_9A>${l.unitNetPrice}</P_9A><P_11>${l.netAmount}</P_11><P_12>${l.vatRate}</P_12></FaWiersz>`,
+        `<P_8B>${l.quantity}</P_8B><P_9A>${l.unitNetPrice}</P_9A><P_11>${l.netAmount}</P_11><P_12>${l.vatRate}</P_12>` +
+        (before ? `<StanPrzed>1</StanPrzed>` : "") +
+        `</FaWiersz>`,
     )
     .join("");
+  const korXml = kor
+    ? `<RodzajFaktury>KOR</RodzajFaktury><PrzyczynaKorekty>${xmlText(kor.reason)}</PrzyczynaKorekty>` +
+      `<DaneFaKorygowanej><DataWystFaKorygowanej>${kor.originalIssueDate}</DataWystFaKorygowanej>` +
+      `<NrFaKorygowanej>${xmlText(kor.originalNumber)}</NrFaKorygowanej>` +
+      (kor.originalKsefNumber ? `<NrKSeF>1</NrKSeF><NrKSeFFaKorygowanej>${kor.originalKsefNumber}</NrKSeFFaKorygowanej>` : `<NrKSeFN>1</NrKSeFN>`) +
+      `</DaneFaKorygowanej>`
+    : `<RodzajFaktury>VAT</RodzajFaktury>`;
   const pay = inv.payment;
   const payment = pay
     ? `<Platnosc>` +
@@ -186,7 +221,7 @@ export function buildFa3Xml(inv: Fa3Input): string {
     `<Adnotacje><P_16>2</P_16><P_17>2</P_17><P_18>2</P_18><P_18A>2</P_18A>` +
     `<Zwolnienie><P_19N>1</P_19N></Zwolnienie><NoweSrodkiTransportu><P_22N>1</P_22N></NoweSrodkiTransportu>` +
     `<P_23>2</P_23><PMarzy><P_PMarzyN>1</P_PMarzyN></PMarzy></Adnotacje>` +
-    `<RodzajFaktury>VAT</RodzajFaktury>` +
+    korXml +
     lines +
     payment +
     `</Fa></Faktura>`
