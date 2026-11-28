@@ -1,3 +1,4 @@
+import { operationalSignals } from "./signals.ts";
 import { Hono } from "hono";
 import { secureHeaders } from "hono/secure-headers";
 import { join, normalize } from "node:path";
@@ -62,6 +63,12 @@ export function createApp(deps: Deps) {
     const r = await schemaReady(deps.db, EXPECTED_MIGRATIONS);
     const ok = r.db && r.schema;
     return c.json({ status: ok ? "ready" : "not_ready", ...r }, ok ? 200 : 503);
+  });
+
+  // For an uptime monitor: 503 when backups are stale or KSeF delivery is stuck. Counts only.
+  app.get("/health/signals", async (c) => {
+    const s = await operationalSignals(deps.db, deps.config.now?.() ?? new Date());
+    return c.json(s, s.ok ? 200 : 503);
   });
 
   const api = new Hono<Env>();

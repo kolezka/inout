@@ -59,3 +59,15 @@ Migrations are append-only. Editing an applied migration makes `migrate` fail on
 - Lost password: `docker compose run --rm app bun run scripts/owner.ts reset-password` (revokes all sessions).
 - Lost phone: **Ustawienia → Skróty iOS → Odwołaj**, or `owner.ts revoke-devices`.
 - KSeF submission in `needs_reconciliation`: check the invoice in the KSeF portal, then use the operator action (`retry_reconcile` if it is there, `mark_rejected_resend` if it is not). The app never resends on its own after an ambiguous failure.
+
+## Monitoring
+
+Point an uptime monitor at `https://<host>/health/signals`. It returns 503 with a `problems` list when:
+
+- `backup_stale`: no backup in the last 36 hours (or none ever),
+- `jobs_delayed`: a KSeF job has waited more than 15 minutes,
+- `jobs_stuck`: a worker holds a job lock for more than 5 minutes (worker down or hung),
+- `jobs_held` / `jobs_failed`: a job stopped for operator action,
+- `ksef_needs_reconciliation`: a submission needs a manual decision (see Recovery).
+
+The response has counts and ages only, no amounts or identifiers. `/health/ready` stays the container readiness check.
