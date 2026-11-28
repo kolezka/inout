@@ -1,0 +1,13 @@
+node_modules
+dist
+.data
+.env
+.env.*
+.design
+.git
+.worktrees
+backups
+ops/secrets
+**/*.pem
+**/*.key
+tests

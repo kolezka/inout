@@ -9,3 +9,4 @@ dist/
 backups/
 coverage/
 /tmp/
+ops/secrets/
