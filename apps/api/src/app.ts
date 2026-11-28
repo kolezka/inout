@@ -1,6 +1,7 @@
 import { operationalSignals } from "./signals.ts";
 import { Hono } from "hono";
 import { secureHeaders } from "hono/secure-headers";
+import { bodyLimit } from "hono/body-limit";
 import { join, normalize } from "node:path";
 import type { Deps, Env } from "./context.ts";
 import { schemaReady } from "./db.ts";
@@ -21,8 +22,6 @@ export function createApp(deps: Deps) {
 
   app.use("*", async (c, next) => {
     c.set("deps", deps);
-    const len = Number(c.req.header("content-length") ?? 0);
-    if (len > MAX_BODY) return c.json({ error: { code: "validation_failed", message: "Body too large" } }, 413);
     const started = performance.now();
     await next();
     // Method, route and status only. No bodies, query strings or headers.
@@ -31,9 +30,14 @@ export function createApp(deps: Deps) {
     }
   });
 
+  // Enforced on the stream too, so a chunked body without Content-Length cannot bypass it.
+  app.use("*", bodyLimit({ maxSize: MAX_BODY, onError: (c) => c.json({ error: { code: "validation_failed", message: "Body too large" } }, 413) }));
+
   app.use(
     "*",
     secureHeaders({
+      // Invoice preview and document set a stricter-but-different CSP of their own.
+      overwrite: false,
       contentSecurityPolicy: {
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
@@ -85,7 +89,13 @@ export function createApp(deps: Deps) {
   if (deps.config.staticDir) {
     const root = deps.config.staticDir;
     app.get("*", async (c) => {
-      const rel = normalize(decodeURIComponent(c.req.path)).replace(/^(\.\.[/\\])+/, "");
+      let path: string;
+      try {
+        path = decodeURIComponent(c.req.path);
+      } catch {
+        return c.text("Bad request", 400);
+      }
+      const rel = normalize(path).replace(/^(\.\.[/\\])+/, "");
       const candidate = join(root, rel);
       if (candidate.startsWith(root) && rel !== "/" && (await Bun.file(candidate).exists())) {
         const immutable = /\.[0-9a-z]{8}\.(js|css)$/.test(candidate);

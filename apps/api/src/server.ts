@@ -20,6 +20,7 @@ const app = createApp({ db, config });
 const server = Bun.serve({
   port: config.port,
   hostname: process.env.HOST ?? "0.0.0.0",
+  maxRequestBodySize: 1024 * 1024,
   fetch: (req, srv) => app.fetch(req, srv),
 });
 log("info", "listening", { event: "start", port: server.port, ai: !!config.ai, ksef: config.ksefEnvironment });

@@ -62,6 +62,10 @@ Migrations are append-only. Editing an applied migration makes `migrate` fail on
 
 ## Monitoring
 
+With `TRUST_PROXY=true` the app takes the client address from the last `X-Forwarded-For` entry, so the reverse proxy
+must append the peer address (Caddy and nginx `$proxy_add_x_forwarded_for` do). `/health/signals` is public and shows
+only counts and ages; block it at the proxy if that is too much.
+
 Point an uptime monitor at `https://<host>/health/signals`. It returns 503 with a `problems` list when:
 
 - `backup_stale`: no backup in the last 36 hours (or none ever),

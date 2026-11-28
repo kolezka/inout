@@ -36,6 +36,25 @@ export async function buildContext(db: Db, month: string): Promise<InsightsReque
   return { question: "why_spending_changed", month, previousMonth: prev, currency: "PLN", hasPreviousData: b.count > 0, metrics };
 }
 
+// Seeded codes are generic. Owner-made codes can carry names (e.g. "rent_jan_kowalski"), so they leave as opaque aliases.
+const BUILTIN_CODES = new Set(["food", "transport", "housing", "utilities", "health", "shopping", "entertainment", "business_costs", "other_expense", "salary", "sales", "other_income"]);
+
+/** The request as the provider sees it, plus the map from its metric ids back to local ones. */
+export function providerView(ctx: InsightsRequest): { request: InsightsRequest; toLocal: Map<string, string> } {
+  const alias = new Map<string, string>();
+  for (const code of [...new Set(ctx.metrics.map((m) => m.categoryCode).filter((c): c is string => !!c && !BUILTIN_CODES.has(c)))].sort()) {
+    alias.set(code, `custom_${alias.size + 1}`);
+  }
+  const toLocal = new Map<string, string>();
+  const metrics = ctx.metrics.map((m) => {
+    const code = m.categoryCode && alias.has(m.categoryCode) ? alias.get(m.categoryCode)! : m.categoryCode;
+    const id = m.kind === "category" ? `${m.direction}.${code ?? "uncategorized"}` : m.id;
+    toLocal.set(id, m.id);
+    return { ...m, id, categoryCode: code };
+  });
+  return { request: { ...ctx, metrics }, toLocal };
+}
+
 /** Keep only observations that reference supplied metric ids; strip any digits the model invented. */
 export function sanitizeResponse(req: InsightsRequest, res: InsightsResponse): InsightsResponse {
   const ids = new Set(req.metrics.map((m) => m.id));
@@ -71,20 +90,27 @@ export function insightsRoutes() {
     if (!ctx.hasPreviousData && ctx.metrics.every((m) => m.currentMinor === 0)) {
       return c.json({ status: "no_data", context: ctx, explanation: null });
     }
-    const [{ n }] = await deps.db`select count(*)::int as n from ai_requests where at > date_trunc('month', now()) and outcome <> 'limited'`;
-    const reqHash = createHash("sha256").update(JSON.stringify(ctx)).digest("hex");
-    if (n >= ai.monthlyLimit) {
-      await deps.db`insert into ai_requests (month, provider, outcome, request_sha256) values (${o.month}, ${ai.provider.name}, 'limited', ${reqHash})`;
-      return c.json({ status: "limited", context: ctx, explanation: null });
-    }
+    const { request, toLocal } = providerView(ctx);
+    const reqHash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+    // Reserve a slot under a lock before calling out, so parallel calls cannot overshoot the monthly limit.
+    const slot = await deps.db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtext('ai_requests'))`;
+      const [{ n }] = await tx`select count(*)::int as n from ai_requests where at > date_trunc('month', now()) and outcome <> 'limited'`;
+      const outcome = n >= ai.monthlyLimit ? "limited" : "pending";
+      const [row] = await tx`insert into ai_requests (month, provider, outcome, request_sha256) values (${o.month}, ${ai.provider.name}, ${outcome}, ${reqHash}) returning id`;
+      return { id: row.id, limited: outcome === "limited" };
+    });
+    if (slot.limited) return c.json({ status: "limited", context: ctx, explanation: null });
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), ai.timeoutMs);
     try {
-      const raw = await ai.provider.explain(ctx, ac.signal);
-      await deps.db`insert into ai_requests (month, provider, outcome, request_sha256) values (${o.month}, ${ai.provider.name}, 'ok', ${reqHash})`;
-      return c.json({ status: "ok", context: ctx, explanation: sanitizeResponse(ctx, raw) });
+      const raw = await ai.provider.explain(request, ac.signal);
+      await deps.db`update ai_requests set outcome = 'ok' where id = ${slot.id}`;
+      const clean = sanitizeResponse(request, raw);
+      const explanation = { ...clean, observations: clean.observations.map((x) => ({ ...x, metricId: toLocal.get(x.metricId)! })) };
+      return c.json({ status: "ok", context: ctx, explanation });
     } catch {
-      await deps.db`insert into ai_requests (month, provider, outcome, request_sha256) values (${o.month}, ${ai.provider.name}, 'error', ${reqHash})`;
+      await deps.db`update ai_requests set outcome = 'error' where id = ${slot.id}`;
       return c.json({ status: "unavailable", context: ctx, explanation: null });
     } finally {
       clearTimeout(timer);

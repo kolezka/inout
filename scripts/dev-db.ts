@@ -26,6 +26,18 @@ export async function startDevPg(opts: { dir: string; port: number; password: st
   const initialised = await Bun.file(join(opts.dir, "PG_VERSION")).exists();
   if (!initialised) await pg.initialise();
   await pg.start();
+  // start() can resolve before the server accepts TCP connections; wait so callers never race it.
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    try {
+      const sock = await Bun.connect({ hostname: "127.0.0.1", port: opts.port, socket: { data() {} } });
+      sock.end();
+      break;
+    } catch (e) {
+      if (Date.now() > deadline) throw new Error(`embedded postgres on port ${opts.port} did not accept connections: ${(e as Error).message}`);
+      await Bun.sleep(100);
+    }
+  }
   return {
     port: opts.port,
     url: (db) => `postgres://inout:${encodeURIComponent(opts.password)}@127.0.0.1:${opts.port}/${db}`,

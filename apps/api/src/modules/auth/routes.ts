@@ -7,7 +7,9 @@ import { dummyVerify, hashToken, newToken, verifyPassword } from "./tokens.ts";
 export const SESSION_COOKIE = "inout_session";
 const FAIL_WINDOW_MIN = 15;
 const MAX_FAILS_PER_CLIENT = 5;
-const MAX_FAILS_GLOBAL = 30;
+// Past this many failures from everyone, logins slow down instead of locking the owner out.
+const SLOW_FAILS_GLOBAL = 30;
+const SLOW_DELAY_MS = 1000;
 
 function secure(deps: Deps) {
   return deps.config.publicOrigin.startsWith("https://");
@@ -22,10 +24,15 @@ export function clientKey(c: Context<Env>): string {
   const deps = c.get("deps");
   if (deps.config.trustProxy) {
     const xff = c.req.header("x-forwarded-for");
-    if (xff) return xff.split(",")[0]!.trim();
+    if (xff) return clientKeyFromForwarded(xff);
   }
   const info = (c.env as any)?.requestIP?.(c.req.raw);
   return info?.address ?? "local";
+}
+
+/** The trusted proxy appends the peer address last; earlier entries are client-controlled. */
+export function clientKeyFromForwarded(xff: string): string {
+  return xff.split(",").at(-1)!.trim();
 }
 
 /** Cookie-authenticated owner session. Mutations also require a same-origin Origin header. */
@@ -63,18 +70,24 @@ export function authRoutes() {
     const username = str(body, "username", { max: 100 })!;
     const password = str(body, "password", { max: 256 })!;
     const key = clientKey(c);
-    const [counts] = await deps.db`
-      select
-        count(*) filter (where client_key = ${key})::int as client_fails,
-        count(*)::int as global_fails
-      from login_attempts
-      where not succeeded and at > now() - make_interval(mins => ${FAIL_WINDOW_MIN})`;
-    if (counts.client_fails >= MAX_FAILS_PER_CLIENT || counts.global_fails >= MAX_FAILS_GLOBAL) {
-      throw fail("rate_limited", "Too many failed logins, try again later", 429);
-    }
+    // Count and record the attempt under a per-client lock, so parallel requests cannot all pass the check.
+    const attempt = await deps.db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtext(${"login:" + key}))`;
+      const [counts] = await tx`
+        select
+          count(*) filter (where client_key = ${key})::int as client_fails,
+          count(*)::int as global_fails
+        from login_attempts
+        where not succeeded and at > now() - make_interval(mins => ${FAIL_WINDOW_MIN})`;
+      if (counts.client_fails >= MAX_FAILS_PER_CLIENT) return null;
+      const [row] = await tx`insert into login_attempts (client_key, succeeded) values (${key}, false) returning id`;
+      return { id: row.id, slow: counts.global_fails >= SLOW_FAILS_GLOBAL };
+    });
+    if (!attempt) throw fail("rate_limited", "Too many failed logins, try again later", 429);
+    if (attempt.slow) await Bun.sleep(SLOW_DELAY_MS);
     const [owner] = await deps.db`select username, password_hash from owner where id = 1`;
     const ok = owner && owner.username === username ? await verifyPassword(password, owner.password_hash) : await dummyVerify(password);
-    await deps.db`insert into login_attempts (client_key, succeeded) values (${key}, ${ok})`;
+    if (ok) await deps.db`update login_attempts set succeeded = true where id = ${attempt.id}`;
     if (!ok) throw fail("invalid_credentials", "Invalid username or password", 401);
 
     const token = newToken("ses");
