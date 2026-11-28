@@ -75,8 +75,15 @@ if (import.meta.main) {
     console.error("DATABASE_URL and KSEF_SECRETS_DIR are required");
     process.exit(2);
   }
+  let creds: KsefCredentials;
+  try {
+    creds = loadCredentials(dir);
+  } catch (e) {
+    console.error(`KSeF credentials missing in ${dir} (need nip, seal-cert.pem, seal-key.pem): ${(e as Error).message}`);
+    process.exit(2);
+  }
   const db = createDb(url, { max: 2 });
-  const gw = createGateway(createKsefClient({ environment: env, allowProduction }), loadCredentials(dir));
+  const gw = createGateway(createKsefClient({ environment: env, allowProduction }), creds);
   const id = `ksef-${process.pid}`;
   let stop = false;
   process.on("SIGTERM", () => (stop = true));
