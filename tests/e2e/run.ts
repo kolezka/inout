@@ -155,6 +155,35 @@ try {
     await page.screenshot(join(ART, "desktop-after-invoice.png"));
   });
 
+  await step("labels, empty state, validation and offline failure", async () => {
+    // Every visible form control has an accessible name; icon buttons have aria-label.
+    await page.click(".sidebar button", "Miesiąc");
+    await page.click("[data-testid=add]");
+    const unnamed = await page.eval<string[]>(`[...document.querySelectorAll('input, select, textarea, button')]
+      .filter(e => e.offsetParent !== null)
+      .filter(e => !(e.labels?.length || e.getAttribute('aria-label') || (e.textContent || '').trim()))
+      .map(e => e.outerHTML.slice(0, 60))`);
+    if (unnamed.length) throw new Error(`controls without a label: ${unnamed.join(" | ")}`);
+    // Three decimals are refused in the browser with a readable message, nothing is sent.
+    await page.fill("[data-testid=amount]", "12,345");
+    await page.click("[data-testid=save]");
+    await page.waitFor("document.querySelector('.sheet [role=alert]')?.textContent.includes('12,34')");
+    // Server unreachable: the sheet stays open with an error and no entry is added.
+    await page.send("Network.enable");
+    await page.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await page.fill("[data-testid=amount]", "5,00");
+    await page.fill("[data-testid=description]", "Offline e2e");
+    await page.click("[data-testid=save]");
+    await page.waitFor("!!document.querySelector('.sheet [role=alert]') && !document.querySelector('.sheet [role=alert]').textContent.includes('12,34')");
+    await page.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await page.reload();
+    await page.waitFor("!!document.querySelector('[data-testid=txns]')");
+    if ((await page.text("[data-testid=txns]")).includes("Offline e2e")) throw new Error("offline entry was stored");
+    // Empty month shows a clear empty state instead of zeros only.
+    await page.click("button[aria-label='Następny miesiąc']");
+    await page.waitFor("document.body.textContent.includes('Brak wpisów w tym miesiącu.')");
+  });
+
   await step("no uncaught browser errors", async () => {
     const errs = page.consoleErrors.filter((e) => !/401|Unauthorized/.test(e));
     if (errs.length) throw new Error(errs.join(" | "));
