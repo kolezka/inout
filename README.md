@@ -44,6 +44,7 @@ bun run check:web        # Svelte compile without warnings
 bun test                 # acceptance tests; each file gets a throwaway database
 bun run test:e2e         # 390px phone and desktop in headless Chromium
 PG_BIN_DIR=... bun run tests/ops/image-layout.ts   # runs the production image tree without Docker
+PG_BIN_DIR=... KSEF_SECRETS_DIR=... bun run tests/ops/stack-smoke.ts   # fresh deploy walk-through with real processes
 ```
 
 Opt-in: `KSEF_LIVE=1 KSEF_SECRETS_DIR=<dir> bun test tests/ksef/live.test.ts` sends one synthetic invoice to KSeF TEST.
