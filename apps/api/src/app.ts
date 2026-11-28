@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { secureHeaders } from "hono/secure-headers";
 import { join, normalize } from "node:path";
 import type { Deps, Env } from "./context.ts";
-import { dbReady } from "./db.ts";
+import { schemaReady } from "./db.ts";
+import { readdirSync } from "node:fs";
 import { ApiError } from "../../../packages/contracts/src/index.ts";
 import { authRoutes } from "./modules/auth/routes.ts";
 import { ledgerRoutes } from "./modules/ledger/routes.ts";
@@ -12,6 +13,7 @@ import { insightsRoutes } from "./modules/insights/routes.ts";
 import { log } from "./log.ts";
 
 const MAX_BODY = 256 * 1024;
+const EXPECTED_MIGRATIONS = readdirSync(join(import.meta.dir, "..", "..", "..", "db", "migrations")).filter((f) => /^\d{3}_.+\.sql$/.test(f));
 
 export function createApp(deps: Deps) {
   const app = new Hono<Env>();
@@ -57,8 +59,9 @@ export function createApp(deps: Deps) {
 
   app.get("/health/live", (c) => c.json({ status: "live" }));
   app.get("/health/ready", async (c) => {
-    const ok = await dbReady(deps.db);
-    return c.json({ status: ok ? "ready" : "not_ready", db: ok }, ok ? 200 : 503);
+    const r = await schemaReady(deps.db, EXPECTED_MIGRATIONS);
+    const ok = r.db && r.schema;
+    return c.json({ status: ok ? "ready" : "not_ready", ...r }, ok ? 200 : 503);
   });
 
   const api = new Hono<Env>();
