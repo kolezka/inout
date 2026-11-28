@@ -51,6 +51,8 @@ services:
       <<: *env
       SERVICE_URL_APP_3000: ""
       PUBLIC_ORIGIN: ${SERVICE_URL_APP}
+      # Set to https://<domain> when the generated service URL is http (TLS ends at Cloudflare or another proxy).
+      INOUT_PUBLIC_ORIGIN: ${INOUT_PUBLIC_ORIGIN:-}
       PORT: "3000"
       # Coolify's proxy appends the real client address as the last X-Forwarded-For entry.
       TRUST_PROXY: "true"

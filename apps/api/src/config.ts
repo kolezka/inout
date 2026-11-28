@@ -13,15 +13,24 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   };
   const databaseUrl = need("DATABASE_URL");
   if (!/^postgres(ql)?:\/\//.test(databaseUrl)) throw new ConfigError("DATABASE_URL must be a postgres:// URL");
-  const publicOrigin = need("PUBLIC_ORIGIN").replace(/\/+$/, "");
+  // INOUT_PUBLIC_ORIGIN wins over PUBLIC_ORIGIN: on Coolify PUBLIC_ORIGIN is the generated service URL, which is
+  // http when TLS ends in front of Coolify (Cloudflare tunnel or proxy), while browsers use the https address.
+  const originVar = env.INOUT_PUBLIC_ORIGIN ? "INOUT_PUBLIC_ORIGIN" : "PUBLIC_ORIGIN";
+  const raw = need(originVar).trim().replace(/\/+$/, "");
   let u: URL;
   try {
-    u = new URL(publicOrigin);
+    u = new URL(raw);
   } catch {
-    throw new ConfigError("PUBLIC_ORIGIN must be a URL");
+    throw new ConfigError(`${originVar} must be a URL`);
   }
+  if (u.pathname !== "/" || u.search || u.hash) throw new ConfigError(`${originVar} must be an origin without a path, got ${u.origin}${u.pathname}`);
+  const publicOrigin = u.origin;
   const prod = env.NODE_ENV === "production";
-  if (prod && u.protocol !== "https:") throw new ConfigError("PUBLIC_ORIGIN must use https in production");
+  if (prod && u.protocol !== "https:") {
+    throw new ConfigError(
+      `${originVar} must use https in production, got ${u.origin}. Set the app domain to https://<domain> or set INOUT_PUBLIC_ORIGIN=https://<domain>.`,
+    );
+  }
   const port = Number(env.PORT ?? 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ConfigError("PORT is invalid");
   const ksef = (env.KSEF_ENV ?? "test") as AppConfig["ksefEnvironment"];
