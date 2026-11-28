@@ -33,7 +33,13 @@ describe.skipIf(!live)("KSeF TEST live", () => {
         dueDate: today,
         lines: [{ name: "Usługa testowa (dane syntetyczne)", unit: "szt.", quantity: "2", unitNetPrice: "100.00", vatRate: "23" }],
       });
+      // KSeF rejects a repeated (seller NIP, number) as a duplicate (440). Each run uses a fresh DB, so start the
+      // TEST counter at a random value instead of reusing TEST-FV/1/<year>.
+      const start = 1000 + Math.floor(Math.random() * 1_000_000);
+      await ctx.db`insert into numbering_counters (series_id, period, last_value)
+        select id, ${today.slice(0, 4)}, ${start} from numbering_series where code = 'FV-TEST'`;
       const inv = (await c.post(`/api/v1/invoicing/invoices/${d.body.id}/issue`, {})).body.invoice;
+      expect(inv.number).toBe(`TEST-FV/${start + 1}/${today.slice(0, 4)}`);
       expect(inv.totals.grossMinor).toBe(24600);
       expect((await c.post(`/api/v1/invoicing/invoices/${inv.id}/ksef`, {})).status).toBe(202);
 
