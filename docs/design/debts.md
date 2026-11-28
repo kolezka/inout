@@ -1,4 +1,4 @@
-Status: draft, waiting for owner approval. Nothing here is implemented yet.
+Status: approved by the owner on 2026-11-28 (as written). Implementation not started.
 
 ## Goal
 
