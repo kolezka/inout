@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { get, post, put, errorText } from "../../lib/api.ts";
+  import { MISC } from "../../lib/icons.ts";
+  import Tile from "../../lib/Tile.svelte";
   let { onLogout }: { onLogout: () => void } = $props();
 
   let devices = $state<any[]>([]);
@@ -57,64 +59,72 @@
   const revokeOthers = () => run(() => post("/auth/sessions/revoke-others"), "Wylogowano inne sesje.");
 </script>
 
-<div class="navbar"><span></span><span class="headline">Ustawienia</span><span></span></div>
+<header class="navbar"><span></span><span class="headline">Ustawienia</span><span></span></header>
 <div class="wrap">
-  <h1 class="large-title">Ustawienia</h1>
+  <h1 class="large-title" style="padding:4px 0 2px">Ustawienia</h1>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if saved}<p class="notice" role="status" style="margin-top:12px">{saved}</p>{/if}
 
-  <section>
-    <div class="group-h">Skróty iOS (Apple Wallet)</div>
-    {#if shownToken}
-      <div class="notice" data-testid="device-token">
-        <p class="headline">Token dla „{shownToken.label}”</p>
-        <p class="footnote sec" style="margin:4px 0 8px">Pokazujemy go tylko raz. Wklej go do skrótu na iPhonie.</p>
-        <p class="token">{shownToken.token}</p>
-        <button class="textbtn" onclick={() => navigator.clipboard?.writeText(shownToken!.token)}>Kopiuj</button>
-        <button class="textbtn" onclick={() => (shownToken = null)}>Gotowe</button>
-      </div>
-    {/if}
-    <div class="group" style="margin-top:8px">
-      {#each devices as d (d.id)}
-        <div class="row">
-          <span class="grow">{d.label}<span class="footnote sec" style="display:block">{d.revokedAt ? "Odwołane" : `…${d.credentials[0]?.hint ?? ""}`}</span></span>
-          {#if !d.revokedAt}
-            <button class="textbtn" onclick={() => rotate(d)}>Nowy token</button>
-            <button class="textbtn" style="color:var(--red)" onclick={() => revoke(d)}>Odwołaj</button>
-          {/if}
+  <div class="cols">
+    <div>
+      <section>
+        <div class="group-h">Skróty iOS (Apple Wallet)</div>
+        {#if shownToken}
+          <div class="notice" data-testid="device-token" style="margin-bottom:8px">
+            <p class="headline">Token dla „{shownToken.label}”</p>
+            <p class="footnote sec" style="margin:4px 0 8px">Pokazujemy go tylko raz. Wklej go do skrótu na iPhonie.</p>
+            <p class="token">{shownToken.token}</p>
+            <button class="textbtn" onclick={() => navigator.clipboard?.writeText(shownToken!.token)}>Kopiuj</button>
+            <button class="textbtn" onclick={() => (shownToken = null)}>Gotowe</button>
+          </div>
+        {/if}
+        <div class="group">
+          {#each devices as d (d.id)}
+            <div class="row">
+              <Tile tile={MISC.phone} />
+              <span class="grow ellip">{d.label}<span class="footnote sec" style="display:block">{d.revokedAt ? "Odwołane" : `Token …${d.credentials[0]?.hint ?? ""}`}</span></span>
+              {#if !d.revokedAt}
+                <button class="textbtn" onclick={() => rotate(d)}>Nowy token</button>
+                <button class="textbtn" style="color:var(--red)" onclick={() => revoke(d)}>Odwołaj</button>
+              {/if}
+            </div>
+          {/each}
+          <div class="row"><label for="dl">Nazwa</label><input id="dl" bind:value={label} maxlength="60" /></div>
+          <button class="row" onclick={addDevice} data-testid="add-device"><span class="grow link">Dodaj urządzenie</span></button>
         </div>
-      {/each}
-      <div class="row"><label for="dl">Nazwa</label><input id="dl" bind:value={label} maxlength="60" /></div>
-      <button class="row textbtn" onclick={addDevice} data-testid="add-device">Dodaj urządzenie</button>
-    </div>
-    <p class="group-f">Instrukcja: ios/README.md w repozytorium.</p>
-  </section>
+        <div class="group-f">Każde urządzenie ma własny token. Instrukcja: ios/README.md w repozytorium.</div>
+      </section>
 
-  <section>
-    <div class="group-h">Sprzedawca (faktury)</div>
-    <form onsubmit={saveSeller}>
-      <div class="group">
-        <div class="row"><label for="sn">Nazwa</label><input id="sn" bind:value={seller.name} required /></div>
-        <div class="row"><label for="snip">NIP</label><input id="snip" inputmode="numeric" bind:value={seller.nip} required /></div>
-        <div class="row"><label for="sa1">Adres</label><input id="sa1" bind:value={seller.addressLine1} required /></div>
-        <div class="row"><label for="sa2">Adres c.d.</label><input id="sa2" bind:value={seller.addressLine2} /></div>
-        <div class="row"><label for="sb">Konto</label><input id="sb" bind:value={seller.bankAccount} /></div>
-        <div class="row">
-          <label for="sv">VAT</label>
-          <select id="sv" bind:value={seller.vatStatus}><option value="vat">Czynny podatnik VAT</option><option value="exempt">Zwolniony</option></select>
+      <section>
+        <div class="group-h">Konto</div>
+        <div class="group">
+          <button class="row" onclick={revokeOthers}><Tile tile={MISC.lock} /><span class="grow">Wyloguj inne sesje</span></button>
+          <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--red)">Wyloguj</span></button>
         </div>
-        {#if seller.vatStatus === "exempt"}<div class="row"><label for="se">Podstawa</label><input id="se" bind:value={seller.exemptionBasis} required /></div>{/if}
-      </div>
-      <p class="group-f">Środowisko KSeF: {env === "test" ? "testowe" : "produkcyjne"}. {sellerConfirmed ? "Dane potwierdzone." : "Dane niepotwierdzone. Produkcja jest zablokowana do czasu potwierdzenia."}</p>
-      <button class="btn block" style="margin-top:12px" type="submit">Zapisz dane sprzedawcy</button>
-    </form>
-  </section>
-
-  <section>
-    <div class="group-h">Konto</div>
-    <div class="group">
-      <button class="row textbtn" onclick={revokeOthers}>Wyloguj inne sesje</button>
-      <button class="row textbtn" style="color:var(--red)" onclick={onLogout} data-testid="logout">Wyloguj</button>
+      </section>
     </div>
-  </section>
+
+    <div>
+      <section>
+        <div class="group-h">Sprzedawca (faktury)</div>
+        <form onsubmit={saveSeller}>
+          <div class="group">
+            <div class="row"><Tile tile={MISC.seller} /><span class="grow">{seller.name || "Dane sprzedawcy"}<span class="footnote sec" style="display:block">{sellerConfirmed ? "Potwierdzone" : "Niepotwierdzone"} · KSeF {env === "test" ? "testowy" : "produkcyjny"}</span></span></div>
+            <div class="row"><label for="sn">Nazwa</label><input id="sn" bind:value={seller.name} required /></div>
+            <div class="row"><label for="snip">NIP</label><input id="snip" inputmode="numeric" bind:value={seller.nip} required /></div>
+            <div class="row"><label for="sa1">Adres</label><input id="sa1" bind:value={seller.addressLine1} required /></div>
+            <div class="row"><label for="sa2">Adres c.d.</label><input id="sa2" bind:value={seller.addressLine2} /></div>
+            <div class="row"><label for="sb">Konto</label><input id="sb" bind:value={seller.bankAccount} /></div>
+            <div class="row">
+              <label for="sv">VAT</label>
+              <select id="sv" bind:value={seller.vatStatus}><option value="vat">Czynny podatnik VAT</option><option value="exempt">Zwolniony</option></select>
+            </div>
+            {#if seller.vatStatus === "exempt"}<div class="row"><label for="se">Podstawa</label><input id="se" bind:value={seller.exemptionBasis} required /></div>{/if}
+          </div>
+          <div class="group-f">{sellerConfirmed ? "Dane potwierdzone." : "Produkcja KSeF jest zablokowana do czasu potwierdzenia danych."} Zmiana danych nie zmienia wystawionych faktur.</div>
+          <button class="btn block" style="margin-top:12px" type="submit">Zapisz dane sprzedawcy</button>
+        </form>
+      </section>
+    </div>
+  </div>
 </div>

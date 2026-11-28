@@ -151,6 +151,12 @@ try {
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
 
     await page.click(".sidebar button", "Faktury");
+    await page.waitFor("document.querySelector('[data-testid=receivables-total]')?.textContent.replace(/\\s/g,'').includes('246,00')");
+    await page.click(".seg button", "Do zapłaty");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('TEST-FV/1/')");
+    await page.click(".seg button", "Szkice");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Brak szkiców.')");
+    await page.click(".seg button", "Wszystkie");
     await page.click(".row", "TEST-FV/1/");
     await page.click("[data-testid=pay-new]");
     await page.click("[data-testid=pay-save]");
@@ -159,6 +165,12 @@ try {
     await page.click(".sidebar button", "Miesiąc");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('1233,66')");
     if (await page.eval("!!document.querySelector('[data-testid=receivables]')")) throw new Error("paid invoice still shown as receivable");
+    await page.click(".sidebar button", "Faktury");
+    await page.waitFor("document.querySelector('[data-testid=receivables-total]')?.textContent.replace(/\\s/g,'').startsWith('0,00')");
+    await page.click(".seg button", "Do zapłaty");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Nic do zapłaty.')");
+    await page.click(".sidebar button", "Miesiąc");
+    await page.waitFor("!!document.querySelector('[data-testid=net]')");
     await page.screenshot(join(ART, "desktop-after-invoice.png"));
   });
 
