@@ -1,0 +1,229 @@
+// KSeF delivery state machine. One logical submission per invoice; the stored XML is sent byte-for-byte.
+//
+// queued                      -> open session (persist ref) -> send -> submitted
+// queued + session ref, no invoice ref (crash or ambiguous send) -> reconcile by hash, never blind resend
+// submitted                   -> poll status -> accepted | rejected
+// accepted without UPO        -> fetch UPO with backoff
+// anything inconclusive       -> needs_reconciliation (held for the operator)
+import type { Db } from "../../api/src/db.ts";
+import type { InvoiceStatus } from "../../../integrations/ksef/client.ts";
+import { parseUpo } from "../../../integrations/ksef/upo.ts";
+import { createHash } from "node:crypto";
+
+export interface GatewaySession {
+  sessionRef: string;
+}
+
+export interface KsefGateway {
+  openSession(): Promise<GatewaySession>;
+  send(session: GatewaySession, xml: string): Promise<{ invoiceRef: string; hashB64: string }>;
+  status(sessionRef: string, invoiceRef: string): Promise<InvoiceStatus>;
+  findByHash(sessionRef: string, hashB64: string): Promise<InvoiceStatus | null>;
+  close(sessionRef: string): Promise<void>;
+  upo(sessionRef: string, ksefNumber: string): Promise<string>;
+}
+
+/** Errors from the gateway expose these, matching KsefError. */
+interface Classified {
+  ambiguous?: boolean;
+  definiteRejection?: boolean;
+  kind?: string;
+  status?: number;
+  message: string;
+}
+
+export type StepResult = { next: "done" } | { next: "retry"; delayMs: number; reason: string } | { next: "held"; reason: string };
+
+export const STATUS_POLL_LIMIT = 40;
+const RECONCILE_LIMIT = 6;
+
+export function backoffMs(attempt: number): number {
+  return Math.min(5 * 60_000, 2000 * 2 ** Math.min(attempt, 8));
+}
+
+async function attempt(db: Db, id: string, kind: string, outcome: string, detail: Record<string, unknown> = {}) {
+  await db`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${id}, ${kind}, ${outcome}, ${detail})`;
+}
+
+async function setState(db: Db, id: string, fields: Record<string, unknown>) {
+  const allowed = ["state", "session_reference", "invoice_reference", "ksef_number", "status_code", "status_description", "upo_xml", "upo_sha256", "accepted_at", "last_error"];
+  for (const k of Object.keys(fields)) if (!allowed.includes(k)) throw new Error(`bad field ${k}`);
+  await db`update ksef_submissions set ${db(fields)}, updated_at = now() where id = ${id}`;
+}
+
+function errInfo(e: unknown): Classified {
+  const x = e as any;
+  return { ambiguous: x?.ambiguous, definiteRejection: x?.definiteRejection, kind: x?.kind, status: x?.status, message: String(x?.message ?? e).slice(0, 300) };
+}
+
+async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: number): Promise<StepResult> {
+  const code = st.status.code;
+  if (code === 200 && st.ksefNumber) {
+    await setState(db, sub.id, {
+      state: "accepted",
+      ksef_number: st.ksefNumber,
+      status_code: code,
+      status_description: st.status.description,
+      accepted_at: st.acquisitionDate ? new Date(st.acquisitionDate) : new Date(),
+      invoice_reference: st.referenceNumber ?? sub.invoice_reference,
+    });
+    await attempt(db, sub.id, "status", "accepted", { code, ksefNumber: st.ksefNumber });
+    return { next: "retry", delayMs: 0, reason: "fetch upo" };
+  }
+  if (code === 100 || code === 150) {
+    await attempt(db, sub.id, "status", "pending", { code });
+    if (attemptNo >= STATUS_POLL_LIMIT) {
+      await setState(db, sub.id, { state: "needs_reconciliation", last_error: `still processing after ${attemptNo} checks` });
+      return { next: "held", reason: "status did not become terminal" };
+    }
+    return { next: "retry", delayMs: backoffMs(Math.min(attemptNo, 4)), reason: "processing" };
+  }
+  // 440 = duplicate: an identical invoice was already accepted. That is not a new rejection; the operator links it.
+  const state = code === 440 ? "needs_reconciliation" : "rejected";
+  await setState(db, sub.id, { state, status_code: code, status_description: [st.status.description, ...(st.status.details ?? [])].join("; ").slice(0, 1000) });
+  await attempt(db, sub.id, "status", state, { code, extensions: st.status.extensions ?? null });
+  return state === "rejected" ? { next: "done" } : { next: "held", reason: "duplicate reported by KSeF" };
+}
+
+export async function processSubmission(db: Db, gw: KsefGateway, submissionId: string, attemptNo: number): Promise<StepResult> {
+  const [sub] = await db`select * from ksef_submissions where id = ${submissionId}`;
+  if (!sub) return { next: "held", reason: "submission missing" };
+
+  switch (sub.state) {
+    case "queued": {
+      if (sub.session_reference && !sub.invoice_reference) return reconcile(db, gw, sub, attemptNo);
+      let session: GatewaySession;
+      try {
+        session = await gw.openSession();
+      } catch (e) {
+        const i = errInfo(e);
+        await setState(db, sub.id, { last_error: `open session: ${i.message}` });
+        await attempt(db, sub.id, "send", "session_failed", { kind: i.kind, status: i.status });
+        // Nothing was sent yet, so any failure here is safe to retry.
+        return { next: "retry", delayMs: backoffMs(attemptNo), reason: "session open failed" };
+      }
+      // Persist the session before sending: after a crash we know where to look.
+      await setState(db, sub.id, { session_reference: session.sessionRef });
+      try {
+        const sent = await gw.send(session, sub.xml);
+        if (sent.hashB64 !== sub.xml_sha256_b64) {
+          await setState(db, sub.id, { state: "needs_reconciliation", invoice_reference: sent.invoiceRef, last_error: "hash reported by client differs from stored XML hash" });
+          return { next: "held", reason: "hash mismatch" };
+        }
+        await setState(db, sub.id, { state: "submitted", invoice_reference: sent.invoiceRef, last_error: null });
+        await attempt(db, sub.id, "send", "submitted", { sessionRef: session.sessionRef, invoiceRef: sent.invoiceRef });
+        return { next: "retry", delayMs: 1500, reason: "poll status" };
+      } catch (e) {
+        const i = errInfo(e);
+        if (i.definiteRejection) {
+          await setState(db, sub.id, { state: "rejected", status_code: i.status ?? null, status_description: i.message, session_reference: null });
+          await attempt(db, sub.id, "send", "rejected", { kind: i.kind, status: i.status });
+          return { next: "done" };
+        }
+        // Timeout, network or 5xx: KSeF may have the invoice. Reconcile before anything else.
+        await setState(db, sub.id, { last_error: `ambiguous send: ${i.message}` });
+        await attempt(db, sub.id, "send", "ambiguous", { kind: i.kind, status: i.status });
+        return { next: "retry", delayMs: 3000, reason: "reconcile ambiguous send" };
+      }
+    }
+    case "submitted": {
+      if (!sub.invoice_reference) return reconcile(db, gw, sub, attemptNo);
+      try {
+        return await applyStatus(db, sub, await gw.status(sub.session_reference, sub.invoice_reference), attemptNo);
+      } catch (e) {
+        const i = errInfo(e);
+        await attempt(db, sub.id, "status", "error", { kind: i.kind, status: i.status });
+        await setState(db, sub.id, { last_error: `status: ${i.message}` });
+        if (attemptNo >= STATUS_POLL_LIMIT) {
+          await setState(db, sub.id, { state: "needs_reconciliation" });
+          return { next: "held", reason: "status reads keep failing" };
+        }
+        return { next: "retry", delayMs: backoffMs(attemptNo), reason: "status read failed" };
+      }
+    }
+    case "accepted": {
+      if (sub.upo_xml) return { next: "done" };
+      try {
+        await gw.close(sub.session_reference).catch(() => {});
+        const xml = await gw.upo(sub.session_reference, sub.ksef_number);
+        const upo = parseUpo(xml);
+        const doc = upo.documents.find((d) => d.ksefNumber === sub.ksef_number);
+        if (!doc || doc.invoiceHash !== sub.xml_sha256_b64) {
+          await setState(db, sub.id, { last_error: "UPO does not match the KSeF number or stored XML hash" });
+          await attempt(db, sub.id, "upo", "mismatch", {});
+          return { next: "held", reason: "UPO mismatch" };
+        }
+        await setState(db, sub.id, { upo_xml: xml, upo_sha256: createHash("sha256").update(xml).digest("hex"), last_error: null });
+        await attempt(db, sub.id, "upo", "stored", { ksefNumber: sub.ksef_number });
+        return { next: "done" };
+      } catch (e) {
+        const i = errInfo(e);
+        await attempt(db, sub.id, "upo", "error", { kind: i.kind, status: i.status });
+        await setState(db, sub.id, { last_error: `upo: ${i.message}` });
+        // Acceptance stands; only the receipt is pending.
+        return attemptNo >= STATUS_POLL_LIMIT ? { next: "held", reason: "UPO unavailable" } : { next: "retry", delayMs: backoffMs(attemptNo), reason: "upo not ready" };
+      }
+    }
+    default:
+      return { next: "done" };
+  }
+}
+
+async function reconcile(db: Db, gw: KsefGateway, sub: any, attemptNo: number): Promise<StepResult> {
+  try {
+    const found = await gw.findByHash(sub.session_reference, sub.xml_sha256_b64);
+    if (found) {
+      await setState(db, sub.id, { state: "submitted", invoice_reference: found.referenceNumber, last_error: null });
+      await attempt(db, sub.id, "reconcile", "found_by_hash", { invoiceRef: found.referenceNumber, code: found.status.code });
+      return applyStatus(db, { ...sub, invoice_reference: found.referenceNumber }, found, attemptNo);
+    }
+    await attempt(db, sub.id, "reconcile", "not_found", { try: attemptNo });
+  } catch (e) {
+    const i = errInfo(e);
+    await attempt(db, sub.id, "reconcile", "error", { kind: i.kind, status: i.status });
+  }
+  if (attemptNo >= RECONCILE_LIMIT) {
+    // Inconclusive: stop. The operator checks KSeF and either reconciles or explicitly allows one resend.
+    await setState(db, sub.id, { state: "needs_reconciliation", last_error: "send outcome unknown; operator review required before any resend" });
+    return { next: "held", reason: "reconciliation inconclusive" };
+  }
+  return { next: "retry", delayMs: backoffMs(attemptNo), reason: "reconcile again" };
+}
+
+// ---- job loop ----
+
+export const JOB_LOCK_STALE_SEC = 300;
+
+export async function claimJob(db: Db, queue: string, workerId: string) {
+  // A running job whose lock is stale belonged to a crashed worker; the submission state decides what happens next.
+  const [job] = await db`
+    update jobs set state = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1, updated_at = now()
+    where id = (
+      select id from jobs
+      where queue = ${queue} and (
+        (state = 'pending' and run_at <= now()) or
+        (state = 'running' and locked_at < now() - make_interval(secs => ${JOB_LOCK_STALE_SEC}))
+      )
+      order by run_at for update skip locked limit 1)
+    returning *`;
+  return job ?? null;
+}
+
+export async function finishJob(db: Db, jobId: number, r: StepResult) {
+  if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
+  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
+  else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}), last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
+}
+
+export async function runOnce(db: Db, gw: KsefGateway, workerId = "w"): Promise<boolean> {
+  const job = await claimJob(db, "ksef", workerId);
+  if (!job) return false;
+  let r: StepResult;
+  try {
+    r = await processSubmission(db, gw, job.payload.submissionId, job.attempts);
+  } catch (e) {
+    r = { next: "retry", delayMs: backoffMs(job.attempts), reason: `worker error: ${String((e as any)?.message ?? e).slice(0, 200)}` };
+  }
+  await finishJob(db, job.id, r);
+  return true;
+}

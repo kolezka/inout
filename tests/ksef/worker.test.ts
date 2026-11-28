@@ -1,0 +1,269 @@
+// KSeF delivery through the worker against a scripted fake gateway. Live TEST evidence is in docs/ksef/README.md.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { loggedIn, setup, type Client, type TestCtx } from "../helpers.ts";
+import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
+import type { InvoiceStatus } from "../../integrations/ksef/client.ts";
+import { KsefError } from "../../integrations/ksef/client.ts";
+import { runOnce, type KsefGateway } from "../../apps/worker/src/ksef-process.ts";
+
+const UPO_TEMPLATE = readFileSync(new URL("../../integrations/ksef/fixtures/upo-invoice-test.xml", import.meta.url), "utf8");
+const FIXTURE_KSEF = "9134338650-20261128-7D28BC400001-AE";
+const FIXTURE_HASH = "XqlOOjkOYowZZJTmK5qGz9eZXjPa0tkHzlmRdW+LctM=";
+
+const fakeKsefNumber = (n: number) => `9134338650-20260601-${n.toString(16).toUpperCase().padStart(12, "0")}-AB`;
+const ke = (kind: any, message: string, status?: number) => new KsefError({ kind, operation: "fake", message, status });
+
+let ctx: TestCtx;
+let c: Client;
+let buyerId: string;
+
+beforeAll(async () => {
+  ctx = await setup();
+  c = await loggedIn(ctx);
+  await c.put("/api/v1/invoicing/seller", { name: "Sprzedawca Testowy", nip: generateSyntheticNip(), addressLine1: "ul. Testowa 1, 00-001 Warszawa", vatStatus: "vat" });
+  buyerId = (await c.post("/api/v1/invoicing/buyers", { name: "Nabywca Testowy", nip: generateSyntheticNip(), addressLine1: "ul. Przykładowa 2" })).body.id;
+});
+afterAll(() => ctx.close());
+
+async function issuedInvoice() {
+  const d = await c.post("/api/v1/invoicing/invoices", {
+    buyerId,
+    issueDate: "2026-06-01",
+    saleDate: "2026-06-01",
+    dueDate: "2026-06-15",
+    lines: [{ name: "Usługa", unit: "szt.", quantity: "2", unitNetPrice: "100.00", vatRate: "23" }],
+  });
+  await c.post(`/api/v1/invoicing/invoices/${d.body.id}/issue`, {});
+  return d.body.id as string;
+}
+
+/** Scripted remote KSeF. It records what actually reached it. */
+class FakeKsef implements KsefGateway {
+  received: { sessionRef: string; invoiceRef: string; xml: string; hash: string; ksefNumber: string; code: number }[] = [];
+  sessions = 0;
+  opts: { failOpen?: number; sendMode?: "ok" | "reject" | "timeout_after_accept" | "timeout_before_accept"; statusCode?: number; pending?: number; upoFails?: number; findFails?: number } = {};
+  private n = 0;
+
+  async openSession() {
+    if (this.opts.failOpen && this.opts.failOpen-- > 0) throw ke("server", "unavailable", 503);
+    return { sessionRef: `S-${++this.sessions}` };
+  }
+  async send(session: { sessionRef: string }, xml: string) {
+    const { sha256Base64 } = await import("../../integrations/ksef/fa3.ts");
+    const hash = sha256Base64(xml);
+    const mode = this.opts.sendMode ?? "ok";
+    if (mode === "reject") throw ke("rejected", "Invalid XML", 400);
+    if (mode === "timeout_before_accept") throw ke("timeout", "timeout");
+    const entry = { sessionRef: session.sessionRef, invoiceRef: `I-${++this.n}`, xml, hash, ksefNumber: fakeKsefNumber(this.n), code: this.opts.statusCode ?? 200 };
+    if (this.received.some((r) => r.hash === hash && r.code === 200)) entry.code = 440;
+    this.received.push(entry);
+    if (mode === "timeout_after_accept") throw ke("timeout", "timeout");
+    return { invoiceRef: entry.invoiceRef, hashB64: hash };
+  }
+  private st(e: (typeof this.received)[number]): InvoiceStatus {
+    if (this.opts.pending && this.opts.pending-- > 0) return { ordinalNumber: 1, referenceNumber: e.invoiceRef, invoiceHash: e.hash, invoicingDate: "", status: { code: 150, description: "processing" } };
+    return {
+      ordinalNumber: 1,
+      referenceNumber: e.invoiceRef,
+      invoiceHash: e.hash,
+      invoicingDate: "",
+      ksefNumber: e.code === 200 ? e.ksefNumber : undefined,
+      acquisitionDate: "2026-06-01T10:00:00Z",
+      status: { code: e.code, description: e.code === 200 ? "Sukces" : e.code === 440 ? "Duplikat faktury" : "Błąd weryfikacji semantyki", details: e.code === 450 ? ["Nieprawidłowy NIP"] : undefined },
+    } as InvoiceStatus;
+  }
+  async status(_s: string, invoiceRef: string) {
+    return this.st(this.received.find((r) => r.invoiceRef === invoiceRef)!);
+  }
+  async findByHash(sessionRef: string, hash: string) {
+    if (this.opts.findFails && this.opts.findFails-- > 0) throw ke("timeout", "timeout");
+    const e = this.received.find((r) => r.sessionRef === sessionRef && r.hash === hash);
+    return e ? this.st(e) : null;
+  }
+  async close() {}
+  async upo(_s: string, ksefNumber: string) {
+    if (this.opts.upoFails && this.opts.upoFails-- > 0) throw ke("server", "UPO not ready", 404);
+    const e = this.received.find((r) => r.ksefNumber === ksefNumber)!;
+    return UPO_TEMPLATE.replaceAll(FIXTURE_KSEF, e.ksefNumber).replaceAll(FIXTURE_HASH, e.hash);
+  }
+}
+
+/** Run the worker until no job is due; scheduled delays are collapsed so tests stay fast. */
+async function drain(gw: KsefGateway, max = 60) {
+  for (let i = 0; i < max; i++) {
+    await ctx.db`update jobs set run_at = now() where state = 'pending'`;
+    if (!(await runOnce(ctx.db, gw, "test"))) return i;
+  }
+  return max;
+}
+const detail = async (id: string) => (await c.get(`/api/v1/invoicing/invoices/${id}/ksef`)).body;
+const send = (id: string) => c.post(`/api/v1/invoicing/invoices/${id}/ksef`, {});
+
+describe("KSeF delivery", () => {
+  test("happy path: accepted with KSeF number and a matching UPO; stored XML is what was sent", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    expect((await send(id)).status).toBe(202);
+    await drain(gw);
+    const d = await detail(id);
+    expect(d.state).toBe("accepted");
+    expect(d.ksefNumber).toBe(fakeKsefNumber(1));
+    expect(d.upoAvailable).toBe(true);
+    const [sub] = await ctx.db`select xml, xml_sha256_b64 from ksef_submissions where invoice_id = ${id}`;
+    expect(gw.received[0]!.xml).toBe(sub.xml);
+    expect(gw.received[0]!.hash).toBe(sub.xml_sha256_b64);
+    const upo = await c.get(`/api/v1/invoicing/invoices/${id}/ksef/upo`);
+    expect(upo.status).toBe(200);
+    expect(String(upo.body)).toContain(fakeKsefNumber(1));
+  });
+
+  test("repeated presses create one submission and one remote send", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    const res = await Promise.all([send(id), send(id), send(id), send(id)]);
+    expect(res.filter((r) => r.status === 202)).toHaveLength(1);
+    expect(new Set(res.map((r) => r.body.submissionId)).size).toBe(1);
+    await drain(gw);
+    expect(gw.received).toHaveLength(1);
+    expect((await send(id)).status).toBe(200);
+    await drain(gw);
+    expect(gw.received).toHaveLength(1);
+  });
+
+  test("invalid XML / definite rejection ends as rejected without retry loops", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    gw.opts.sendMode = "reject";
+    await send(id);
+    await drain(gw);
+    const d = await detail(id);
+    expect(d.state).toBe("rejected");
+    expect(d.job.state).toBe("done");
+  });
+
+  test("semantic rejection after acceptance of the request is stored with its reason", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    gw.opts.statusCode = 450;
+    await send(id);
+    await drain(gw);
+    const d = await detail(id);
+    expect(d.state).toBe("rejected");
+    expect(d.statusCode).toBe(450);
+    expect(d.statusDescription).toContain("Nieprawidłowy NIP");
+  });
+
+  test("timeout after the remote accepted: reconciled by hash, never sent twice", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    gw.opts.sendMode = "timeout_after_accept";
+    await send(id);
+    await drain(gw);
+    const d = await detail(id);
+    expect(gw.received).toHaveLength(1);
+    expect(d.state).toBe("accepted");
+    expect(d.attempts.some((a: any) => a.kind === "reconcile" && a.outcome === "found_by_hash")).toBe(true);
+  });
+
+  test("timeout when nothing arrived: held for the operator, no blind resend", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    gw.opts.sendMode = "timeout_before_accept";
+    await send(id);
+    await drain(gw);
+    const d = await detail(id);
+    expect(gw.received).toHaveLength(0);
+    expect(d.state).toBe("needs_reconciliation");
+    expect(d.job.state).toBe("held");
+
+    // Operator confirms nothing reached KSeF and allows one resend.
+    gw.opts.sendMode = "ok";
+    const op = await c.post(`/api/v1/invoicing/invoices/${id}/ksef/operator`, { action: "mark_rejected_resend", note: "Sprawdzone w KSeF, brak faktury" });
+    expect(op.status).toBe(200);
+    await drain(gw);
+    expect(gw.received).toHaveLength(1);
+    expect((await detail(id)).state).toBe("accepted");
+  });
+
+  test("worker crash between session open and send: restart reconciles instead of resending", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    await send(id);
+    // Simulate: session persisted, invoice actually sent, then the process died before saving the invoice reference.
+    const [sub] = await ctx.db`select id, xml from ksef_submissions where invoice_id = ${id}`;
+    const s = await gw.openSession();
+    await gw.send(s, sub.xml);
+    await ctx.db`update ksef_submissions set session_reference = ${s.sessionRef} where id = ${sub.id}`;
+    await ctx.db`update jobs set state = 'running', locked_at = now() - interval '10 minutes', locked_by = 'dead' where dedupe_key = ${"ksef:" + sub.id}`;
+    await drain(gw);
+    expect(gw.received).toHaveLength(1);
+    expect((await detail(id)).state).toBe("accepted");
+  });
+
+  test("expired or unavailable session on open is retried safely", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    gw.opts.failOpen = 2;
+    await send(id);
+    await drain(gw);
+    expect(gw.received).toHaveLength(1);
+    expect((await detail(id)).state).toBe("accepted");
+  });
+
+  test("slow processing and late UPO are waited for", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    gw.opts.pending = 3;
+    gw.opts.upoFails = 2;
+    await send(id);
+    await drain(gw);
+    const d = await detail(id);
+    expect(d.state).toBe("accepted");
+    expect(d.upoAvailable).toBe(true);
+  });
+
+  test("duplicate reported by KSeF goes to the operator, not to rejected", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    await send(id);
+    const [sub] = await ctx.db`select xml from ksef_submissions where invoice_id = ${id}`;
+    // Someone already delivered this exact XML.
+    gw.received.push({ sessionRef: "S-x", invoiceRef: "I-x", xml: sub.xml, hash: (await import("../../integrations/ksef/fa3.ts")).sha256Base64(sub.xml), ksefNumber: "KSEF-x", code: 200 });
+    await drain(gw);
+    expect((await detail(id)).state).toBe("needs_reconciliation");
+  });
+
+  test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {
+    const id = await issuedInvoice();
+    const k = await c.post(`/api/v1/invoicing/invoices/${id}/corrections`, {
+      buyerId,
+      issueDate: "2026-06-02",
+      saleDate: "2026-06-01",
+      dueDate: "2026-06-15",
+      correctionReason: "Rabat",
+      lines: [{ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }],
+    });
+    await c.post(`/api/v1/invoicing/invoices/${k.body.id}/issue`, {});
+    const early = await send(k.body.id);
+    expect(early.status).toBe(409);
+    expect(early.body.error.code).toBe("ksef_original_not_accepted");
+
+    const gw = new FakeKsef();
+    await send(id);
+    await drain(gw);
+    const orig = await detail(id);
+    expect(orig.state).toBe("accepted");
+
+    expect((await send(k.body.id)).status).toBe(202);
+    await drain(gw);
+    expect((await detail(k.body.id)).state).toBe("accepted");
+    const xml = gw.received.at(-1)!.xml;
+    expect(xml).toContain("<RodzajFaktury>KOR</RodzajFaktury><PrzyczynaKorekty>Rabat</PrzyczynaKorekty>");
+    expect(xml).toContain(`<NrKSeFFaKorygowanej>${orig.ksefNumber}</NrKSeFFaKorygowanej>`);
+    expect(xml).toContain("<P_13_1>-100.00</P_13_1><P_14_1>-23.00</P_14_1><P_15>-123.00</P_15>");
+    const { validateFa3 } = await import("../../integrations/ksef/validate.ts");
+    const v = await validateFa3(xml);
+    expect(v.errors).toEqual([]);
+  });
+});

@@ -1,0 +1,9 @@
+{ "retrievedAt": "2026-11-28T16:48Z", "note": "Official XSDs vendored for offline validation. catalog.xml maps crd.gov.pl import URLs to these files.", "files": [
+  { "file": "schemat_FA(3)_v1-0E.xsd", "sourceUrl": "https://raw.githubusercontent.com/CIRFMF/ksef-api/main/faktury/schemy/FA/schemat_FA(3)_v1-0E.xsd", "sha256": "b646b6b525f51adf1bb2545f111fc8ca6e7aa6dd2f98948f1667d3695c06d958", "bytes": 183798 },
+  { "file": "StrukturyDanych_v10-0E.xsd", "sourceUrl": "http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/StrukturyDanych_v10-0E.xsd", "sha256": "1137ce6e3c11c2b9ef3f05e4e72d6dcd6b4fa94908ea558f2ba15de0259bb2aa", "bytes": 31547 },
+  { "file": "ElementarneTypyDanych_v10-0E.xsd", "sourceUrl": "http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/ElementarneTypyDanych_v10-0E.xsd", "sha256": "8a531cb181d3e298d11b28766655ae91fee2d7851440095932ffc82137ed2be1", "bytes": 12228 },
+  { "file": "KodyKrajow_v10-0E.xsd", "sourceUrl": "http://crd.gov.pl/xml/schematy/dziedzinowe/mf/2022/01/05/eD/DefinicjeTypy/KodyKrajow_v10-0E.xsd", "sha256": "1d41a1b3184188f2d20a51d3afde26204dda182ec5dacf018204dcc9870dc644", "bytes": 40729 },
+  { "file": "upo-v4-3.xsd", "sourceUrl": "https://raw.githubusercontent.com/CIRFMF/ksef-api/main/faktury/upo/schemy/upo-v4-3.xsd", "sha256": "1e5ff386a29324021a9e0126319680aec0b1e0d4f4a18add30b2f5d12ce6fa86", "bytes": 11461 },
+  { "file": "auth_v2-0.xsd", "sourceUrl": "https://raw.githubusercontent.com/CIRFMF/ksef-api/main/auth/schemy/schemat_auth_v2-0.xsd", "sha256": "a7fbe95726e91993fbb2c609528697958aaac0867bbd68c9af9dddc52735567e", "bytes": 6101 },
+  { "file": "auth_v2-1.xsd", "sourceUrl": "https://raw.githubusercontent.com/CIRFMF/ksef-api/main/auth/schemy/schemat_auth_v2-1.xsd", "sha256": "d48477808e342892f62ef8bc7f0b134812f0536b3bb9cc8433d4fff2a926c44c", "bytes": 6351 }
+] }

@@ -1,0 +1,88 @@
+# Coolify stack (Docker Compose build pack, file: /docker-compose.coolify.yaml).
+# Coolify generates POSTGRES_PASSWORD and the app URL; set the domain on the "app" service with port 3000.
+# Local/self-managed hosts use compose.yaml instead. See docs/runbooks/coolify.md.
+x-app: &app
+  build: .
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
+x-env: &env
+  NODE_ENV: production
+  # Root filesystem is read-only; keep Bun from trying to write a transpiler cache.
+  BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
+  DATABASE_URL: postgres://inout:${SERVICE_PASSWORD_POSTGRES}@db:5432/inout
+  KSEF_ENV: ${KSEF_ENV:-test}
+  KSEF_ALLOW_PRODUCTION: ${KSEF_ALLOW_PRODUCTION:-false}
+
+services:
+  db:
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: inout
+      POSTGRES_DB: inout
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_POSTGRES}
+    volumes: [inout-pgdata:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inout -d inout"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *app
+    restart: "no"
+    # Applies migrations, then creates the owner once if INOUT_OWNER_* are set (no-op afterwards).
+    command: ["sh", "-c", "bun run scripts/migrate.ts && bun run scripts/owner.ts ensure"]
+    environment:
+      <<: *env
+      INOUT_OWNER_USERNAME: ${INOUT_OWNER_USERNAME:-}
+      INOUT_OWNER_PASSWORD: ${INOUT_OWNER_PASSWORD:-}
+    depends_on:
+      db: { condition: service_healthy }
+
+  app:
+    <<: *app
+    restart: unless-stopped
+    command: ["bun", "run", "apps/api/src/server.ts"]
+    environment:
+      <<: *env
+      SERVICE_URL_APP_3000: ""
+      PUBLIC_ORIGIN: ${SERVICE_URL_APP}
+      PORT: "3000"
+      # Coolify's proxy appends the real client address as the last X-Forwarded-For entry.
+      TRUST_PROXY: "true"
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    <<: *app
+    restart: unless-stopped
+    command: ["bun", "run", "apps/worker/src/ksef.ts"]
+    environment:
+      <<: *env
+      # Leave all three empty to run with KSeF delivery switched off.
+      KSEF_NIP: ${KSEF_NIP:-}
+      KSEF_SEAL_CERT_PEM: ${KSEF_SEAL_CERT_PEM:-}
+      KSEF_SEAL_KEY_PEM: ${KSEF_SEAL_KEY_PEM:-}
+    healthcheck:
+      test: ["CMD", "true"]
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+
+volumes:
+  inout-pgdata:

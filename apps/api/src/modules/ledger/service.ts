@@ -1,0 +1,200 @@
+import type { Db } from "../../db.ts";
+import { fail, type TransactionInput } from "../../../../../packages/contracts/src/index.ts";
+import { TIME_ZONE } from "../../../../../packages/domain/src/ledger.ts";
+
+export type Tx = Db; // Bun SQL transaction handles share the tagged-template interface.
+
+export function toApiTransaction(r: any) {
+  return {
+    id: r.id,
+    direction: r.direction,
+    amountMinor: Number(r.amount_minor),
+    currency: r.currency,
+    occurredAt: new Date(r.occurred_at).toISOString(),
+    source: r.source,
+    categoryId: r.category_id,
+    categoryCode: r.category_code ?? null,
+    scope: r.scope,
+    description: r.description,
+    merchant: r.merchant,
+    cardAlias: r.card_alias,
+    version: r.version,
+    voidedAt: r.voided_at ? new Date(r.voided_at).toISOString() : null,
+    voidReason: r.void_reason,
+    allocatedMinor: r.allocated_minor != null ? Number(r.allocated_minor) : 0,
+  };
+}
+
+async function checkCategory(tx: Tx, categoryId: string | undefined, direction: string) {
+  if (!categoryId) return;
+  const [c] = await tx`select direction from categories where id = ${categoryId} and archived_at is null`;
+  if (!c) throw fail("validation_failed", "Unknown category", 400, { field: "categoryId" });
+  if (c.direction !== direction) throw fail("validation_failed", "Category does not match direction", 400, { field: "categoryId" });
+}
+
+export async function insertTransaction(
+  tx: Tx,
+  input: TransactionInput & { source: "manual" | "shortcut" | "invoice_payment"; deviceId?: string; cardAlias?: string; id?: string },
+) {
+  await checkCategory(tx, input.categoryId, input.direction);
+  const [row] = await tx`
+    insert into transactions (id, direction, amount_minor, currency, occurred_at, source, category_id, scope, description, merchant, card_alias, device_id)
+    values (coalesce(${input.id ?? null}::uuid, gen_random_uuid()), ${input.direction}, ${input.amountMinor}, ${input.currency}, ${input.occurredAt}, ${input.source}, ${input.categoryId ?? null},
+            ${input.scope}, ${input.description}, ${input.merchant ?? null}, ${input.cardAlias ?? null}, ${input.deviceId ?? null})
+    returning *`;
+  await tx`insert into transaction_audit (transaction_id, action, after) values (${row.id}, 'created', ${auditView(row)})`;
+  return row;
+}
+
+function auditView(r: any) {
+  return {
+    direction: r.direction,
+    amountMinor: Number(r.amount_minor),
+    occurredAt: new Date(r.occurred_at).toISOString(),
+    categoryId: r.category_id,
+    scope: r.scope,
+    version: r.version,
+    voided: !!r.voided_at,
+  };
+}
+
+async function allocatedFor(tx: Tx, id: string): Promise<number> {
+  const [a] = await tx`select coalesce(sum(amount_minor), 0)::bigint as s from invoice_payments where transaction_id = ${id}`;
+  return Number(a.s);
+}
+
+export async function updateTransaction(db: Db, id: string, version: number, input: TransactionInput) {
+  return db.begin(async (tx) => {
+    const [cur] = await tx`select * from transactions where id = ${id} for update`;
+    if (!cur) throw fail("not_found", "Transaction not found", 404);
+    if (cur.voided_at) throw fail("conflict", "Voided transactions cannot be edited", 409);
+    if (cur.version !== version) throw fail("conflict", "Transaction was changed elsewhere, reload", 409, { currentVersion: cur.version });
+    const allocated = await allocatedFor(tx, id);
+    if (allocated > 0 && (input.direction !== cur.direction || input.amountMinor < allocated)) {
+      throw fail("linked_to_invoice", "This income is linked to invoice payments; unlink it first or keep the amount at least the allocated sum", 409, { allocatedMinor: allocated });
+    }
+    await checkCategory(tx, input.categoryId, input.direction);
+    const [row] = await tx`
+      update transactions set
+        direction = ${input.direction}, amount_minor = ${input.amountMinor}, occurred_at = ${input.occurredAt},
+        category_id = ${input.categoryId ?? null}, scope = ${input.scope}, description = ${input.description},
+        merchant = ${input.merchant ?? cur.merchant}, version = version + 1, updated_at = now()
+      where id = ${id} returning *`;
+    await tx`insert into transaction_audit (transaction_id, action, before, after) values (${id}, 'updated', ${auditView(cur)}, ${auditView(row)})`;
+    return row;
+  });
+}
+
+export async function voidTransaction(db: Db, id: string, version: number, reason: string) {
+  return db.begin(async (tx) => {
+    const [cur] = await tx`select * from transactions where id = ${id} for update`;
+    if (!cur) throw fail("not_found", "Transaction not found", 404);
+    if (cur.voided_at) return cur; // idempotent
+    if (cur.version !== version) throw fail("conflict", "Transaction was changed elsewhere, reload", 409, { currentVersion: cur.version });
+    if ((await allocatedFor(tx, id)) > 0) throw fail("linked_to_invoice", "Unlink invoice payments before voiding this income", 409);
+    const [row] = await tx`
+      update transactions set voided_at = now(), void_reason = ${reason}, version = version + 1, updated_at = now()
+      where id = ${id} returning *`;
+    await tx`insert into transaction_audit (transaction_id, action, before, after) values (${id}, 'voided', ${auditView(cur)}, ${auditView(row)})`;
+    return row;
+  });
+}
+
+/** SQL fragment bounds: [start, end) of a Warsaw calendar month as instants. */
+export function monthBounds(month: string) {
+  const [y, m] = month.split("-").map(Number) as [number, number];
+  const ny = m === 12 ? y + 1 : y;
+  const nm = m === 12 ? 1 : m + 1;
+  return { start: `${y}-${String(m).padStart(2, "0")}-01`, end: `${ny}-${String(nm).padStart(2, "0")}-01` };
+}
+
+export async function listTransactions(
+  db: Db,
+  f: { month: string; direction?: string; categoryId?: string; scope?: string; includeVoided?: boolean; uncategorized?: boolean },
+) {
+  const { start, end } = monthBounds(f.month);
+  const rows = await db`
+    select t.*, c.code as category_code,
+      (select coalesce(sum(p.amount_minor), 0) from invoice_payments p where p.transaction_id = t.id) as allocated_minor
+    from transactions t left join categories c on c.id = t.category_id
+    where t.occurred_at >= (${start}::date::timestamp at time zone ${TIME_ZONE})
+      and t.occurred_at < (${end}::date::timestamp at time zone ${TIME_ZONE})
+      and (${f.includeVoided ?? false} or t.voided_at is null)
+      and (${f.direction ?? null}::text is null or t.direction = ${f.direction ?? null})
+      and (${f.scope ?? null}::text is null or t.scope = ${f.scope ?? null})
+      and (${f.categoryId ?? null}::uuid is null or t.category_id = ${f.categoryId ?? null})
+      and (not ${f.uncategorized ?? false} or t.category_id is null)
+    order by t.occurred_at desc, t.created_at desc
+    limit 1000`;
+  return rows.map(toApiTransaction);
+}
+
+export interface MonthSummary {
+  month: string;
+  timeZone: string;
+  currency: "PLN";
+  incomeMinor: number;
+  expenseMinor: number;
+  netCashFlowMinor: number;
+  count: number;
+  uncategorizedCount: number;
+  byCategory: { categoryCode: string | null; categoryName: string | null; direction: string; amountMinor: number; count: number }[];
+  byScope: { scope: string; direction: string; amountMinor: number }[];
+}
+
+export async function monthSummary(db: Db, m: string, onlyScope?: "personal" | "business"): Promise<MonthSummary> {
+  const { start, end } = monthBounds(m);
+  const rows: any[] = await db`
+    select t.direction, t.amount_minor, t.scope, t.category_id, c.code, c.name from transactions t
+    left join categories c on c.id = t.category_id
+    where t.voided_at is null
+      and (${onlyScope ?? null}::text is null or t.scope = ${onlyScope ?? null})
+      and t.occurred_at >= (${start}::date::timestamp at time zone ${TIME_ZONE})
+      and t.occurred_at < (${end}::date::timestamp at time zone ${TIME_ZONE})`;
+  let income = 0n;
+  let expense = 0n;
+  let uncategorized = 0;
+  const cat = new Map<string, { categoryCode: string | null; categoryName: string | null; direction: string; amount: bigint; count: number }>();
+  const scope = new Map<string, { scope: string; direction: string; amount: bigint }>();
+  for (const r of rows) {
+    const a = BigInt(r.amount_minor);
+    if (r.direction === "income") income += a;
+    else expense += a;
+    if (!r.category_id) uncategorized++;
+    const ck = `${r.direction}:${r.code ?? ""}`;
+    const ce = cat.get(ck) ?? { categoryCode: r.code ?? null, categoryName: r.name ?? null, direction: r.direction, amount: 0n, count: 0 };
+    ce.amount += a;
+    ce.count++;
+    cat.set(ck, ce);
+    const sk = `${r.direction}:${r.scope}`;
+    const se = scope.get(sk) ?? { scope: r.scope, direction: r.direction, amount: 0n };
+    se.amount += a;
+    scope.set(sk, se);
+  }
+  return {
+    month: m,
+    timeZone: TIME_ZONE,
+    currency: "PLN",
+    incomeMinor: Number(income),
+    expenseMinor: Number(expense),
+    netCashFlowMinor: Number(income - expense),
+    count: rows.length,
+    uncategorizedCount: uncategorized,
+    byCategory: [...cat.values()]
+      .map((v) => ({ categoryCode: v.categoryCode, categoryName: v.categoryName, direction: v.direction, amountMinor: Number(v.amount), count: v.count }))
+      .sort((a, b) => b.amountMinor - a.amountMinor),
+    byScope: [...scope.values()].map((v) => ({ scope: v.scope, direction: v.direction, amountMinor: Number(v.amount) })),
+  };
+}
+
+/** Unpaid remainder of issued VAT invoices, including their issued corrections. A receivable, never income. */
+export async function openReceivables(db: Db): Promise<{ count: number; remainingMinor: number }> {
+  const [r] = await db`
+    with due as (
+      select i.id,
+        i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0)
+          - coalesce((select sum(p.amount_minor) from invoice_payments p where p.invoice_id = i.id), 0) as remaining
+      from invoices i where i.kind = 'vat' and i.status = 'issued')
+    select count(*)::int as n, coalesce(sum(remaining), 0)::bigint as total from due where remaining > 0`;
+  return { count: r.n, remainingMinor: Number(r.total) };
+}

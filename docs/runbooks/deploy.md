@@ -1,0 +1,77 @@
+# Deploy
+
+Production deploy needs explicit owner approval. Nothing here runs automatically.
+
+## Host prerequisites
+
+- Docker Engine with Compose v2, a TLS reverse proxy (Caddy, Traefik or nginx) forwarding to `127.0.0.1:3000`.
+- `PUBLIC_ORIGIN=https://<host>`; the app refuses to start in production without https.
+- An off-host backup target mounted on the host (NAS share, rclone mount, second disk on another machine). One copy on one machine is not a backup.
+
+## Files on the host (never in git)
+
+```
+.env                         # from .env.example; NODE_ENV=production, PUBLIC_ORIGIN, POSTGRES_PASSWORD, TRUST_PROXY=true
+ops/secrets/ksef/nip         # seller NIP
+ops/secrets/ksef/seal-cert.pem
+ops/secrets/ksef/seal-key.pem
+ops/secrets/backup-public.pem
+```
+
+The backup **private** key does not live on the server. Generate the pair on a laptop:
+
+```sh
+bun run ops/backup/cli.ts keygen ./backup-keys
+# copy backup-public.pem to the server, store backup-private.pem in the password manager
+```
+
+## First start
+
+```sh
+docker compose build
+docker compose up -d db
+docker compose run --rm migrate          # one-shot; a second run prints applied: []
+docker compose run --rm app bun run scripts/owner.ts create <username>
+docker compose up -d app worker
+curl -fsS https://<host>/health/ready    # 200 only after DB is reachable and every migration is applied
+```
+
+## Upgrades
+
+```sh
+git pull && docker compose build
+docker compose run --rm migrate
+docker compose up -d app worker
+```
+
+Migrations are append-only. Editing an applied migration makes `migrate` fail on purpose.
+
+## KSeF environment
+
+`KSEF_ENV=test` by default. Switching to production requires all of:
+
+1. `KSEF_ENV=prod` and `KSEF_ALLOW_PRODUCTION=true` in `.env` (worker exits otherwise).
+2. A real seal or certificate for the seller NIP in `ops/secrets/ksef/`.
+3. Seller data saved and confirmed in the app. Any edit clears the confirmation.
+
+## Recovery
+
+- Lost password: `docker compose run --rm app bun run scripts/owner.ts reset-password` (revokes all sessions).
+- Lost phone: **Ustawienia → Skróty iOS → Odwołaj**, or `owner.ts revoke-devices`.
+- KSeF submission in `needs_reconciliation`: check the invoice in the KSeF portal, then use the operator action (`retry_reconcile` if it is there, `mark_rejected_resend` if it is not). The app never resends on its own after an ambiguous failure.
+
+## Monitoring
+
+With `TRUST_PROXY=true` the app takes the client address from the last `X-Forwarded-For` entry, so the reverse proxy
+must append the peer address (Caddy and nginx `$proxy_add_x_forwarded_for` do). `/health/signals` is public and shows
+only counts and ages; block it at the proxy if that is too much.
+
+Point an uptime monitor at `https://<host>/health/signals`. It returns 503 with a `problems` list when:
+
+- `backup_stale`: no backup in the last 36 hours (or none ever),
+- `jobs_delayed`: a KSeF job has waited more than 15 minutes,
+- `jobs_stuck`: a worker holds a job lock for more than 5 minutes (worker down or hung),
+- `jobs_held` / `jobs_failed`: a job stopped for operator action,
+- `ksef_needs_reconciliation`: a submission needs a manual decision (see Recovery).
+
+The response has counts and ages only, no amounts or identifiers. `/health/ready` stays the container readiness check.

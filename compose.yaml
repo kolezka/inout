@@ -1,0 +1,83 @@
+# Production-shaped stack: db, one-shot migrate, app, KSeF worker, backup.
+# Secrets come from ops/secrets/ (gitignored) and an .env file next to this one. See docs/runbooks/deploy.md.
+name: inout
+
+x-app: &app
+  image: inout:${INOUT_TAG:-local}
+  build: .
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  env_file: .env
+  environment:
+    DATABASE_URL: postgres://inout:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/inout
+  depends_on:
+    db: { condition: service_healthy }
+  networks: [internal]
+
+services:
+  db:
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: inout
+      POSTGRES_DB: inout
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inout -d inout"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [internal]
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["bun", "run", "scripts/migrate.ts"]
+
+  app:
+    <<: *app
+    command: ["bun", "run", "apps/api/src/server.ts"]
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:${PORT:-3000}:3000"]
+    networks: [internal, edge]
+
+  worker:
+    <<: *app
+    command: ["bun", "run", "apps/worker/src/ksef.ts"]
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    environment:
+      DATABASE_URL: postgres://inout:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/inout
+      KSEF_SECRETS_DIR: /run/secrets/ksef
+    volumes: ["./ops/secrets/ksef:/run/secrets/ksef:ro"]
+    networks: [internal, edge]
+
+  backup:
+    <<: *app
+    restart: "no"
+    profiles: [backup]
+    command: ["bun", "run", "ops/backup/cli.ts", "create"]
+    environment:
+      DATABASE_URL: postgres://inout:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/inout
+      BACKUP_PUBLIC_KEY: /run/secrets/backup-public.pem
+      BACKUP_DIR: /backups/local
+      BACKUP_OFFHOST_DIR: /backups/offhost
+    volumes:
+      - "./ops/secrets/backup-public.pem:/run/secrets/backup-public.pem:ro"
+      - "${BACKUP_LOCAL_DIR:-./backups}:/backups/local"
+      - "${BACKUP_OFFHOST_MOUNT:?mount an off-host target, e.g. NAS or rclone mount}:/backups/offhost"
+
+volumes:
+  pgdata:
+
+networks:
+  internal:
+    internal: true
+  edge: {}
