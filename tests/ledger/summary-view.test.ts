@@ -53,5 +53,9 @@ describe("month view summary", () => {
     const paid = (await c.get("/api/v1/summary?month=2026-07")).body;
     expect(paid.openReceivables.remainingMinor - before.openReceivables.remainingMinor).toBe(14600);
     expect(paid.netCashFlowMinor - before.netCashFlowMinor).toBe(10000);
+    // The invoice list reports the same receivables total the month view uses.
+    const list = (await c.get("/api/v1/invoicing/invoices")).body;
+    expect(list.openReceivables).toEqual(paid.openReceivables);
+    expect(list.invoices.find((i: any) => i.id === d.body.id).remainingMinor).toBe(14600);
   });
 });

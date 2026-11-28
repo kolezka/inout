@@ -12,6 +12,30 @@ const DOC = "M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm7 1.5V
 const DOTS = "M5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm7 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm7 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z";
 export const SPARK = "M12 2l2.2 6.3L20.5 10l-6.3 2.2L12 18.5l-2.2-6.3L3.5 10l6.3-1.7zM19 15l1 2.6 2.6 1-2.6 1L19 22l-1-2.4-2.6-1 2.6-1z";
 
+const PHONE = "M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm0 3v13h8V5zm3 14.5v1h2v-1z";
+const SHOP = "M3 9l1.5-5h15L21 9a3 3 0 0 1-5 2.2A3 3 0 0 1 12 12a3 3 0 0 1-4-.8A3 3 0 0 1 3 9zm2 4.5c1 .4 2.1.4 3 0a4.5 4.5 0 0 0 4 0 4.5 4.5 0 0 0 4 0c.9.4 2 .4 3 0V21H5zM10 16v5h4v-5z";
+const PERSON = "M12 3a4 4 0 1 1 0 8 4 4 0 0 1 0-8zm-7 17c0-3.9 3.1-7 7-7s7 3.1 7 7v1H5z";
+const LOCK = "M7 10V7a5 5 0 0 1 10 0v3h1a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V11a1 1 0 0 1 1-1zm2 0h6V7a3 3 0 0 0-6 0z";
+const SEND = "M2 21l20-9L2 3v7l14 2-14 2z";
+const CLOCK = "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm-1 5v6l5 3 .8-1.3-4.3-2.5V7z";
+const UP = "M12 4l7 8h-4.5v8h-5v-8H5z";
+const DOWN = "M12 20l-7-8h4.5V4h5v8H19z";
+
+export const MISC = {
+  phone: { path: PHONE, color: "var(--gray)" } as Tile,
+  seller: { path: SHOP, color: "var(--indigo)" } as Tile,
+  person: { path: PERSON, color: "var(--blue)" } as Tile,
+  lock: { path: LOCK, color: "var(--gray)" } as Tile,
+  ksef: { path: SEND, color: "var(--teal)" } as Tile,
+  due: { path: CLOCK, color: "var(--orange)" } as Tile,
+  paid: { path: CASH, color: "var(--green)" } as Tile,
+  doc: { path: DOC, color: "var(--indigo)" } as Tile,
+  draft: { path: DOC, color: "var(--gray)" } as Tile,
+  correction: { path: DOC, color: "var(--orange)" } as Tile,
+  up: { path: UP, color: "var(--red)" } as Tile,
+  down: { path: DOWN, color: "var(--green)" } as Tile,
+};
+
 export interface Tile { path: string; color: string; ink?: string }
 
 const BY_CODE: Record<string, Tile> = {

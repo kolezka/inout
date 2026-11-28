@@ -5,6 +5,7 @@ import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/c
 import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { addPayment, buildPreview, createDraft, deleteDraft, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
+import { openReceivables } from "../ledger/service.ts";
 
 function party(o: Record<string, unknown>) {
   const nip = normalizeNip(str(o, "nip", { max: 20 })!);
@@ -88,7 +89,11 @@ export function invoiceRoutes() {
     return c.json({ ok: true });
   });
 
-  r.get("/invoices", async (c) => c.json({ invoices: await listInvoices(c.get("deps").db) }));
+  r.get("/invoices", async (c) => {
+    const db = c.get("deps").db;
+    const [invoices, receivables] = await Promise.all([listInvoices(db), openReceivables(db)]);
+    return c.json({ invoices, openReceivables: receivables });
+  });
 
   r.post("/invoices", async (c) => {
     const deps = c.get("deps");
