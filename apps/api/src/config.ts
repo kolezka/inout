@@ -26,15 +26,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (u.pathname !== "/" || u.search || u.hash) throw new ConfigError(`${originVar} must be an origin without a path, got ${u.origin}${u.pathname}`);
   const publicOrigin = u.origin;
   const prod = env.NODE_ENV === "production";
-  // Plain http in production is an explicit owner choice: password and session cookie then travel unencrypted.
-  const allowHttp = env.ALLOW_INSECURE_HTTP === "true";
-  if (prod && u.protocol !== "https:" && allowHttp) {
-    console.warn(JSON.stringify({ level: "warn", msg: "serving over plain http in production (ALLOW_INSECURE_HTTP=true); login and session are not encrypted" }));
-  }
-  if (prod && u.protocol !== "https:" && !allowHttp) {
-    throw new ConfigError(
-      `${originVar} must use https in production, got ${u.origin}. Set the app domain to https://<domain>, set INOUT_PUBLIC_ORIGIN=https://<domain>, or accept plain http with ALLOW_INSECURE_HTTP=true.`,
-    );
+  // http is allowed (owner decision); the warning keeps the trade-off visible in the logs.
+  if (prod && u.protocol !== "https:") {
+    console.warn(JSON.stringify({ level: "warn", msg: `serving over plain http (${u.origin}); login and session are not encrypted` }));
   }
   const port = Number(env.PORT ?? 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ConfigError("PORT is invalid");

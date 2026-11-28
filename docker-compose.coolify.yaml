@@ -51,10 +51,8 @@ services:
       <<: *env
       SERVICE_URL_APP_3000: ""
       PUBLIC_ORIGIN: ${SERVICE_URL_APP}
-      # Set to https://<domain> when the generated service URL is http (TLS ends at Cloudflare or another proxy).
+      # Optional: the exact address the browser uses, when it differs from the Coolify domain.
       INOUT_PUBLIC_ORIGIN: ${INOUT_PUBLIC_ORIGIN:-}
-      # "true" lets production run on plain http. Login and session cookie are then unencrypted.
-      ALLOW_INSECURE_HTTP: ${ALLOW_INSECURE_HTTP:-false}
       PORT: "3000"
       # Coolify's proxy appends the real client address as the last X-Forwarded-For entry.
       TRUST_PROXY: "true"

@@ -5,7 +5,7 @@ Production deploy needs explicit owner approval. Nothing here runs automatically
 ## Host prerequisites
 
 - Docker Engine with Compose v2, a TLS reverse proxy (Caddy, Traefik or nginx) forwarding to `127.0.0.1:3000`.
-- `PUBLIC_ORIGIN=https://<host>`; the app refuses to start in production without https.
+- `PUBLIC_ORIGIN=https://<host>` (or `http://<host>`: allowed, but the app logs a warning because login and session are then unencrypted).
 - An off-host backup target mounted on the host (NAS share, rclone mount, second disk on another machine). One copy on one machine is not a backup.
 
 ## Files on the host (never in git)
