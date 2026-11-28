@@ -29,6 +29,19 @@ async function main() {
       if (err) throw new Error(err);
       await db`insert into owner (id, username, password_hash) values (1, ${arg}, ${await hashPassword(pw)})`;
       console.log(`owner "${arg}" created`);
+    } else if (cmd === "ensure") {
+      // Idempotent bootstrap for platforms without a shell: creates the owner from env once, then does nothing.
+      const [exists] = await db`select username from owner where id = 1`;
+      const username = process.env.INOUT_OWNER_USERNAME;
+      if (exists) console.log(`owner "${exists.username}" exists; nothing to do`);
+      else if (!username || !process.env.INOUT_OWNER_PASSWORD) console.log("no owner yet; set INOUT_OWNER_USERNAME and INOUT_OWNER_PASSWORD to create one");
+      else {
+        if (!/^[a-zA-Z0-9._-]{3,100}$/.test(username)) throw new Error("INOUT_OWNER_USERNAME is invalid");
+        const err = validateNewPassword(process.env.INOUT_OWNER_PASSWORD);
+        if (err) throw new Error(err);
+        await db`insert into owner (id, username, password_hash) values (1, ${username}, ${await hashPassword(process.env.INOUT_OWNER_PASSWORD)}) on conflict (id) do nothing`;
+        console.log(`owner "${username}" created`);
+      }
     } else if (cmd === "reset-password") {
       const pw = await readPassword();
       const err = validateNewPassword(pw);

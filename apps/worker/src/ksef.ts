@@ -12,6 +12,16 @@ export interface KsefCredentials {
   keyPem: string;
 }
 
+/** Credentials from env (KSEF_NIP, KSEF_SEAL_CERT_PEM, KSEF_SEAL_KEY_PEM), for platforms without secret files. null when none is set. */
+export function credentialsFromEnv(env: Record<string, string | undefined>): KsefCredentials | null {
+  const nip = env.KSEF_NIP?.trim();
+  const certPem = env.KSEF_SEAL_CERT_PEM?.trim();
+  const keyPem = env.KSEF_SEAL_KEY_PEM?.trim();
+  if (!nip && !certPem && !keyPem) return null;
+  if (!nip || !certPem || !keyPem) throw new Error("set all of KSEF_NIP, KSEF_SEAL_CERT_PEM and KSEF_SEAL_KEY_PEM, or none");
+  return { nip, certPem, keyPem };
+}
+
 export function loadCredentials(dir: string): KsefCredentials {
   const read = (f: string) => readFileSync(join(dir, f), "utf8").trim();
   return { nip: read("nip"), certPem: read("seal-cert.pem"), keyPem: read("seal-key.pem") };
@@ -71,16 +81,25 @@ if (import.meta.main) {
   }
   const dir = process.env.KSEF_SECRETS_DIR;
   const url = process.env.DATABASE_URL;
-  if (!dir || !url) {
-    console.error("DATABASE_URL and KSEF_SECRETS_DIR are required");
+  if (!url) {
+    console.error("DATABASE_URL is required");
     process.exit(2);
   }
-  let creds: KsefCredentials;
+  let creds: KsefCredentials | null = null;
   try {
-    creds = loadCredentials(dir);
+    creds = credentialsFromEnv(process.env) ?? (dir ? loadCredentials(dir) : null);
   } catch (e) {
-    console.error(`KSeF credentials missing in ${dir} (need nip, seal-cert.pem, seal-key.pem): ${(e as Error).message}`);
+    console.error(`KSeF credentials missing or incomplete${dir ? ` in ${dir}` : ""} (need nip, seal-cert.pem, seal-key.pem): ${(e as Error).message}`);
     process.exit(2);
+  }
+  if (!creds) {
+    // Nothing configured at all: stay up and say so, instead of crash-looping under a restart policy.
+    log("warn", "KSeF delivery disabled: no credentials configured", { event: "worker_disabled" });
+    await new Promise<void>((resolve) => {
+      process.on("SIGTERM", resolve);
+      process.on("SIGINT", resolve);
+    });
+    process.exit(0);
   }
   const db = createDb(url, { max: 2 });
   const gw = createGateway(createKsefClient({ environment: env, allowProduction }), creds);
