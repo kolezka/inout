@@ -23,6 +23,13 @@ describe("public origin config", () => {
     expect(loadConfig({ ...base, PUBLIC_ORIGIN: "https://inout.example.com", INOUT_PUBLIC_ORIGIN: "" }).publicOrigin).toBe("https://inout.example.com");
   });
 
+  test("ALLOW_INSECURE_HTTP=true runs production on http; any other value refuses", () => {
+    expect(loadConfig({ ...base, PUBLIC_ORIGIN: "http://inout.example.com:3000", ALLOW_INSECURE_HTTP: "true" }).publicOrigin).toBe("http://inout.example.com:3000");
+    for (const v of ["false", "1", "yes", ""]) {
+      expect(() => loadConfig({ ...base, PUBLIC_ORIGIN: "http://inout.example.com", ALLOW_INSECURE_HTTP: v })).toThrow(ConfigError);
+    }
+  });
+
   test("development still accepts http", () => {
     expect(loadConfig({ ...base, NODE_ENV: "development", PUBLIC_ORIGIN: "http://localhost:3000" }).publicOrigin).toBe("http://localhost:3000");
   });
