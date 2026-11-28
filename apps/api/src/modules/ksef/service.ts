@@ -1,0 +1,114 @@
+import type { Db } from "../../db.ts";
+import { fail } from "../../../../../packages/contracts/src/index.ts";
+import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
+import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
+import { buildFa3Xml, sha256Base64, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
+import { isoDate } from "../invoices/service.ts";
+
+export const KSEF_QUEUE = "ksef";
+const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw" };
+
+export function fa3InputFromInvoice(inv: any): Fa3Input {
+  const t = inv.totals_snapshot as InvoiceTotals;
+  const s = inv.seller_snapshot;
+  const b = inv.buyer_snapshot;
+  const issueDate = isoDate(inv.issue_date);
+  const saleDate = isoDate(inv.sale_date);
+  return {
+    seller: { nip: s.nip, name: s.name, address: { countryCode: "PL", line1: s.addressLine1, line2: s.addressLine2 || undefined }, email: s.email || undefined },
+    buyer: { nip: b.nip, name: b.name, address: { countryCode: "PL", line1: b.addressLine1, line2: b.addressLine2 || undefined }, email: b.email || undefined },
+    invoiceNumber: inv.number,
+    issueDate,
+    issuePlace: inv.place_of_issue || undefined,
+    saleDate: saleDate !== issueDate ? saleDate : undefined,
+    currency: "PLN",
+    lines: t.lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, netAmount: minorToDecimalString(l.netMinor), vatRate: RATE_MAP[l.vatRate]! })),
+    totals: t.byRate.map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: RATE_MAP[r.vatRate] === "0 KR" || r.vatRate === "zw" ? undefined : minorToDecimalString(r.vatMinor) })),
+    grossTotal: minorToDecimalString(t.grossMinor),
+    createdAt: new Date(inv.issued_at),
+    systemInfo: "InOut",
+    payment: {
+      dueDate: isoDate(inv.due_date),
+      form: inv.payment_method === "cash" ? "1" : inv.payment_method === "card" ? "2" : "6",
+      bankAccount: s.bankAccount || undefined,
+    },
+  };
+}
+
+/** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
+export async function enqueueKsef(db: Db, invoiceId: string) {
+  return db.begin(async (tx) => {
+    const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
+    if (existing) return { submissionId: existing.id, state: existing.state, created: false };
+    if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
+    if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "Sending corrections (KOR) to KSeF is not implemented yet; the correction is issued in the app only", 422);
+    if (inv.environment === "prod" && process.env.KSEF_ALLOW_PRODUCTION !== "true") throw fail("forbidden", "Production KSeF delivery is disabled", 403);
+    const seller = inv.seller_snapshot;
+    if (seller.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
+    let xml: string;
+    try {
+      xml = buildFa3Xml(fa3InputFromInvoice(inv));
+    } catch (e: any) {
+      throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
+    }
+    const hash = sha256Base64(xml);
+    const [sub] = await tx`
+      insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
+      values (${invoiceId}, ${inv.environment}, ${"FA (3) 1-0E"}, ${xml}, ${hash}) returning id`;
+    await tx`insert into jobs (queue, payload, dedupe_key) values (${KSEF_QUEUE}, ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
+    await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'queued')`;
+    return { submissionId: sub.id, state: "queued", created: true };
+  });
+}
+
+export async function ksefDetail(db: Db, invoiceId: string) {
+  const [k] = await db`select * from ksef_submissions where invoice_id = ${invoiceId}`;
+  if (!k) return { state: "not_sent" };
+  const attempts = await db`select kind, outcome, detail, at from ksef_attempts where submission_id = ${k.id} order by id`;
+  const [job] = await db`select state, attempts, run_at, last_error from jobs where dedupe_key = ${"ksef:" + k.id}`;
+  return {
+    submissionId: k.id,
+    environment: k.environment,
+    state: k.state,
+    schema: k.schema_code,
+    xmlSha256: k.xml_sha256_b64,
+    sessionReference: k.session_reference,
+    invoiceReference: k.invoice_reference,
+    ksefNumber: k.ksef_number,
+    statusCode: k.status_code,
+    statusDescription: k.status_description,
+    acceptedAt: k.accepted_at,
+    upoAvailable: !!k.upo_xml,
+    upoSha256: k.upo_sha256,
+    lastError: k.last_error,
+    operatorNote: k.operator_note,
+    job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, lastError: job.last_error } : null,
+    attempts: attempts.map((a: any) => ({ kind: a.kind, outcome: a.outcome, detail: a.detail, at: a.at })),
+  };
+}
+
+/**
+ * Operator actions for submissions stopped at needs_reconciliation:
+ * - retry_reconcile: look up the remote state again (never resends by itself).
+ * - mark_rejected_resend: operator confirmed in KSeF that nothing was accepted; allow one new send.
+ */
+export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend", note: string) {
+  return db.begin(async (tx) => {
+    const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    if (!k) throw fail("not_found", "No KSeF submission", 404);
+    if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
+      throw fail("conflict", `Operator action not allowed in state ${k.state}`, 409);
+    }
+    const nextState = action === "retry_reconcile" ? "submitted" : "queued";
+    const phase = action === "retry_reconcile" ? "reconcile" : "send";
+    await tx`update ksef_submissions set state = ${nextState}, operator_note = ${note},
+      session_reference = case when ${phase} = 'send' then null else session_reference end,
+      invoice_reference = case when ${phase} = 'send' then null else invoice_reference end,
+      last_error = null, updated_at = now() where id = ${k.id}`;
+    await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, payload = ${{ submissionId: k.id, phase }}, updated_at = now() where dedupe_key = ${"ksef:" + k.id}`;
+    await tx`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${k.id}, 'operator', ${action}, ${{ note }})`;
+    return { state: nextState };
+  });
+}

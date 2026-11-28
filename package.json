@@ -1,0 +1,32 @@
+{
+  "name": "inout",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "db:migrate": "bun run scripts/migrate.ts",
+    "db:dev": "bun run scripts/dev-db.ts",
+    "build": "bun run scripts/build-web.ts",
+    "start": "bun run apps/api/src/server.ts",
+    "worker": "bun run apps/worker/src/ksef.ts",
+    "owner": "bun run scripts/owner.ts",
+    "check": "tsc --noEmit -p .",
+    "check:web": "bun run scripts/check-web.ts",
+    "test:e2e": "bun run tests/e2e/run.ts"
+  },
+  "dependencies": {
+    "hono": "4.13.23",
+    "svelte": "5.59.2"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "embedded-postgres": "18.7.0-beta.19",
+    "typescript": "7.0.2"
+  },
+  "trustedDependencies": [
+    "@embedded-postgres/linux-x64"
+  ]
+}

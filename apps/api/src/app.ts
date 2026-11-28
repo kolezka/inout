@@ -1,0 +1,90 @@
+import { Hono } from "hono";
+import { secureHeaders } from "hono/secure-headers";
+import { join, normalize } from "node:path";
+import type { Deps, Env } from "./context.ts";
+import { dbReady } from "./db.ts";
+import { ApiError } from "../../../packages/contracts/src/index.ts";
+import { authRoutes } from "./modules/auth/routes.ts";
+import { ledgerRoutes } from "./modules/ledger/routes.ts";
+import { deviceRoutes, shortcutIngestRoutes } from "./modules/shortcuts/routes.ts";
+import { invoiceRoutes } from "./modules/invoices/routes.ts";
+import { insightsRoutes } from "./modules/insights/routes.ts";
+import { log } from "./log.ts";
+
+const MAX_BODY = 256 * 1024;
+
+export function createApp(deps: Deps) {
+  const app = new Hono<Env>();
+
+  app.use("*", async (c, next) => {
+    c.set("deps", deps);
+    const len = Number(c.req.header("content-length") ?? 0);
+    if (len > MAX_BODY) return c.json({ error: { code: "validation_failed", message: "Body too large" } }, 413);
+    const started = performance.now();
+    await next();
+    // Method, route and status only. No bodies, query strings or headers.
+    if (c.req.path.startsWith("/api/")) {
+      log("info", "http", { method: c.req.method, route: c.req.routePath, status: c.res.status, ms: Math.round(performance.now() - started) });
+    }
+  });
+
+  app.use(
+    "*",
+    secureHeaders({
+      contentSecurityPolicy: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'"],
+        imgSrc: ["'self'", "data:"],
+        connectSrc: ["'self'"],
+        frameAncestors: ["'none'"],
+        formAction: ["'self'"],
+        baseUri: ["'none'"],
+      },
+      referrerPolicy: "no-referrer",
+    }),
+  );
+
+  app.onError((err, c) => {
+    if (err instanceof ApiError) {
+      return c.json({ error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) } }, err.status as any);
+    }
+    const pgCode = (err as any)?.errno ?? (err as any)?.code;
+    if (pgCode === "P0001") return c.json({ error: { code: "invoice_frozen", message: "Issued invoices cannot be changed; create a correction" } }, 409);
+    log("error", "unhandled", { route: c.req.routePath, name: err.name, pgCode: typeof pgCode === "string" ? pgCode : undefined });
+    return c.json({ error: { code: "internal", message: "Internal error" } }, 500);
+  });
+
+  app.get("/health/live", (c) => c.json({ status: "live" }));
+  app.get("/health/ready", async (c) => {
+    const ok = await dbReady(deps.db);
+    return c.json({ status: ok ? "ready" : "not_ready", db: ok }, ok ? 200 : 503);
+  });
+
+  const api = new Hono<Env>();
+  api.route("/auth", authRoutes());
+  api.route("/shortcuts", shortcutIngestRoutes());
+  api.route("/devices", deviceRoutes());
+  api.route("/invoicing", invoiceRoutes());
+  api.route("/insights", insightsRoutes());
+  api.route("/", ledgerRoutes());
+  app.route("/api/v1", api);
+
+  app.all("/api/*", (c) => c.json({ error: { code: "not_found", message: "Not found" } }, 404));
+
+  if (deps.config.staticDir) {
+    const root = deps.config.staticDir;
+    app.get("*", async (c) => {
+      const rel = normalize(decodeURIComponent(c.req.path)).replace(/^(\.\.[/\\])+/, "");
+      const candidate = join(root, rel);
+      if (candidate.startsWith(root) && rel !== "/" && (await Bun.file(candidate).exists())) {
+        const immutable = /\.[0-9a-z]{8}\.(js|css)$/.test(candidate);
+        return new Response(Bun.file(candidate), { headers: { "cache-control": immutable ? "public, max-age=31536000, immutable" : "no-cache" } });
+      }
+      // SPA fallback
+      return new Response(Bun.file(join(root, "index.html")), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
+    });
+  }
+
+  return app;
+}

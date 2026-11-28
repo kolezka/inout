@@ -1,0 +1,33 @@
+import { createApp } from "./app.ts";
+import { ConfigError, loadConfig } from "./config.ts";
+import { createDb } from "./db.ts";
+import { log } from "./log.ts";
+
+let config;
+try {
+  config = loadConfig();
+} catch (e) {
+  if (e instanceof ConfigError) {
+    console.error(`config error: ${e.message}`);
+    process.exit(2);
+  }
+  throw e;
+}
+
+const db = createDb(config.databaseUrl);
+const app = createApp({ db, config });
+
+const server = Bun.serve({
+  port: config.port,
+  hostname: process.env.HOST ?? "0.0.0.0",
+  fetch: (req, srv) => app.fetch(req, srv),
+});
+log("info", "listening", { event: "start", port: server.port, ai: !!config.ai, ksef: config.ksefEnvironment });
+
+const shutdown = async () => {
+  server.stop();
+  await db.close({ timeout: 5 });
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
