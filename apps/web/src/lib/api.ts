@@ -1,0 +1,105 @@
+// Thin fetch wrapper. Same-origin cookies; the server checks Origin on writes.
+export class ApiFailure extends Error {
+  constructor(public status: number, public code: string, message: string, public details?: unknown) {
+    super(message);
+  }
+}
+
+let onUnauthorized: () => void = () => {};
+export function setUnauthorizedHandler(fn: () => void) {
+  onUnauthorized = fn;
+}
+
+export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api/v1${path}`, {
+    method,
+    credentials: "same-origin",
+    headers: body === undefined ? {} : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const ct = res.headers.get("content-type") ?? "";
+  const data = ct.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/auth/login")) onUnauthorized();
+    const e = (data as any)?.error;
+    throw new ApiFailure(res.status, e?.code ?? "http_error", e?.message ?? `HTTP ${res.status}`, e?.details);
+  }
+  return data as T;
+}
+
+export const get = <T = any>(p: string) => api<T>("GET", p);
+export const post = <T = any>(p: string, b: unknown = {}) => api<T>("POST", p, b);
+export const put = <T = any>(p: string, b: unknown) => api<T>("PUT", p, b);
+export const del = <T = any>(p: string) => api<T>("DELETE", p);
+
+const fmt = new Intl.NumberFormat("pl-PL", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/** Display only. Amounts are always integers in grosze; this never feeds back into arithmetic. */
+export function money(minor: number | null | undefined): string {
+  if (minor == null) return "—";
+  return `${fmt.format(minor / 100)} zł`;
+}
+
+/** Parses "12,34" / "12.34" / "1 234,5" into grosze. Rejects more than 2 decimals. */
+export function parseMoney(input: string): number | null {
+  const s = input.trim().replace(/[\s\u00a0]/g, "").replace(/zł$/i, "").replace(",", ".");
+  if (!/^\d{1,9}(\.\d{1,2})?$/.test(s)) return null;
+  const [i, f = ""] = s.split(".");
+  return Number(i) * 100 + Number((f + "00").slice(0, 2));
+}
+
+export function currentMonth(d = new Date()): string {
+  const p = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw", year: "numeric", month: "2-digit" }).formatToParts(d);
+  return `${p.find((x) => x.type === "year")!.value}-${p.find((x) => x.type === "month")!.value}`;
+}
+
+export function shiftMonth(m: string, delta: number): string {
+  const [y, mo] = m.split("-").map(Number) as [number, number];
+  const t = y * 12 + (mo - 1) + delta;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, "0")}`;
+}
+
+export function monthLabel(m: string): string {
+  const [y, mo] = m.split("-").map(Number) as [number, number];
+  const s = new Intl.DateTimeFormat("pl-PL", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(y, mo - 1, 15)));
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** "YYYY-MM-DDTHH:mm" in Warsaw local time, for datetime-local inputs. */
+export function localNow(d = new Date()): string {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+      .formatToParts(d)
+      .map((x) => [x.type, x.value]),
+  );
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+}
+
+/** Converts a Warsaw wall-clock "YYYY-MM-DDTHH:mm" to an ISO instant with the correct offset. */
+export function warsawToIso(local: string): string {
+  const guess = new Date(`${local}:00Z`);
+  for (const off of [1, 2]) {
+    const cand = new Date(guess.getTime() - off * 3600_000);
+    if (localNow(cand) === local) return `${local}:00+0${off}:00`;
+  }
+  return `${local}:00+01:00`;
+}
+
+export function dateTime(iso: string): string {
+  return new Intl.DateTimeFormat("pl-PL", { timeZone: "Europe/Warsaw", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(iso));
+}
+
+export function errorText(e: unknown): string {
+  if (e instanceof ApiFailure) return MESSAGES[e.code] ?? e.message;
+  return "Coś poszło nie tak. Spróbuj ponownie.";
+}
+
+const MESSAGES: Record<string, string> = {
+  invalid_credentials: "Nieprawidłowy login lub hasło.",
+  rate_limited: "Za dużo prób. Spróbuj za kilka minut.",
+  invalid_amount: "Nieprawidłowa kwota.",
+  version_conflict: "Ten wpis zmienił się w międzyczasie. Odśwież i spróbuj ponownie.",
+  linked_to_invoice: "Ta płatność jest powiązana z fakturą. Najpierw odłącz ją od faktury.",
+  over_allocation: "Kwota przekracza pozostałą należność lub wolną część płatności.",
+  invoice_frozen: "Wystawionej faktury nie można zmienić. Użyj korekty.",
+  seller_not_configured: "Uzupełnij dane sprzedawcy w Ustawieniach.",
+};

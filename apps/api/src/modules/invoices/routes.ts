@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/contracts/src/index.ts";
-import { isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
+import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { addPayment, buildPreview, createDraft, deleteDraft, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 
@@ -26,6 +26,19 @@ function ver(o: Record<string, unknown>) {
 export function invoiceRoutes() {
   const r = new Hono<Env>();
   r.use("*", requireSession);
+
+  // Stateless totals for the editor, so the browser never does invoice arithmetic.
+  r.post("/totals", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    if (!Array.isArray(o.lines)) throw fail("validation_failed", "lines must be an array", 400, { field: "lines" });
+    try {
+      const t = computeLines(o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? "") })) as any);
+      return c.json({ totals: { netMinor: t.netMinor, vatMinor: t.vatMinor, grossMinor: t.grossMinor, byRate: t.byRate } });
+    } catch (e) {
+      if (e instanceof InvoiceRuleError) throw fail("validation_failed", e.message, 400, e.field ? { field: e.field } : undefined);
+      throw e;
+    }
+  });
 
   r.get("/seller", async (c) => {
     const [s] = await c.get("deps").db`select * from seller_profile where id = 1`;
