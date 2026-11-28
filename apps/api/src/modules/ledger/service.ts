@@ -142,12 +142,13 @@ export interface MonthSummary {
   byScope: { scope: string; direction: string; amountMinor: number }[];
 }
 
-export async function monthSummary(db: Db, m: string): Promise<MonthSummary> {
+export async function monthSummary(db: Db, m: string, onlyScope?: "personal" | "business"): Promise<MonthSummary> {
   const { start, end } = monthBounds(m);
   const rows: any[] = await db`
     select t.direction, t.amount_minor, t.scope, t.category_id, c.code, c.name from transactions t
     left join categories c on c.id = t.category_id
     where t.voided_at is null
+      and (${onlyScope ?? null}::text is null or t.scope = ${onlyScope ?? null})
       and t.occurred_at >= (${start}::date::timestamp at time zone ${TIME_ZONE})
       and t.occurred_at < (${end}::date::timestamp at time zone ${TIME_ZONE})`;
   let income = 0n;
@@ -184,4 +185,16 @@ export async function monthSummary(db: Db, m: string): Promise<MonthSummary> {
       .sort((a, b) => b.amountMinor - a.amountMinor),
     byScope: [...scope.values()].map((v) => ({ scope: v.scope, direction: v.direction, amountMinor: Number(v.amount) })),
   };
+}
+
+/** Unpaid remainder of issued VAT invoices, including their issued corrections. A receivable, never income. */
+export async function openReceivables(db: Db): Promise<{ count: number; remainingMinor: number }> {
+  const [r] = await db`
+    with due as (
+      select i.id,
+        i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0)
+          - coalesce((select sum(p.amount_minor) from invoice_payments p where p.invoice_id = i.id), 0) as remaining
+      from invoices i where i.kind = 'vat' and i.status = 'issued')
+    select count(*)::int as n, coalesce(sum(remaining), 0)::bigint as total from due where remaining > 0`;
+  return { count: r.n, remainingMinor: Number(r.total) };
 }

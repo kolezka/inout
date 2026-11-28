@@ -55,7 +55,7 @@
       {/each}
     </nav>
     <main>
-      {#if tab === "month"}<Month />
+      {#if tab === "month"}<Month onNavigate={go} />
       {:else if tab === "invoices"}<Invoices />
       {:else if tab === "insights"}<Insights />
       {:else}<Settings onLogout={logout} />{/if}

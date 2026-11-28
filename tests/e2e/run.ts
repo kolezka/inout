@@ -143,6 +143,12 @@ try {
 
     await page.click(".sidebar button", "Miesiąc");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
+    // Issued invoice shows as a receivable, not as income.
+    await page.waitFor("document.querySelector('[data-testid=receivables]')?.textContent.replace(/\\s/g,'').includes('246,00')");
+    await page.click(".seg button", "Firma");
+    await page.waitFor("document.querySelector('.seg button[aria-pressed=true]')?.textContent === 'Firma' && document.querySelector('[data-testid=expense]')?.textContent.replace(/\\s/g,'').startsWith('0,00')");
+    await page.click(".seg button", "Wszystko");
+    await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
 
     await page.click(".sidebar button", "Faktury");
     await page.click(".row", "TEST-FV/1/");
@@ -152,6 +158,7 @@ try {
 
     await page.click(".sidebar button", "Miesiąc");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('1233,66')");
+    if (await page.eval("!!document.querySelector('[data-testid=receivables]')")) throw new Error("paid invoice still shown as receivable");
     await page.screenshot(join(ART, "desktop-after-invoice.png"));
   });
 

@@ -2,8 +2,8 @@ import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { fail, obj, parseTransactionInput, str, uuid } from "../../../../../packages/contracts/src/index.ts";
-import { isMonth, localMonthOf } from "../../../../../packages/domain/src/ledger.ts";
-import { insertTransaction, listTransactions, monthSummary, toApiTransaction, updateTransaction, voidTransaction } from "./service.ts";
+import { isMonth, localMonthOf, previousMonth } from "../../../../../packages/domain/src/ledger.ts";
+import { insertTransaction, listTransactions, monthSummary, openReceivables, toApiTransaction, updateTransaction, voidTransaction } from "./service.ts";
 
 function monthParam(v: string | undefined, now: Date) {
   if (v === undefined) return localMonthOf(now);
@@ -95,7 +95,16 @@ export function ledgerRoutes() {
   r.get("/summary", async (c) => {
     const deps = c.get("deps");
     const month = monthParam(c.req.query("month"), deps.config.now?.() ?? new Date());
-    return c.json(await monthSummary(deps.db, month));
+    const s = c.req.query("scope");
+    if (s !== undefined && s !== "personal" && s !== "business") throw fail("validation_failed", "scope must be personal or business", 400, { field: "scope" });
+    const prev = previousMonth(month);
+    const [cur, before, receivables] = await Promise.all([monthSummary(deps.db, month, s), monthSummary(deps.db, prev, s), openReceivables(deps.db)]);
+    // Comparison and receivables are computed here so the browser never does money arithmetic.
+    const byCategory = cur.byCategory.map((r) => {
+      const p = before.byCategory.find((b) => b.direction === r.direction && b.categoryCode === r.categoryCode)?.amountMinor ?? 0;
+      return { ...r, previousMinor: p, deltaMinor: r.amountMinor - p, deltaPercent: p === 0 ? null : Math.round(((r.amountMinor - p) / p) * 100) };
+    });
+    return c.json({ ...cur, scope: s ?? null, previousMonth: prev, byCategory, openReceivables: receivables });
   });
 
   return r;
