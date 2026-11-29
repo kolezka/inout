@@ -45,6 +45,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       timeoutMs: Number(env.AI_TIMEOUT_MS ?? 15000),
     };
   }
+  const iosShortcutUrl = env.IOS_SHORTCUT_URL?.trim() || null;
+  if (iosShortcutUrl && !/^https:\/\/www\.icloud\.com\/shortcuts\/[0-9a-f]{32}$/i.test(iosShortcutUrl)) {
+    throw new ConfigError("IOS_SHORTCUT_URL must be an https://www.icloud.com/shortcuts/<id> link");
+  }
   return {
     databaseUrl,
     port,
@@ -54,5 +58,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     staticDir: env.STATIC_DIR ?? join(import.meta.dir, "..", "..", "..", "dist", "web"),
     ai,
     ksefEnvironment: ksef,
+    iosShortcutUrl,
   };
 }

@@ -84,7 +84,11 @@ export function deviceRoutes() {
         (select json_agg(json_build_object('id', dc.id, 'hint', dc.token_hint, 'createdAt', dc.created_at, 'lastUsedAt', dc.last_used_at, 'revokedAt', dc.revoked_at) order by dc.created_at desc)
          from device_credentials dc where dc.device_id = d.id) as credentials
       from devices d order by d.created_at desc`;
-    return c.json({ devices: rows.map((d: any) => ({ id: d.id, label: d.label, createdAt: d.created_at, revokedAt: d.revoked_at, credentials: d.credentials ?? [] })) });
+    const { publicOrigin, iosShortcutUrl } = c.get("deps").config;
+    return c.json({
+      devices: rows.map((d: any) => ({ id: d.id, label: d.label, createdAt: d.created_at, revokedAt: d.revoked_at, credentials: d.credentials ?? [] })),
+      shortcut: { url: iosShortcutUrl ?? null, host: publicOrigin },
+    });
   });
 
   r.post("/", async (c) => {

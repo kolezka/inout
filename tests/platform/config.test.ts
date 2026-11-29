@@ -26,3 +26,14 @@ describe("public origin config", () => {
     expect(loadConfig({ ...base, NODE_ENV: "development", PUBLIC_ORIGIN: "http://localhost:3000" }).publicOrigin).toBe("http://localhost:3000");
   });
 });
+
+describe("iOS shortcut link config", () => {
+  const ok = { ...base, PUBLIC_ORIGIN: "https://inout.example.com" };
+  test("accepts an iCloud shortcut link, empty means none", () => {
+    expect(loadConfig({ ...ok, IOS_SHORTCUT_URL: " https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef " }).iosShortcutUrl).toBe("https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef");
+    expect(loadConfig({ ...ok, IOS_SHORTCUT_URL: "" }).iosShortcutUrl).toBeNull();
+  });
+  test("refuses any other URL", () => {
+    expect(() => loadConfig({ ...ok, IOS_SHORTCUT_URL: "https://evil.example.com/shortcuts/0123456789abcdef0123456789abcdef" })).toThrow(/IOS_SHORTCUT_URL/);
+  });
+});

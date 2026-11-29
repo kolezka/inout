@@ -12,6 +12,7 @@
   const showTemplates = $derived(parts[0] === "templates");
 
   let devices = $state<any[]>([]);
+  let shortcut = $state<{ url: string | null; host: string }>({ url: null, host: "" });
   let label = $state("iPhone");
   let shownToken = $state<{ label: string; token: string } | null>(null);
   let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", email: "", vatStatus: "vat", exemptionBasis: "" });
@@ -24,6 +25,7 @@
     try {
       const [d, s] = await Promise.all([get("/devices"), get("/invoicing/seller")]);
       devices = d.devices;
+      if (d.shortcut) shortcut = d.shortcut;
       env = s.environment;
       if (s.seller) {
         seller = { ...seller, ...Object.fromEntries(Object.entries(s.seller).map(([k, v]) => [k, v ?? ""])) };
@@ -88,6 +90,7 @@
             <p class="footnote sec" style="margin:4px 0 8px">Pokazujemy go tylko raz. Wklej go do skrótu na iPhonie.</p>
             <p class="token">{shownToken.token}</p>
             <button class="textbtn" onclick={() => navigator.clipboard?.writeText(shownToken!.token)}>Kopiuj</button>
+            {#if shortcut.url}<a class="textbtn" href={shortcut.url} target="_blank" rel="noopener" data-testid="shortcut-link-token">Dodaj skrót na iPhone'a</a>{/if}
             <button class="textbtn" onclick={() => (shownToken = null)}>Gotowe</button>
           </div>
         {/if}
@@ -105,7 +108,15 @@
           <div class="row"><label for="dl">Nazwa</label><input id="dl" bind:value={label} maxlength="60" /></div>
           <button class="row" onclick={addDevice} data-testid="add-device"><span class="grow link">Dodaj urządzenie</span></button>
         </div>
-        <div class="group-f">Każde urządzenie ma własny token. Instrukcja: ios/README.md w repozytorium.</div>
+        <div class="group" style="margin-top:12px">
+          {#if shortcut.url}
+            <a class="row" href={shortcut.url} target="_blank" rel="noopener" data-testid="shortcut-link"><Tile tile={MISC.phone} /><span class="grow link">Dodaj skrót na iPhone'a<span class="footnote sec" style="display:block">Otwórz na iPhonie. Skróty zapytają o adres i token.</span></span><Chevron /></a>
+          {:else}
+            <div class="row" data-testid="shortcut-link-missing"><Tile tile={MISC.phone} /><span class="grow">Link do skrótu nie jest ustawiony<span class="footnote sec" style="display:block">Ustaw IOS_SHORTCUT_URL na serwerze (link iCloud ze Skrótów).</span></span></div>
+          {/if}
+          <div class="row"><span class="grow ellip">Adres<span class="footnote sec" style="display:block">{shortcut.host}</span></span><button class="textbtn" onclick={() => navigator.clipboard?.writeText(shortcut.host)}>Kopiuj</button></div>
+        </div>
+        <div class="group-f">Kolejność: Dodaj urządzenie, skopiuj token, otwórz link na iPhonie i wklej adres oraz token. Potem w Skrótach: Automatyzacja → + → Transakcja → uruchom skrót InOut. Instrukcja: ios/README.md.</div>
       </section>
 
       <section>

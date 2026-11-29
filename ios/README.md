@@ -6,7 +6,14 @@ Records a card payment from an Apple Wallet transaction automation. Retries neve
 
 In InOut: **Ustawienia → Skróty iOS → Dodaj urządzenie**. Copy the `dev_…` token. It is shown once. To replace it later use **Nowy token**; the old token stops working immediately and queued retries from the same device still deduplicate.
 
-## 2. Build the shortcut
+## 2. Install from the link (normal path)
+
+Once the owner has shared the shortcut (section 5) and set `IOS_SHORTCUT_URL` on the server, **Ustawienia → Skróty iOS** shows **Dodaj skrót na iPhone'a** and the host with a **Kopiuj** button.
+
+1. Open the link on the iPhone, tap **Dodaj skrót**. The import asks for the host and the `dev_…` token; paste both.
+2. Shortcuts app → **Automation → + → Transaction**. Choose the cards, "Run Immediately", action **Run Shortcut → InOut** with *Shortcut Input*. iOS does not let a shared file or link create this automation, so this step stays manual.
+
+## 2a. Build the shortcut by hand
 
 Shortcuts app → **Automation → + → Transaction** (Wallet). Choose the cards, "Is Sent" off, "Run Immediately". Action list:
 
@@ -46,3 +53,10 @@ HTTP tests in `tests/shortcuts` prove the server behaviour. They do not prove th
 2. Turn on airplane mode, pay, turn it off, let the shortcut retry → still one entry.
 3. Two separate payments of the same amount → two entries.
 4. **Nowy token** in InOut, update the shortcut, pay → recorded; the old token gets 401.
+
+## 5. Publishing the link (owner, once)
+
+1. Build the shortcut from section 2a as a normal shortcut (not inside the automation), with the host in one **Text** action and the token in another.
+2. Shortcut details → **Setup / Import Questions**: add a question for the host Text ("Adres InOut") and one for the token Text ("Token urządzenia").
+3. **Share → Copy iCloud Link**. Set it as `IOS_SHORTCUT_URL` on the server (Coolify env var) and redeploy. The token is never part of the shared link; every device pastes its own.
+4. Changing the shortcut later: share again and replace `IOS_SHORTCUT_URL`.

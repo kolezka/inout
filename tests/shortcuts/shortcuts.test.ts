@@ -124,3 +124,21 @@ describe("shortcut ingestion", () => {
     expect((await deviceReq(ctx, d.token, payload({ amountMinor: "23,50" }))).body.error.code).toBe("invalid_amount");
   });
 });
+
+describe("shortcut install link", () => {
+  test("device list returns the configured iCloud link and the host to paste", async () => {
+    const url = "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef";
+    const c = await setup({ iosShortcutUrl: url });
+    try {
+      const o = await loggedIn(c);
+      const r = await o.get("/api/v1/devices");
+      expect(r.body.shortcut).toEqual({ url, host: c.config.publicOrigin });
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("without a configured link the url is null", async () => {
+    expect((await owner.get("/api/v1/devices")).body.shortcut.url).toBeNull();
+  });
+});
