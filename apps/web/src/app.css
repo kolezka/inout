@@ -23,6 +23,7 @@
     --t1: rgba(255, 255, 255, 0.85); --t2: rgba(255, 255, 255, 0.65); --t3: rgba(255, 255, 255, 0.5);
     --bd: #424242; --split: #303030; --bg: #000; --card: #141414; --fill: rgba(255, 255, 255, 0.08); --fill2: rgba(255, 255, 255, 0.04);
     --sider: #141414; --mask: rgba(0, 0, 0, 0.65);
+    --sider-bd: #303030;
     --blue: #1668dc; --green: #49aa19; --red: #dc4446; --orange: #d87a16; --indigo: #3c58d6; --teal: #13a8a8;
     --yellow: #d8bd14; --pink: #cb2b83; --purple: #642ab5; --brown: #aa7714; --gray: #8c8c8c;
   }
@@ -71,6 +72,7 @@ main { padding: 0 0 calc(env(safe-area-inset-bottom) + 72px); }
 .btn.danger:hover:not(:disabled) { background: var(--bad-bg); border-color: var(--error); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn.block { width: 100%; }
+.btn.dashed { border-style: dashed; }
 .textbtn { border: 0; background: none; color: var(--primary-ink); min-height: 32px; padding: 0 8px; cursor: pointer; border-radius: 6px; }
 .textbtn:hover:not(:disabled) { background: var(--fill); }
 .textbtn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -132,6 +134,25 @@ button.stat:hover { border-color: var(--primary-bd); }
 .stat .f { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--split); color: var(--t2); font-size: 12px; line-height: 20px; }
 .hide-phone { display: none; }
 
+/* Descriptions (Ant Descriptions, bordered) */
+.desc { display: grid; grid-template-columns: 1fr; border: 1px solid var(--split); border-radius: 8px; overflow: hidden; background: var(--card); }
+.desc > div { display: grid; grid-template-columns: minmax(96px, 40%) minmax(0, 1fr); }
+.desc > div + div { border-top: 1px solid var(--split); }
+.desc dt { background: var(--fill2); padding: 8px 16px; color: var(--t2); }
+.desc dd { margin: 0; padding: 8px 16px; border-left: 1px solid var(--split); overflow-wrap: anywhere; }
+.tags { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Login and vertical form fields (Ant Form layout="vertical") */
+.login { max-width: 368px; margin: 0 auto; padding: 12vh 16px 24px; }
+.login-brand { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.login-brand i { width: 24px; height: 24px; border-radius: 6px; background: var(--primary-fill); }
+.login-brand .large-title { font-size: 24px; line-height: 32px; display: block; }
+.login-card { background: var(--card); border: 1px solid var(--split); border-radius: 8px; padding: 24px; }
+.field { margin-bottom: 16px; }
+.field label { display: block; padding-bottom: 8px; }
+.field input, .field select { width: 100%; min-height: 32px; padding: 4px 11px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); outline: none; }
+.field input:focus, .field select:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(5, 145, 255, 0.1); }
+
 /* Feedback (Ant Alert) */
 .error { color: var(--bad); background: var(--bad-bg); border: 1px solid var(--bad-bd); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
 .notice { background: var(--primary-bg); border: 1px solid var(--primary-bd); border-radius: 8px; padding: 8px 12px; }
@@ -146,7 +167,7 @@ button.stat:hover { border-color: var(--primary-bd); }
 @media (min-width: 900px) {
   .tabbar { display: none; }
   .shell { display: grid; grid-template-columns: 208px 1fr; }
-  .sidebar { display: block; position: sticky; top: 0; height: 100vh; background: var(--sider); color: var(--sider-t); }
+  .sidebar { display: block; position: sticky; top: 0; height: 100vh; background: var(--sider); color: var(--sider-t); border-right: 1px solid var(--sider-bd, transparent); }
   .sidebar .brand { height: 56px; display: flex; align-items: center; gap: 8px; padding: 0 24px; color: #fff; font-size: 16px; font-weight: 600; }
   .sidebar .brand i { width: 24px; height: 24px; border-radius: 6px; background: var(--primary); }
   .sidebar button { display: flex; align-items: center; gap: 12px; height: 40px; margin: 4px 8px; padding: 0 16px; border-radius: 8px; width: calc(100% - 16px); border: 0; background: none; color: inherit; cursor: pointer; text-align: left; }

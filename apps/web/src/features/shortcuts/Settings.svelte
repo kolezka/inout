@@ -54,7 +54,10 @@
       const r = await post(`/devices/${d.id}/rotate`);
       shownToken = { label: d.label, token: r.token };
     });
-  const revoke = (d: any) => run(() => post(`/devices/${d.id}/revoke`));
+  const revoke = (d: any) => {
+    if (!confirm(`Odwołać „${d.label}”? Skrót na tym urządzeniu przestanie działać. Tego nie można cofnąć.`)) return;
+    run(() => post(`/devices/${d.id}/revoke`));
+  };
   const saveSeller = (e: Event) => {
     e.preventDefault();
     run(() => put("/invoicing/seller", seller), "Zapisano dane sprzedawcy.");

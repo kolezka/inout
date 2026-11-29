@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, money, errorText } from "../../lib/api.ts";
-  import { MISC, TOTAL } from "../../lib/icons.ts";
+  import { MISC } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
   import InvoiceEditor from "./InvoiceEditor.svelte";
@@ -39,6 +39,10 @@
   const SETTLE: Record<string, [string, string]> = { unpaid: ["Nieopłacona", "b-orange"], partially_paid: ["Częściowo", "b-blue"], paid: ["Opłacona", "b-green"], nothing_due: ["Brak należności", "b-gray"] };
   const KSEF: Record<string, [string, string]> = { not_sent: ["", ""], queued: ["KSeF: w kolejce", "b-blue"], submitted: ["KSeF: wysłana", "b-blue"], accepted: ["KSeF ✓", "b-green"], rejected: ["KSeF: odrzucona", "b-red"], needs_reconciliation: ["KSeF: wymaga uwagi", "b-orange"] };
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
+  const isOverdue = (i: any) => isOpen(i) && !!i.dueDate && i.dueDate < today;
+  const counts = $derived({ open: list.filter(isOpen).length, overdue: list.filter(isOverdue).length, drafts: list.filter((i) => i.status === "draft").length });
+  const overdueMinor = $derived(list.filter(isOverdue).reduce((n, i) => n + (i.remainingMinor ?? 0), 0));
   const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", all: "Brak faktur.", drafts: "Brak szkiców." };
 </script>
 
@@ -50,23 +54,24 @@
   <InvoiceDetail id={view.id} onBack={() => (view = { kind: "list" })} onEdit={(id) => (view = { kind: "edit", id })} onOpen={(id) => (view = { kind: "detail", id })} />
 {:else}
   <header class="navbar">
-    <span></span>
     <span class="headline">Faktury</span>
-    <button class="iconbtn" aria-label="Nowa faktura" data-testid="new-invoice" onclick={() => (view = { kind: "new" })}>
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+    {#if env === "test"}<span class="badge b-blue">KSeF: testowy</span>{/if}
+    <button class="btn" data-testid="new-invoice" onclick={() => (view = { kind: "new" })}>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Wystaw fakturę
     </button>
   </header>
   <div class="wrap">
-    <h1 class="large-title" style="padding:4px 0 2px">Faktury</h1>
+    <h1 class="large-title">Faktury</h1>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
-    <div class="hero">
-      <div class="subhead sec">Do zapłaty od nabywców</div>
-      <div class="amt num" data-testid="receivables-total">{money(receivables?.remainingMinor ?? 0)}</div>
+    <div class="kpis" style="margin-bottom:16px">
+      <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{money(receivables?.remainingMinor ?? 0)}</div><div class="f">{counts.open} {counts.open === 1 ? "faktura otwarta" : "faktur otwartych"}</div></div>
+      <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueMinor > 0}>{money(overdueMinor)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
+      <div class="stat"><div class="l">Szkice</div><div class="v num">{counts.drafts}</div><div class="f">Szkic można zapisać i wystawić później</div></div>
     </div>
     <div class="seg" role="group" aria-label="Filtr faktur">
       {#each FILTERS as f}
-        <button class:on={filter === f.id} aria-pressed={filter === f.id} onclick={() => (filter = f.id)}>{f.label}</button>
+        <button class:on={filter === f.id} aria-pressed={filter === f.id} onclick={() => (filter = f.id)}>{f.label} ({f.id === "open" ? counts.open : f.id === "drafts" ? counts.drafts : list.length})</button>
       {/each}
     </div>
 
@@ -79,6 +84,7 @@
             <span class="grow">
               <span class="ellip" style="display:block">{i.number ?? "Szkic"}{i.kind === "correction" ? " (korekta)" : ""}</span>
               <span class="footnote sec ellip" style="display:block">{i.buyerName} · {i.issueDate}{isOpen(i) ? ` · termin ${i.dueDate}` : ""}</span>
+              {#if isOverdue(i)}<span class="badge b-red" style="margin-top:4px;display:inline-block">po terminie</span>{/if}
             </span>
             <span style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
               <span class="num">{money(isOpen(i) ? i.remainingMinor : i.amountDueMinor)}</span>
@@ -98,15 +104,5 @@
       </div>
     </section>
 
-    <section>
-      <div class="group-h">Nowa</div>
-      <div class="group">
-        <button class="row" onclick={() => (view = { kind: "new" })}>
-          <Tile tile={TOTAL.receivables} />
-          <span class="grow">Wystaw fakturę<span class="footnote sec" style="display:block">Szkic można zapisać i wystawić później</span></span>
-          <Chevron />
-        </button>
-      </div>
-    </section>
   </div>
 {/if}

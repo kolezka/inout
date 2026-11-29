@@ -101,6 +101,9 @@ try {
   await step("phone 390px: login", async () => {
     await page.viewport(390, 844, true);
     await page.goto(ORIGIN);
+    await page.waitFor("!!document.querySelector('#u')");
+    await layoutCheck(page, 390);
+    await visualCheck(page, "login 390px");
     await page.fill("#u", USER);
     await page.fill("#p", PASS);
     await page.click("button[type=submit]");
@@ -299,6 +302,36 @@ try {
           await visualCheck(page, `${id} ${w}px ${dark ? "dark" : "light"}`);
           await page.screenshot(join(ART, `visual-${id}-${w}-${dark ? "dark" : "light"}.png`));
         }
+        const tag = `${w}-${dark ? "dark" : "light"}`;
+        const nav = (label: string) => page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
+        // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
+        await nav("Miesiąc");
+        await page.click("[data-testid=add]");
+        await page.waitFor("!!document.querySelector('.sheet [data-testid=amount]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `entry sheet ${tag}`);
+        await page.screenshot(join(ART, `visual-entry-${tag}.png`));
+        await page.click(".sheet .textbtn", "Anuluj");
+        await nav("Faktury");
+        await page.click(".row", "TEST-FV/1/");
+        await page.waitFor("!!document.querySelector('[data-testid=settlement]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `invoice detail ${tag}`);
+        await page.screenshot(join(ART, `visual-invoice-detail-${tag}.png`));
+        await page.click(".navbar .textbtn", "Faktury");
+        await page.click("[data-testid=new-invoice]");
+        await page.waitFor("!!document.querySelector('[data-testid=line-name]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `invoice editor ${tag}`);
+        await page.screenshot(join(ART, `visual-invoice-editor-${tag}.png`));
+        await page.click(".navbar .textbtn", "Anuluj");
+        await nav("Ustawienia");
+        await page.click("[data-testid=open-categories]");
+        await page.waitFor("!!document.querySelector('[data-testid=category-list]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `categories ${tag}`);
+        await page.screenshot(join(ART, `visual-categories-${tag}.png`));
+        await page.click(".navbar .textbtn", "Ustawienia");
       }
     }
     await page.send("Emulation.setEmulatedMedia", { features: [] });
