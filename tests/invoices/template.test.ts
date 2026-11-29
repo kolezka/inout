@@ -9,7 +9,7 @@ describe("template rendering", () => {
   });
 
   test("triple braces insert raw HTML", () => {
-    expect(r("{{{t}}}", { t: "<table></table>" })).toBe("<table></table>");
+    expect(r("{{{tables.rates}}}", { tables: { rates: "<table></table>" } })).toBe("<table></table>");
   });
 
   test("dotted paths and missing values", () => {
@@ -60,8 +60,28 @@ describe("template rendering", () => {
     expect(r("a { b } c {d}", {})).toBe("a { b } c {d}");
   });
 
+  test("work is bounded even when nothing is printed: nested empty loops fail fast", () => {
+    const t = compileTemplate("{{#a}}".repeat(8) + "{{/a}}".repeat(8));
+    const start = Date.now();
+    expect(() => renderTemplate(t, { a: Array(10).fill(1) })).toThrow(TemplateError);
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  test("triple braces only print app-made tables, never owner or buyer text", () => {
+    expect(() => compileTemplate("{{{notes}}}")).toThrow(TemplateError);
+    expect(() => compileTemplate("{{{buyer.name}}}")).toThrow(TemplateError);
+    expect(r("{{{tables.lines}}}", { tables: { lines: "<table></table>" } })).toBe("<table></table>");
+  });
+
+  test("own properties only: inherited values are not reachable even through a prototype", () => {
+    const proto = { secret: "leak" };
+    const data = Object.create(proto);
+    data.shown = "ok";
+    expect(r("{{shown}}{{secret}}", data)).toBe("ok");
+  });
+
   test("nesting depth and output size are bounded", () => {
-    expect(() => compileTemplate("{{#a}}".repeat(40) + "{{/a}}".repeat(40))).toThrow(TemplateError);
+    expect(() => compileTemplate("{{#a}}".repeat(9) + "{{/a}}".repeat(9))).toThrow(TemplateError);
     const big = { xs: Array.from({ length: 2000 }, () => "x".repeat(1000)) };
     expect(() => r("{{#xs}}{{.}}{{/xs}}", big)).toThrow(TemplateError);
   });

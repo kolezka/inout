@@ -17,7 +17,11 @@ export interface Compiled {
   nodes: Node[];
 }
 
-const MAX_DEPTH = 16;
+const MAX_DEPTH = 8;
+// Every node visit counts, printed or not, so nested loops cannot spin without hitting the output cap.
+const MAX_STEPS = 200_000;
+// Raw output is reserved for HTML the app renders itself; owner and buyer text is always escaped.
+const RAW_ALLOWED = /^tables\.[A-Za-z_]+$/;
 const MAX_OUTPUT = 1_000_000;
 const PATH = /^(\.|@index|[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*)$/;
 
@@ -42,6 +46,7 @@ export function compileTemplate(src: string): Compiled {
     i = close + (raw ? 3 : 2);
     if (raw) {
       if (!PATH.test(inner)) throw new TemplateError(`invalid name "${inner}"`, line);
+      if (!RAW_ALLOWED.test(inner)) throw new TemplateError(`"{{{${inner}}}}" is not allowed; use {{${inner}}} (raw output is only for tables.*)`, line);
       cur.push({ t: "var", path: inner, raw: true });
       continue;
     }
@@ -112,8 +117,10 @@ export function renderTemplate(c: Compiled, data: unknown): string {
     if (size > MAX_OUTPUT) throw new TemplateError(`output exceeds ${MAX_OUTPUT} characters`, 0);
     out.push(s);
   };
+  let steps = 0;
   const walk = (nodes: Node[], stack: Frame[]) => {
     for (const n of nodes) {
+      if (++steps > MAX_STEPS) throw new TemplateError(`template does more than ${MAX_STEPS} steps; check nested loops`, n.t === "section" ? n.line : 0);
       if (n.t === "text") push(n.v);
       else if (n.t === "var") {
         const s = printable(lookup(stack, n.path));

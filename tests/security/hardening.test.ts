@@ -67,7 +67,7 @@ describe("HTTP hardening", () => {
       const d = await c.post("/api/v1/invoicing/invoices", { buyerId, issueDate: "2026-06-01", saleDate: "2026-06-01", dueDate: "2026-06-15", lines: [{ name: "U", unit: "szt.", quantity: "1", unitNetPrice: "1.00", vatRate: "23" }] });
       const r = await c.get(`/api/v1/invoicing/invoices/${d.body.id}/preview`);
       expect(r.status).toBe(200);
-      expect(r.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'");
+      expect(r.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'");
     } finally {
       await s.close();
     }

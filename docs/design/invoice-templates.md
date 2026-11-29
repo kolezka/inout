@@ -16,6 +16,14 @@ The owner edits the HTML/CSS of the invoice document in the web UI and downloads
 - **PDF of an issued invoice is rendered from the stored `document_html`**, so it always matches the hashed document. It is not stored; it is regenerated on request (deterministic input, cheap).
 - **Draft preview** renders the selected template with the draft's data and the "PODGLĄD SZKICU" banner, which templates cannot remove (the app injects it outside the template).
 
+## Limits of the template language
+
+- `{{x}}` escapes HTML text and attribute quotes. It does not make a value safe as a URL (`href="{{x}}"` can carry `javascript:`), inside `<style>`, or in an unquoted attribute. Nothing in the document can run: the PDF page has scripts disabled and all requests failed, and the HTML routes send `default-src 'none'`. So the risk is limited to a broken layout, and only the owner writes templates.
+- `{{{raw}}}` is accepted only for `tables.*`, the HTML tables the app builds. Owner and buyer text is always escaped.
+- Rendering is capped at 200,000 steps, 8 nested sections and 1,000,000 output characters.
+- PDF rendering runs one job at a time with a 10 s deadline. Past the deadline the browser is killed and restarted on the next request. Documents taller than about 50 A4 pages are refused.
+- Required fields are checked on a VAT sample and a correction sample. With the browser, a field counts only if it is laid out on the printed page, at least 6px, not nearly transparent and at least 3:1 against white. `file://` is refused by Chromium for the `about:blank` document; network requests are failed by the Fetch handler. Tests assert both.
+
 ## API
 
 - `GET /invoicing/templates` list (id, name, isDefault, builtin, latest version, updatedAt).
