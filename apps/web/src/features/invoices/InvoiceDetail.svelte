@@ -127,6 +127,7 @@
               <div class="group">
                 <button class="row" onclick={() => onEdit(id)}><span class="grow link">Edytuj</span><Chevron /></button>
                 <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener"><span class="grow link">Podgląd</span><Chevron /></a>
+                <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/pdf?inline=1" target="_blank" rel="noopener"><span class="grow link">Podgląd PDF</span><Chevron /></a>
               </div>
               <div class="group-f">Szkic nie jest jeszcze fakturą. Wystawienie nadaje numer i zamraża dokument. Nie zmienia salda.</div>
             </section>
@@ -197,7 +198,8 @@
             <section>
               <div class="group-h">Dokument</div>
               <div class="group">
-                <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download"><Tile tile={MISC.doc} /><span class="grow">Pobierz dokument</span><Chevron /></a>
+                <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf"><Tile tile={MISC.doc} /><span class="grow">Pobierz PDF</span><Chevron /></a>
+                <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download"><Tile tile={MISC.doc} /><span class="grow">Pobierz HTML</span><Chevron /></a>
                 {#if inv.kind === "vat"}<button class="row" onclick={() => (correcting = true)}><Tile tile={MISC.correction} /><span class="grow">Wystaw korektę</span><Chevron /></button>{/if}
                 {#each inv.corrections ?? [] as k}
                   <button class="row" onclick={() => onOpen(k.id)}><Tile tile={MISC.correction} /><span class="grow">{k.number ?? "Szkic korekty"}</span><span class="badge b-gray">{k.status === "draft" ? "Szkic" : "Wystawiona"}</span><Chevron /></button>

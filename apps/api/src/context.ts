@@ -1,5 +1,6 @@
 import type { Db } from "./db.ts";
 import type { InsightsProvider } from "../../../integrations/ai/provider.ts";
+import type { PdfRenderer } from "./modules/invoices/pdf.ts";
 
 export interface AppConfig {
   publicOrigin: string;
@@ -16,6 +17,8 @@ export interface AppConfig {
 export interface Deps {
   db: Db;
   config: AppConfig;
+  /** HTML to PDF. Absent means PDF downloads answer 503. */
+  pdf?: PdfRenderer;
 }
 
 export interface SessionInfo {

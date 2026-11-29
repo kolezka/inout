@@ -5,8 +5,10 @@
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
   import Categories from "../categories/Categories.svelte";
+  import Templates from "../invoices/Templates.svelte";
   let { onLogout }: { onLogout: () => void } = $props();
   let showCategories = $state(false);
+  let showTemplates = $state(false);
 
   let devices = $state<any[]>([]);
   let label = $state("iPhone");
@@ -67,6 +69,8 @@
 
 {#if showCategories}
 <Categories onBack={() => (showCategories = false)} />
+{:else if showTemplates}
+<Templates onBack={() => (showTemplates = false)} />
 {:else}
 <header class="navbar"><span></span><span class="headline">Ustawienia</span><span></span></header>
 <div class="wrap">
@@ -108,6 +112,7 @@
         <div class="group-h">Wpisy</div>
         <div class="group">
           <button class="row" onclick={() => (showCategories = true)} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
+          <button class="row" onclick={() => (showTemplates = true)} data-testid="open-templates"><Tile tile={MISC.doc} /><span class="grow">Szablony faktur<span class="footnote sec" style="display:block">Wygląd dokumentu i PDF</span></span><Chevron /></button>
         </div>
       </section>
 

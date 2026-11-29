@@ -6,6 +6,7 @@ import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../
 import { addPayment, buildPreview, createDraft, deleteDraft, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
+import { BUILTIN_ID, checkTemplate, createTemplate, getTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
 
 function party(o: Record<string, unknown>) {
   const nip = normalizeNip(str(o, "nip", { max: 20 })!);
@@ -22,6 +23,14 @@ function party(o: Record<string, unknown>) {
 function ver(o: Record<string, unknown>) {
   if (typeof o.version !== "number") throw fail("validation_failed", "version is required", 400, { field: "version" });
   return o.version;
+}
+
+const templateIdParam = (v: string) => (v === BUILTIN_ID ? v : uuid(v, "id"));
+function templateHtml(o: Record<string, unknown>): string {
+  const html = o.html;
+  if (typeof html !== "string" || !html.trim()) throw fail("validation_failed", "html is required", 400, { field: "html" });
+  if (html.length > 200_000) throw fail("validation_failed", "Template is too long", 400, { field: "html" });
+  return html;
 }
 
 export function invoiceRoutes() {
@@ -150,6 +159,53 @@ export function invoiceRoutes() {
         "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
       },
     });
+  });
+
+  r.get("/invoices/:id/pdf", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
+    const [inv] = await deps.db`select number, status from invoices where id = ${id}`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    // Issued: rendered from the stored, hashed document, so the PDF always matches it.
+    const html = await buildPreview(deps.db, id);
+    const pdf = await deps.pdf.render(html);
+    const file = inv.status === "issued" ? `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.pdf` : "szkic-faktury.pdf";
+    return new Response(pdf, { headers: { "content-type": "application/pdf", "content-disposition": `${c.req.query("inline") === "1" ? "inline" : "attachment"}; filename="${file}"`, "cache-control": "no-store" } });
+  });
+
+  r.get("/templates", async (c) => c.json({ templates: await listTemplates(c.get("deps").db) }));
+
+  r.get("/templates/:id", async (c) => c.json(await getTemplate(c.get("deps").db, templateIdParam(c.req.param("id")))));
+
+  r.post("/templates", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    const name = str(o, "name", { min: 1, max: 80 })!;
+    const html = templateHtml(o);
+    return c.json(await createTemplate(c.get("deps").db, name, html), 201);
+  });
+
+  r.put("/templates/:id", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    const name = str(o, "name", { min: 1, max: 80 })!;
+    return c.json(await saveTemplate(c.get("deps").db, templateIdParam(c.req.param("id")), name, templateHtml(o)));
+  });
+
+  r.post("/templates/:id/default", async (c) => c.json({ templates: await setDefaultTemplate(c.get("deps").db, templateIdParam(c.req.param("id"))) }));
+
+  // Live preview while editing: renders the posted source with sample data. Never stored.
+  r.post("/templates/preview", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    const res = checkTemplate(templateHtml(o));
+    return c.json({ html: res.html, missing: res.missing });
+  });
+
+  r.post("/templates/preview.pdf", async (c) => {
+    const deps = c.get("deps");
+    if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
+    const o = obj(await c.req.json().catch(() => null));
+    const res = checkTemplate(templateHtml(o));
+    return new Response(await deps.pdf.render(res.html), { headers: { "content-type": "application/pdf", "content-disposition": 'inline; filename="wzor.pdf"', "cache-control": "no-store" } });
   });
 
   r.post("/invoices/:id/issue", async (c) => {

@@ -3,7 +3,7 @@
   --primary: #1677ff; --primary-ink: #0958d9; --primary-fill: #0958d9; --primary-hover: #4096ff; --primary-bg: #e6f4ff; --primary-bd: #91caff;
   --ok: #237804; --ok-bg: #f6ffed; --ok-bd: #b7eb8f;
   --bad: #cf1322; --bad-bg: #fff1f0; --bad-bd: #ffa39e; --error: #ff4d4f;
-  --warn: #ad6800; --warn-bg: #fffbe6; --warn-bd: #ffe58f;
+  --warn: #874d00; --warn-bg: #fffbe6; --warn-bd: #ffe58f;
   --t1: rgba(0, 0, 0, 0.88); --t2: rgba(0, 0, 0, 0.65); --t3: rgba(0, 0, 0, 0.45); --dis-t: rgba(0, 0, 0, 0.5); --dis-bg: rgba(0, 0, 0, 0.04);
   --bd: #d9d9d9; --split: #f0f0f0; --bg: #f5f5f5; --card: #fff; --fill: rgba(0, 0, 0, 0.04); --fill2: rgba(0, 0, 0, 0.02);
   --sider: #001529; --sider-t: rgba(255, 255, 255, 0.65);
@@ -154,6 +154,18 @@ button.stat:hover { border-color: var(--primary-bd); }
 .field input, .field select { width: 100%; min-height: 32px; padding: 4px 11px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); outline: none; }
 .field input:focus, .field select:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(5, 145, 255, 0.1); }
 
+/* Template editor */
+.tpl-split { display: grid; gap: 16px; }
+.tpl-split > * { min-width: 0; }
+.code { width: 100%; min-height: 320px; font: 12px/20px ui-monospace, Menlo, monospace; padding: 8px 12px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); resize: vertical; tab-size: 2; margin-top: 8px; }
+.code:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(5, 145, 255, 0.1); outline: none; }
+.tpl-preview { width: 100%; height: 480px; border: 1px solid var(--split); border-radius: 8px; background: #fff; }
+.fields { margin-top: 8px; }
+.fields summary { cursor: pointer; color: var(--primary-ink); }
+.fields dl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin-top: 8px; font-size: 12px; line-height: 20px; }
+.fields dt code { font: 12px/20px ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+.fields dd { margin: 0 0 4px; color: var(--t2); }
+
 /* Feedback (Ant Alert) */
 .error { color: var(--bad); background: var(--bad-bg); border: 1px solid var(--bad-bd); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
 .notice { background: var(--primary-bg); border: 1px solid var(--primary-bd); border-radius: 8px; padding: 8px 12px; }
@@ -191,6 +203,9 @@ button.stat:hover { border-color: var(--primary-bd); }
   .stat { padding: 16px 24px; }
   .stat .v { font-size: 24px; line-height: 32px; }
   .hide-phone { display: inline; }
+  .tpl-split { grid-template-columns: 1fr 1fr; }
+  .code { min-height: 560px; }
+  .tpl-preview { height: 640px; }
   .sheet-bg { justify-content: flex-end; align-items: stretch; }
   .sheet { max-width: 480px; max-height: none; height: 100vh; border-radius: 0; background: var(--card); }
   .sheet .navbar { position: sticky; top: 0; background: var(--card); border-bottom: 1px solid var(--split); border-radius: 0; margin: 0 -16px 16px; padding: 12px 16px; }
