@@ -12,7 +12,8 @@
   let description = $state(initial?.description ?? "");
   let error = $state("");
   let busy = $state(false);
-  const cats = $derived(categories.filter((c) => c.direction === direction));
+  // Archived categories are offered only to the entry that already uses one.
+  const cats = $derived(categories.filter((c) => c.direction === direction && (!c.archivedAt || c.id === initial?.categoryId)));
   const linked = (initial?.allocatedMinor ?? 0) > 0;
 
   async function save(e: Event) {

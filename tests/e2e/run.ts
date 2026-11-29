@@ -107,6 +107,54 @@ try {
     if (!tabbar) throw new Error("tab bar hidden on phone");
   });
 
+  await step("phone 390px: add category, use it, rename, archive", async () => {
+    await page.click(".tabbar .tab", "Ustawienia");
+    await page.click("[data-testid=open-categories]");
+    await page.waitFor("document.querySelector('h1')?.textContent.includes('Kategorie')");
+    await layoutCheck(page, 390);
+    await page.click("[data-testid=new-category]");
+    await page.fill("[data-testid=category-name]", "Czynsz garaż");
+    await page.click("[data-testid=save-category]");
+    await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Czynsz garaż')");
+    await page.screenshot(join(ART, "phone-categories.png"));
+
+    await page.click(".tabbar .tab", "Miesiąc");
+    await page.click("[data-testid=add]");
+    await page.fill("[data-testid=amount]", "50,00");
+    await page.selectByText("[data-testid=category]", "Czynsz garaż");
+    await page.click("[data-testid=save]");
+    await page.waitFor("document.querySelector('[data-testid=txns]')?.textContent.includes('Czynsz garaż')");
+
+    await page.click(".tabbar .tab", "Ustawienia");
+    await page.click("[data-testid=open-categories]");
+    await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('1 wpis')");
+    await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Czynsz garaż')).querySelector('[data-testid=edit-category]').click()");
+    const locked = await page.eval<boolean>("[...document.querySelectorAll('.sheet .seg button')].every(b => b.disabled)");
+    if (!locked) throw new Error("direction not locked for a used category");
+    await page.fill("[data-testid=category-name]", "Garaż");
+    await page.click("[data-testid=save-category]");
+    await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż') && !document.querySelector('.sheet')");
+
+    await page.eval("window.confirm = () => true");
+    await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelectorAll('button')[1].click()");
+    await page.waitFor("!document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
+    await page.click(".seg button", "Archiwum");
+    await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
+
+    await page.click(".tabbar .tab", "Miesiąc");
+    await page.waitFor("document.querySelector('[data-testid=txns]')?.textContent.includes('Garaż')");
+    await page.click("[data-testid=add]");
+    const offered = await page.eval<boolean>("[...document.querySelectorAll('[data-testid=category] option')].some(o => o.textContent.includes('Garaż'))");
+    if (offered) throw new Error("archived category still offered for new entries");
+    await page.click(".sheet .textbtn", "Anuluj");
+
+    // The old entry still offers its archived category; then remove it so later balance checks are unaffected.
+    await page.eval("[...document.querySelectorAll('[data-testid=txns] button.row')].find(r => r.textContent.includes('Garaż')).click()");
+    await page.waitFor("[...document.querySelectorAll('[data-testid=category] option')].some(o => o.selected && o.textContent.includes('Garaż'))");
+    await page.click(".sheet .btn.danger", "Usuń wpis");
+    await page.waitFor("!document.querySelector('.sheet') && document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
+  });
+
   await step("desktop 1280px: sidebar replaces tab bar", async () => {
     await page.viewport(1280, 860, false);
     await page.reload();

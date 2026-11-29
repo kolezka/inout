@@ -30,10 +30,10 @@
     error = "";
     const q = `month=${month}${scope ? `&scope=${scope}` : ""}`;
     try {
-      const [s, t, c] = await Promise.all([get(`/summary?${q}`), get(`/transactions?${q}`), categories.length ? null : get("/categories")]);
+      const [s, t, c] = await Promise.all([get(`/summary?${q}`), get(`/transactions?${q}`), get("/categories?includeArchived=1")]);
       summary = s;
       txns = t.transactions;
-      if (c) categories = c.categories;
+      categories = c.categories;
     } catch (e) {
       error = errorText(e);
     }

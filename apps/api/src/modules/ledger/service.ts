@@ -25,9 +25,10 @@ export function toApiTransaction(r: any) {
   };
 }
 
-async function checkCategory(tx: Tx, categoryId: string | undefined, direction: string) {
+// An archived category is refused, except as the category the entry already had: old entries stay editable.
+async function checkCategory(tx: Tx, categoryId: string | undefined, direction: string, currentCategoryId?: string | null) {
   if (!categoryId) return;
-  const [c] = await tx`select direction from categories where id = ${categoryId} and archived_at is null`;
+  const [c] = await tx`select direction from categories where id = ${categoryId} and (archived_at is null or id = ${currentCategoryId ?? null})`;
   if (!c) throw fail("validation_failed", "Unknown category", 400, { field: "categoryId" });
   if (c.direction !== direction) throw fail("validation_failed", "Category does not match direction", 400, { field: "categoryId" });
 }
@@ -73,7 +74,7 @@ export async function updateTransaction(db: Db, id: string, version: number, inp
     if (allocated > 0 && (input.direction !== cur.direction || input.amountMinor < allocated)) {
       throw fail("linked_to_invoice", "This income is linked to invoice payments; unlink it first or keep the amount at least the allocated sum", 409, { allocatedMinor: allocated });
     }
-    await checkCategory(tx, input.categoryId, input.direction);
+    await checkCategory(tx, input.categoryId, input.direction, cur.category_id);
     const [row] = await tx`
       update transactions set
         direction = ${input.direction}, amount_minor = ${input.amountMinor}, occurred_at = ${input.occurredAt},
