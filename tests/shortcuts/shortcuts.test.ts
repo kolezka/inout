@@ -191,7 +191,8 @@ describe("shortcut file download", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-disposition")).toContain("InOut.shortcut");
     const body = await res.text();
-    expect(body).toContain(`${ctx.config.publicOrigin}/api/v1/shortcuts/transactions`);
+    expect(body).toContain(`<string>${ctx.config.publicOrigin}</string>`);
+    expect(body).toContain("/api/v1/shortcuts/transactions");
     expect(body).toContain("WFWorkflowImportQuestions");
     expect(body).not.toMatch(/dev_[A-Za-z0-9_-]{20,}/);
   });

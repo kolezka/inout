@@ -37,6 +37,7 @@ const field = (key: string, value: Plist): Plist => ({ WFItemType: 0, WFKey: tex
 const dict = (items: Plist[]): Plist => ({ Value: { WFDictionaryFieldValueItems: items }, WFSerializationType: "WFDictionaryFieldValue" });
 
 const U = {
+  host: "6E7A3B1C-0D5F-4C1E-9A11-3C2B7F00A000",
   token: "6E7A3B1C-0D5F-4C1E-9A11-3C2B7F00A001",
   post: "6E7A3B1C-0D5F-4C1E-9A11-3C2B7F00A002",
   id: "6E7A3B1C-0D5F-4C1E-9A11-3C2B7F00A003",
@@ -49,12 +50,13 @@ const U = {
  */
 export function buildShortcut(origin: string): Plist {
   const actions: Plist[] = [
+    { WFWorkflowActionIdentifier: "is.workflow.actions.gettext", WFWorkflowActionParameters: { UUID: U.host, WFTextActionText: origin } },
     { WFWorkflowActionIdentifier: "is.workflow.actions.gettext", WFWorkflowActionParameters: { UUID: U.token, WFTextActionText: "dev_WKLEJ_TOKEN" } },
     {
       WFWorkflowActionIdentifier: "is.workflow.actions.downloadurl",
       WFWorkflowActionParameters: {
         UUID: U.post,
-        WFURL: `${origin}/api/v1/shortcuts/transactions`,
+        WFURL: { Value: { string: `${OBJ}/api/v1/shortcuts/transactions`, attachmentsByRange: { "{0, 1}": { Type: "ActionOutput", OutputUUID: U.host, OutputName: "Text" } } }, WFSerializationType: "WFTextTokenString" },
         WFHTTPMethod: "POST",
         ShowHeaders: true,
         WFHTTPHeaders: dict([field("Authorization", token("Bearer ", { Type: "ActionOutput", OutputUUID: U.token, OutputName: "Text" })), field("Content-Type", text("application/json"))]),
@@ -107,7 +109,8 @@ export function buildShortcut(origin: string): Plist {
     WFWorkflowOutputContentItemClasses: [],
     WFWorkflowHasOutputFallback: false,
     WFWorkflowImportQuestions: [
-      { ActionIndex: 0, Category: "Parameter", ParameterKey: "WFTextActionText", DefaultValue: "dev_WKLEJ_TOKEN", Text: "Token urządzenia z InOut (Ustawienia → Skróty iOS)" },
+      { ActionIndex: 0, Category: "Parameter", ParameterKey: "WFTextActionText", DefaultValue: origin, Text: "Adres InOut, np. https://inout.twojadomena.pl (bez / na końcu)" },
+      { ActionIndex: 1, Category: "Parameter", ParameterKey: "WFTextActionText", DefaultValue: "dev_WKLEJ_TOKEN", Text: "Token urządzenia z InOut (Ustawienia → Skróty iOS)" },
     ],
     WFWorkflowActions: actions,
   };
