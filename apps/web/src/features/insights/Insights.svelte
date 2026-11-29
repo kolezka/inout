@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { get, post, money, currentMonth, shiftMonth, monthLabel, errorText } from "../../lib/api.ts";
+  import { get, post, money, errorText } from "../../lib/api.ts";
+  import MonthPicker from "../../lib/MonthPicker.svelte";
   import { tileFor, TOTAL } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
 
-  let month = $state(currentMonth());
+  let { month = $bindable() }: { month: string } = $props();
   let ctx = $state<any>(null);
   let categories = $state<any[]>([]);
   let explanation = $state<any>(null);
@@ -63,13 +64,11 @@
   const delta = (m: any) => `${m.deltaMinor > 0 ? "+" : ""}${money(m.deltaMinor)}${m.deltaPercent == null ? " · nowa" : ` · ${m.deltaPercent > 0 ? "+" : ""}${m.deltaPercent}%`}`;
 </script>
 
-<header class="navbar">
-  <button class="textbtn" aria-label="Poprzedni miesiąc" onclick={() => (month = shiftMonth(month, -1))}>‹ {monthLabel(shiftMonth(month, -1))}</button>
-  <span class="headline ellip">{monthLabel(month)}</span>
-  <button class="iconbtn" aria-label="Następny miesiąc" onclick={() => (month = shiftMonth(month, 1))}>›</button>
-</header>
+<div class="ph">
+  <h1>Analiza</h1>
+  <MonthPicker bind:month />
+</div>
 <div class="wrap">
-  <h1 class="large-title" style="padding:4px 0 2px">Analiza</h1>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if ctx}
     {@const net = total("net")}

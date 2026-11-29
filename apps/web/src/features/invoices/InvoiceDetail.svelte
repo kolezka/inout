@@ -1,16 +1,14 @@
 <script lang="ts">
   import { get, post, del, money, parseMoney, localNow, warsawToIso, currentMonth, errorText } from "../../lib/api.ts";
+  import { ask } from "../../lib/confirm.ts";
+  import { warsawDay, daysBetween } from "../../lib/route.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
-  import { MISC } from "../../lib/icons.ts";
-  import Tile from "../../lib/Tile.svelte";
-  import Chevron from "../../lib/Chevron.svelte";
-  let { id, onBack, onEdit, onOpen }: { id: string; onBack: () => void; onEdit: (id: string) => void; onOpen: (id: string) => void } = $props();
+  let { id, correcting = false, go }: { id: string; correcting?: boolean; go: (hash: string) => void } = $props();
 
   let inv = $state<any>(null);
   let ksef = $state<any>(null);
   let error = $state("");
   let busy = $state(false);
-  let correcting = $state(false);
   let pay = $state<null | { mode: "new" | "link"; amount: string; when: string; txId: string; candidates: any[] }>(null);
 
   async function load() {
@@ -42,18 +40,23 @@
 
   const issue = () => act(() => post(`/invoicing/invoices/${id}/issue`));
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
-  const removePayment = (pid: string) => {
-    if (!confirm("Odłączyć tę płatność od faktury? Wpływ zostaje w Miesiącu, a należność wraca.")) return;
-    act(() => del(`/invoicing/invoices/${id}/payments/${pid}`));
-  };
+  async function removePayment(pid: string) {
+    const ok = await ask({ title: "Odłączyć płatność?", body: "Wpływ zostaje we wpisach, a kwota wraca do należności tej faktury.", ok: "Odłącz", danger: true });
+    if (ok) act(() => del(`/invoicing/invoices/${id}/payments/${pid}`));
+  }
 
   async function openPay(mode: "new" | "link") {
     const remaining = inv.settlement?.remainingMinor ?? 0;
     let candidates: any[] = [];
     if (mode === "link") {
-      const months = [currentMonth(), inv.issueDate.slice(0, 7)];
-      const lists = await Promise.all([...new Set(months)].map((m) => get(`/transactions?month=${m}`)));
-      candidates = lists.flatMap((l) => l.transactions).filter((t: any) => t.direction === "income" && !t.voidedAt && t.amountMinor - (t.allocatedMinor ?? 0) > 0);
+      try {
+        const months = [currentMonth(), inv.issueDate.slice(0, 7)];
+        const lists = await Promise.all([...new Set(months)].map((m) => get(`/transactions?month=${m}`)));
+        candidates = lists.flatMap((l) => l.transactions).filter((t: any) => t.direction === "income" && !t.voidedAt && t.amountMinor - (t.allocatedMinor ?? 0) > 0);
+      } catch (e) {
+        error = errorText(e);
+        return;
+      }
     }
     pay = { mode, amount: (remaining / 100).toFixed(2).replace(".", ","), when: localNow(), txId: "", candidates };
   }
@@ -64,7 +67,7 @@
     const p = pay;
     const amountMinor = parseMoney(p.amount);
     if (amountMinor == null || amountMinor <= 0) {
-      error = "Podaj kwotę.";
+      error = "Podaj kwotę, np. 12,34.";
       return;
     }
     act(async () => {
@@ -82,131 +85,176 @@
     rejected: "Odrzucona przez KSeF",
     needs_reconciliation: "Wymaga sprawdzenia. Nie wysyłamy ponownie automatycznie.",
   };
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
-  const overdue = $derived(!!inv && inv.status === "issued" && (inv.settlement?.remainingMinor ?? 0) > 0 && !!inv.dueDate && inv.dueDate < today);
   const SETTLE: Record<string, string> = { unpaid: "Nieopłacona", partially_paid: "Opłacona częściowo", paid: "Opłacona", nothing_due: "Brak należności" };
+  const today = warsawDay(new Date());
+  const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
+  const overdueDays = $derived(inv && inv.status === "issued" && remaining > 0 && inv.dueDate && inv.dueDate < today ? daysBetween(inv.dueDate, today) : 0);
+  const kstate = $derived(ksef?.state ?? "not_sent");
+  const shortDate = (d: string | null | undefined) => (d ? new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`)) : "");
+
+  // Steps follow the record: draft, issued, KSeF, paid. Corrections and zero-due invoices have no payment step.
+  const steps = $derived.by(() => {
+    if (!inv) return [];
+    const issued = inv.status === "issued";
+    const ks = kstate === "accepted" ? "done" : kstate === "rejected" || kstate === "needs_reconciliation" ? "err" : issued ? "now" : "todo";
+    const out = [
+      { label: "Szkic", sub: "", state: issued ? "done" : "now" },
+      { label: "Wystawiona", sub: issued ? shortDate(inv.issueDate) : "", state: issued ? "done" : "todo" },
+      { label: kstate === "accepted" ? "Przyjęta w KSeF" : "KSeF", sub: issued ? KSEF_TEXT[kstate]?.split(".")[0] ?? "" : "", state: ks },
+    ];
+    // Drafts have no settlement yet; a VAT draft will still need paying.
+    if ((inv.settlement && inv.settlement.status !== "nothing_due") || (inv.status === "draft" && inv.kind === "vat")) {
+      const paid = inv.settlement?.status === "paid";
+      out.push({ label: "Zapłacona", sub: paid || !issued ? "" : `termin ${shortDate(inv.dueDate)}`, state: paid ? "done" : issued && ks !== "now" ? "now" : "todo" });
+    }
+    return out;
+  });
+
+  // One next action, in the order the owner has to deal with them.
+  const next = $derived.by(() => {
+    if (!inv) return null;
+    if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
+    if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
+    if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
+    if (kstate === "not_sent") return { tone: "", title: "Wyślij fakturę do KSeF", body: inv.environment === "test" ? "Środowisko testowe KSeF." : "Wysyłka do produkcyjnego KSeF." };
+    if (remaining > 0)
+      return overdueDays
+        ? { tone: "warn", title: `Czeka na płatność ${money(remaining)}`, body: `Termin minął ${overdueDays === 1 ? "wczoraj" : `${overdueDays} dni temu`}. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach.` }
+        : { tone: "", title: `Czeka na płatność ${money(remaining)}`, body: `Termin ${shortDate(inv.dueDate)}. Faktura to należność, nie wpływ. Wpływ pojawi się po dodaniu płatności.` };
+    if (kstate === "queued" || kstate === "submitted") return { tone: "", title: KSEF_TEXT[kstate]!, body: "Status odświeży się sam po ponownym otwarciu. Możesz też odświeżyć teraz." };
+    return { tone: "ok", title: inv.settlement?.status === "paid" ? "Opłacona" : "Gotowe", body: "Nic więcej do zrobienia." };
+  });
 </script>
 
 {#if correcting && inv}
-  <InvoiceEditor correctionOf={inv} onDone={(cid) => { correcting = false; if (cid) onOpen(cid); }} />
+  <InvoiceEditor correctionOf={inv} onDone={(cid) => go(cid ? `invoices/${cid}` : `invoices/${id}`)} />
 {:else}
-  <header class="navbar">
-    <button class="textbtn" onclick={onBack}>‹ Faktury</button>
-    <span class="headline ellip">{inv?.number ?? "Szkic"}</span>
-    {#if inv?.status === "draft"}<button class="btn" disabled={busy} onclick={issue} data-testid="issue">Wystaw</button>
-    {:else}<span></span>{/if}
-  </header>
-  <div class="wrap">
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+  <div class="ph">
+    <div class="back-row"><button class="textbtn back" onclick={() => go("invoices")}>‹ Faktury</button></div>
+    <h1 data-testid="invoice-number">{inv?.number ?? "Szkic faktury"}</h1>
     {#if inv}
-      <div class="tags" style="margin-bottom:16px">
-        {#if inv.settlement}<span class="badge {inv.settlement.status === 'paid' ? 'b-green' : inv.settlement.status === 'partially_paid' ? 'b-blue' : 'b-orange'}" data-testid="settlement">{SETTLE[inv.settlement.status]}</span>
+      <div class="tags">
+        {#if inv.settlement}<span class="badge {inv.settlement.status === 'paid' ? 'b-green' : inv.settlement.status === 'partially_paid' ? 'b-blue' : inv.settlement.status === 'nothing_due' ? 'b-gray' : 'b-orange'}" data-testid="settlement">{SETTLE[inv.settlement.status]}</span>
         {:else if inv.status === "draft"}<span class="badge b-gray">Szkic</span>{/if}
-        {#if overdue}<span class="badge b-red">po terminie</span>{/if}
+        {#if overdueDays}<span class="badge b-red">{overdueDays} {overdueDays === 1 ? "dzień" : "dni"} po terminie</span>{/if}
         {#if inv.environment === "test"}<span class="badge b-blue">TEST</span>{/if}
         {#if inv.kind === "correction"}<span class="badge b-orange">Korekta</span>{/if}
       </div>
+    {/if}
+  </div>
+  <div class="wrap">
+    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if inv}
+      <section class="card" style="margin-top:0" aria-label="Etapy faktury">
+        <ol class="steps" style="list-style:none;margin:0" data-testid="steps">
+          {#each steps as s, i}
+            <li class="step {s.state}" aria-current={s.state === "now" ? "step" : undefined}>
+              <span class="dot" aria-hidden="true">{s.state === "done" ? "✓" : s.state === "err" ? "!" : i + 1}</span>
+              <span class="lbl">{s.label}{#if s.sub}<small>{s.sub}</small>{/if}</span>
+            </li>
+          {/each}
+        </ol>
+      </section>
 
-      <div class="cols">
-        <div>
-          <section style="margin-top:0">
-            <div class="group-h">Dane faktury</div>
-            <dl class="desc">
-              <div><dt>Nabywca</dt><dd>{inv.buyerName}</dd></div>
-              <div><dt>Brutto</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
-              <div><dt>Netto</dt><dd class="num">{money(inv.totals?.netMinor)}</dd></div>
-              <div><dt>VAT</dt><dd class="num">{money(inv.totals?.vatMinor)}</dd></div>
-              <div><dt>Wystawiona</dt><dd class="num">{inv.issueDate}</dd></div>
-              <div><dt>Termin płatności</dt><dd class="num">{inv.dueDate}</dd></div>
-            </dl>
-          </section>
-
-          {#if inv.status === "draft"}
-            <section>
-              <div class="group-h">Szkic</div>
-              <div class="group">
-                <button class="row" onclick={() => onEdit(id)}><span class="grow link">Edytuj</span><Chevron /></button>
-                <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener"><span class="grow link">Podgląd</span><Chevron /></a>
-              </div>
-              <div class="group-f">Szkic nie jest jeszcze fakturą. Wystawienie nadaje numer i zamraża dokument. Nie zmienia salda.</div>
-            </section>
-          {/if}
-
-          {#if ksef}
-            <section>
-              <div class="group-h">KSeF</div>
-              <div class="group" data-testid="ksef">
-                <div class="row"><Tile tile={MISC.ksef} /><span class="grow">Status</span><span class="sec">{KSEF_TEXT[ksef.state] ?? ksef.state}</span></div>
-                {#if ksef.ksefNumber}<div class="row"><span class="grow">Numer KSeF</span><span class="footnote num ellip">{ksef.ksefNumber}</span></div>{/if}
-                {#if ksef.statusDescription && ksef.state === "rejected"}<div class="row"><span class="grow footnote">{ksef.statusDescription}</span></div>{/if}
-                {#if ksef.state === "not_sent"}<button class="row" disabled={busy} onclick={sendKsef} data-testid="send-ksef"><span class="grow link">Wyślij do KSeF</span><Chevron /></button>{/if}
-                {#if ksef.state !== "not_sent" && ksef.state !== "accepted"}<button class="row" disabled={busy} onclick={load}><span class="grow link">Odśwież status</span><Chevron /></button>{/if}
-                {#if ksef.upoAvailable}<a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/ksef/upo" download><span class="grow link">Pobierz UPO</span><Chevron /></a>{/if}
-              </div>
-            </section>
-          {/if}
+      {#if next}
+        <div class="alert {next.tone} mt" data-testid="next">
+          <span class="grow"><b>{next.title}</b><span class="sec">{next.body}</span></span>
         </div>
+      {/if}
+      <div class="actions" style="margin-bottom:16px">
+        {#if inv.status === "draft"}
+          <button class="btn" disabled={busy} onclick={issue} data-testid="issue">Wystaw fakturę</button>
+          <button class="btn secondary" onclick={() => go(`invoices/${id}/edit`)}>Edytuj</button>
+          <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener">Podgląd</a>
+        {:else}
+          {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
+          {#if remaining > 0 && !pay}
+            <button class="btn" class:secondary={kstate === "not_sent"} disabled={busy} onclick={() => openPay("new")} data-testid="pay-new">Dodaj płatność</button>
+            <button class="btn secondary" disabled={busy} onclick={() => openPay("link")} data-testid="pay-link">Powiąż istniejący wpływ</button>
+          {/if}
+          {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
+          <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz dokument</a>
+          {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
+        {/if}
+      </div>
+
+      {#if pay}
+        <form class="card" onsubmit={submitPay} style="margin-bottom:16px" data-testid="pay-form">
+          <h2 class="card-h">{pay.mode === "new" ? "Dodaj płatność" : "Powiąż istniejący wpływ"}</h2>
+          <div class="card-b">
+            {#if pay.mode === "link"}
+              <div class="field">
+                <label for="tx">Wpływ</label>
+                <select id="tx" bind:value={pay.txId} required data-testid="pay-tx">
+                  <option value="">Wybierz…</option>
+                  {#each pay.candidates as t}<option value={t.id}>{t.description || "Wpływ"} · {money(t.amountMinor - (t.allocatedMinor ?? 0))} wolne</option>{/each}
+                </select>
+                {#if !pay.candidates.length}<p class="footnote sec" style="margin-top:4px">Brak wolnych wpływów w tym i w miesiącu wystawienia.</p>{/if}
+              </div>
+            {:else}
+              <div class="field"><label for="pw">Kiedy wpłynęło</label><input id="pw" type="datetime-local" bind:value={pay.when} /></div>
+            {/if}
+            <div class="field"><label for="pa">Kwota</label><input id="pa" inputmode="decimal" bind:value={pay.amount} data-testid="pay-amount" /></div>
+            <p class="footnote sec">{pay.mode === "new" ? `Utworzy wpływ „Płatność ${inv.number}”. Częściowa kwota zostawi resztę jako należność.` : "Powiązanie nie zwiększa przychodów drugi raz."}</p>
+            <div class="actions">
+              <button class="btn" type="submit" disabled={busy} data-testid="pay-save">Zapisz płatność</button>
+              <button class="btn secondary" type="button" onclick={() => (pay = null)}>Anuluj</button>
+            </div>
+          </div>
+        </form>
+      {/if}
+
+      <div class="g2">
+        <section class="card" style="margin-top:0">
+          <h2 class="card-h">Dane faktury</h2>
+          <dl class="desc" style="border:0;border-radius:0">
+            <div><dt>Nabywca</dt><dd>{inv.buyerName}{#if inv.buyerSnapshot?.nip}<span class="footnote sec" style="display:block">NIP {inv.buyerSnapshot.nip}</span>{/if}</dd></div>
+            <div><dt>Pozycje</dt><dd>{#each inv.lines as l}<span style="display:block">{l.name || "Bez nazwy"} · {l.quantity} {l.unit} × {l.unitNetPrice} zł · VAT {l.vatRate === "zw" ? "zw." : `${l.vatRate}%`}</span>{/each}</dd></div>
+            <div><dt>Netto / VAT</dt><dd class="num">{money(inv.totals?.netMinor)} / {money(inv.totals?.vatMinor)}</dd></div>
+            <div><dt>Brutto</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
+            <div><dt>Wystawiona</dt><dd class="num">{inv.issueDate}</dd></div>
+            <div><dt>Termin płatności</dt><dd class="num">{inv.dueDate}</dd></div>
+          </dl>
+        </section>
 
         <div>
           {#if inv.status !== "draft" && inv.settlement}
-            <section>
-              <div class="group-h">Płatności</div>
-              <div class="group" data-testid="payments">
+            <section class="card" style="margin-top:0">
+              <h2 class="card-h">Płatności<span class="num" style="font-weight:400">pozostało <b data-testid="remaining">{money(remaining)}</b></span></h2>
+              <div data-testid="payments">
                 {#each inv.payments as p}
                   <div class="row">
-                    <Tile tile={MISC.paid} />
-                    <span class="grow num">{money(p.amountMinor)}</span>
+                    <span class="grow num">{money(p.amountMinor)}{#if p.occurredAt}<span class="footnote sec" style="display:block">{shortDate(p.occurredAt.slice(0, 10))}</span>{/if}</span>
                     <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removePayment(p.id)}>Odłącz</button>
                   </div>
                 {:else}
                   <div class="row sec">Brak płatności.</div>
                 {/each}
-                <div class="row"><span class="grow sec">Pozostało</span><span class="num headline" data-testid="remaining">{money(inv.settlement.remainingMinor)}</span></div>
-                {#if inv.settlement.remainingMinor > 0 && !pay}
-                  <button class="row" onclick={() => openPay("new")} data-testid="pay-new"><span class="grow link">Dodaj płatność</span><Chevron /></button>
-                  <button class="row" onclick={() => openPay("link")} data-testid="pay-link"><span class="grow link">Powiąż istniejący wpływ</span><Chevron /></button>
-                {/if}
               </div>
-              <div class="group-f">Dodanie płatności tworzy wpływ. Powiązanie istniejącego wpływu nie zwiększa przychodów drugi raz.</div>
-              {#if pay}
-                <form onsubmit={submitPay} style="margin-top:12px">
-                  <div class="group">
-                    {#if pay.mode === "link"}
-                      <div class="row">
-                        <label for="tx">Wpływ</label>
-                        <select id="tx" bind:value={pay.txId} required data-testid="pay-tx">
-                          <option value="">Wybierz…</option>
-                          {#each pay.candidates as t}<option value={t.id}>{t.description || "Wpływ"} · {money(t.amountMinor - (t.allocatedMinor ?? 0))} wolne</option>{/each}
-                        </select>
-                      </div>
-                    {:else}
-                      <div class="row"><label for="pw">Kiedy</label><input id="pw" type="datetime-local" bind:value={pay.when} /></div>
-                    {/if}
-                    <div class="row"><label for="pa">Kwota</label><input id="pa" inputmode="decimal" bind:value={pay.amount} data-testid="pay-amount" /></div>
-                  </div>
-                  <div class="actions">
-                    <button class="btn" type="submit" disabled={busy} data-testid="pay-save">Zapisz</button>
-                    <button class="btn secondary" type="button" onclick={() => (pay = null)}>Anuluj</button>
-                  </div>
-                </form>
-              {/if}
             </section>
           {/if}
-
-          {#if inv.status !== "draft"}
-            <section>
-              <div class="group-h">Dokument</div>
-              <div class="group">
-                <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download"><Tile tile={MISC.doc} /><span class="grow">Pobierz dokument</span><Chevron /></a>
-                {#if inv.kind === "vat"}<button class="row" onclick={() => (correcting = true)}><Tile tile={MISC.correction} /><span class="grow">Wystaw korektę</span><Chevron /></button>{/if}
-                {#each inv.corrections ?? [] as k}
-                  <button class="row" onclick={() => onOpen(k.id)}><Tile tile={MISC.correction} /><span class="grow">{k.number ?? "Szkic korekty"}</span><span class="badge b-gray">{k.status === "draft" ? "Szkic" : "Wystawiona"}</span><Chevron /></button>
-                {/each}
-              </div>
+          {#if ksef}
+            <section class="card" class:mt={inv.settlement}>
+              <h2 class="card-h">KSeF</h2>
+              <dl class="desc" style="border:0;border-radius:0" data-testid="ksef">
+                <div><dt>Status</dt><dd>{KSEF_TEXT[kstate] ?? kstate}</dd></div>
+                {#if ksef.ksefNumber}<div><dt>Numer KSeF</dt><dd class="footnote num">{ksef.ksefNumber}</dd></div>{/if}
+                {#if ksef.statusDescription && kstate === "rejected"}<div><dt>Powód</dt><dd>{ksef.statusDescription}</dd></div>{/if}
+                {#if ksef.upoAvailable}<div><dt>UPO</dt><dd><a class="link" href="/api/v1/invoicing/invoices/{id}/ksef/upo" download>Pobierz UPO</a></dd></div>{/if}
+              </dl>
+            </section>
+          {/if}
+          {#if (inv.corrections ?? []).length}
+            <section class="card mt">
+              <h2 class="card-h">Korekty</h2>
+              {#each inv.corrections as k}
+                <button class="row" onclick={() => go(`invoices/${k.id}`)}><span class="grow">{k.number ?? "Szkic korekty"}</span><span class="badge b-gray">{k.status === "draft" ? "Szkic" : "Wystawiona"}</span></button>
+              {/each}
             </section>
           {/if}
         </div>
       </div>
+      <p class="group-f">Faktura to należność, nie wpływ. Dodanie płatności tworzy wpływ. Powiązanie istniejącego wpływu nie liczy go drugi raz.</p>
     {/if}
   </div>
 {/if}

@@ -6,19 +6,29 @@
   import InvoiceEditor from "./InvoiceEditor.svelte";
   import InvoiceDetail from "./InvoiceDetail.svelte";
 
-  type Filter = "open" | "all" | "drafts";
+  type Filter = "open" | "overdue" | "all" | "drafts";
   const FILTERS: { id: Filter; label: string }[] = [
     { id: "open", label: "Do zapłaty" },
+    { id: "overdue", label: "Po terminie" },
     { id: "all", label: "Wszystkie" },
     { id: "drafts", label: "Szkice" },
   ];
+  let { parts = [], filter: f = "", go }: { parts?: string[]; filter?: string; go: (hash: string) => void } = $props();
 
   let list = $state<any[]>([]);
   let receivables = $state<{ count: number; remainingMinor: number } | null>(null);
   let env = $state("test");
   let error = $state("");
-  let filter = $state<Filter>("all");
-  let view = $state<{ kind: "list" } | { kind: "new" } | { kind: "edit"; id: string } | { kind: "detail"; id: string }>({ kind: "list" });
+  // #invoices, #invoices/new, #invoices/<id>, #invoices/<id>/edit, #invoices/<id>/correct
+  const view = $derived.by(() => {
+    const [a, b] = parts;
+    if (a === "new") return { kind: "new" as const };
+    if (a && b === "edit") return { kind: "edit" as const, id: a };
+    if (a && b === "correct") return { kind: "correct" as const, id: a };
+    if (a) return { kind: "detail" as const, id: a };
+    return { kind: "list" as const };
+  });
+  const filter = $derived<Filter>((FILTERS.some((x) => x.id === f) ? f : "all") as Filter);
 
   async function load() {
     try {
@@ -35,7 +45,7 @@
   });
 
   const isOpen = (i: any) => i.status === "issued" && (i.remainingMinor ?? 0) > 0;
-  const shown = $derived(filter === "open" ? list.filter(isOpen) : filter === "drafts" ? list.filter((i) => i.status === "draft") : list);
+  const shown = $derived(filter === "open" ? list.filter(isOpen) : filter === "overdue" ? list.filter(isOverdue) : filter === "drafts" ? list.filter((i) => i.status === "draft") : list);
   const SETTLE: Record<string, [string, string]> = { unpaid: ["Nieopłacona", "b-orange"], partially_paid: ["Częściowo", "b-blue"], paid: ["Opłacona", "b-green"], nothing_due: ["Brak należności", "b-gray"] };
   const KSEF: Record<string, [string, string]> = { not_sent: ["", ""], queued: ["KSeF: w kolejce", "b-blue"], submitted: ["KSeF: wysłana", "b-blue"], accepted: ["KSeF ✓", "b-green"], rejected: ["KSeF: odrzucona", "b-red"], needs_reconciliation: ["KSeF: wymaga uwagi", "b-orange"] };
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
@@ -43,25 +53,27 @@
   const isOverdue = (i: any) => isOpen(i) && !!i.dueDate && i.dueDate < today;
   const counts = $derived({ open: list.filter(isOpen).length, overdue: list.filter(isOverdue).length, drafts: list.filter((i) => i.status === "draft").length });
   const overdueMinor = $derived(list.filter(isOverdue).reduce((n, i) => n + (i.remainingMinor ?? 0), 0));
-  const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", all: "Brak faktur.", drafts: "Brak szkiców." };
+  const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", overdue: "Nic po terminie.", all: "Brak faktur.", drafts: "Brak szkiców." };
+  const countOf = (id: Filter) => (id === "open" ? counts.open : id === "overdue" ? counts.overdue : id === "drafts" ? counts.drafts : list.length);
 </script>
 
 {#if view.kind === "new"}
-  <InvoiceEditor onDone={(id) => (view = id ? { kind: "detail", id } : { kind: "list" })} />
+  {#key "new"}<InvoiceEditor onDone={(id) => go(id ? `invoices/${id}` : "invoices")} />{/key}
 {:else if view.kind === "edit"}
-  <InvoiceEditor id={view.id} onDone={(id) => (view = id ? { kind: "detail", id } : { kind: "list" })} />
+  {#key view.id}<InvoiceEditor id={view.id} onDone={(id) => go(id ? `invoices/${id}` : "invoices")} />{/key}
+{:else if view.kind === "correct"}
+  {#key view.id}<InvoiceDetail id={view.id} correcting {go} />{/key}
 {:else if view.kind === "detail"}
-  <InvoiceDetail id={view.id} onBack={() => (view = { kind: "list" })} onEdit={(id) => (view = { kind: "edit", id })} onOpen={(id) => (view = { kind: "detail", id })} />
+  {#key view.id}<InvoiceDetail id={view.id} {go} />{/key}
 {:else}
-  <header class="navbar">
-    <span class="headline">Faktury</span>
+  <div class="ph">
+    <h1>Faktury</h1>
     {#if env === "test"}<span class="badge b-blue">KSeF: testowy</span>{/if}
-    <button class="btn" data-testid="new-invoice" onclick={() => (view = { kind: "new" })}>
+    <button class="btn" data-testid="new-invoice" onclick={() => go("invoices/new")}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Wystaw fakturę
     </button>
-  </header>
+  </div>
   <div class="wrap">
-    <h1 class="large-title">Faktury</h1>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
     <div class="kpis" style="margin-bottom:16px">
@@ -69,17 +81,17 @@
       <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueMinor > 0}>{money(overdueMinor)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
       <div class="stat"><div class="l">Szkice</div><div class="v num">{counts.drafts}</div><div class="f">Szkic można zapisać i wystawić później</div></div>
     </div>
-    <div class="seg" role="group" aria-label="Filtr faktur">
-      {#each FILTERS as f}
-        <button class:on={filter === f.id} aria-pressed={filter === f.id} onclick={() => (filter = f.id)}>{f.label} ({f.id === "open" ? counts.open : f.id === "drafts" ? counts.drafts : list.length})</button>
+    <div class="chips" role="group" aria-label="Filtr faktur" data-testid="invoice-filter">
+      {#each FILTERS as x}
+        <button class="chip" class:on={filter === x.id} class:warn={x.id === "overdue" && counts.overdue > 0} aria-pressed={filter === x.id} onclick={() => go(x.id === "all" ? "invoices" : `invoices?f=${x.id}`)}>{x.label} · {countOf(x.id)}</button>
       {/each}
     </div>
 
     <section>
-      <div class="group-h">{FILTERS.find((f) => f.id === filter)?.label}</div>
+      <div class="group-h">{FILTERS.find((x) => x.id === filter)?.label}</div>
       <div class="group" data-testid="invoice-list">
         {#each shown as i (i.id)}
-          <button class="row" onclick={() => (view = { kind: "detail", id: i.id })}>
+          <button class="row" onclick={() => go(`invoices/${i.id}`)}>
             <Tile tile={tile(i)} />
             <span class="grow">
               <span class="ellip" style="display:block">{i.number ?? "Szkic"}{i.kind === "correction" ? " (korekta)" : ""}</span>
