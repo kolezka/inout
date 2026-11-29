@@ -46,6 +46,40 @@ async function layoutCheck(page: Page, width: number) {
   if (r.small.length) throw new Error(`touch targets under 32px: ${r.small.join(", ")}`);
 }
 
+// Stand-in for looking at screenshots: text contrast (WCAG AA 4.5:1), clipped text and overlapping siblings.
+async function visualCheck(page: Page, where: string) {
+  const r = await page.eval<{ contrast: string[]; clipped: string[]; overlap: string[] }>(`(() => {
+    const rgb = (s) => { const m = s.match(/[\\d.]+/g); return m ? m.map(Number) : null; };
+    const lum = ([r, g, b]) => { const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+    const bgOf = (el) => { let stack = []; for (let e = el; e; e = e.parentElement) { const c = rgb(getComputedStyle(e).backgroundColor); if (c && (c[3] ?? 1) > 0) { stack.push(c); if ((c[3] ?? 1) >= 1) break; } } let out = stack.pop() ?? [255, 255, 255]; while (stack.length) { const c = stack.pop(); const a = c[3] ?? 1; out = [0, 1, 2].map(i => c[i] * a + out[i] * (1 - a)); } return out; };
+    const contrast = [], clipped = [], overlap = [];
+    const visible = (e) => e.offsetParent !== null || getComputedStyle(e).position === 'fixed';
+    for (const el of document.querySelectorAll('body *')) {
+      if (!visible(el) || el.closest('[aria-hidden=true]')) continue;
+      const own = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+      if (own) {
+        const cs = getComputedStyle(el); const fg = rgb(cs.color); const bg = bgOf(el);
+        if (cs.opacity === '1' && !el.closest(':disabled')) {
+          const a = fg[3] ?? 1; const mix = [0, 1, 2].map(i => fg[i] * a + bg[i] * (1 - a));
+          const L1 = lum(mix), L2 = lum(bg); const ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
+          if (ratio < 4.5) contrast.push(el.textContent.trim().slice(0, 24) + ' ' + ratio.toFixed(2));
+        }
+        if (cs.textOverflow !== 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'visible') clipped.push(el.textContent.trim().slice(0, 24));
+      }
+      if (el.matches('.kpis, .cols, .actions, .row, .navbar, .topbar')) {
+        const kids = [...el.children].filter(visible).map(k => [k, k.getBoundingClientRect()]).filter(([, b]) => b.width && b.height);
+        for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
+          const a = kids[i][1], b = kids[j][1];
+          if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlap.push((kids[i][0].textContent || '').trim().slice(0, 16) + ' x ' + (kids[j][0].textContent || '').trim().slice(0, 16));
+        }
+      }
+    }
+    return { contrast: [...new Set(contrast)].slice(0, 8), clipped: [...new Set(clipped)].slice(0, 8), overlap: [...new Set(overlap)].slice(0, 8) };
+  })()`);
+  const bad = [r.contrast.length && `low contrast: ${r.contrast.join(", ")}`, r.clipped.length && `clipped: ${r.clipped.join(", ")}`, r.overlap.length && `overlap: ${r.overlap.join(", ")}`].filter(Boolean);
+  if (bad.length) throw new Error(`${where}: ${bad.join("; ")}`);
+}
+
 const pgDir = join(tmpdir(), `inout-e2e-pg-${process.pid}`);
 const pg = await startDevPg({ dir: pgDir, port: 57000 + (process.pid % 1000), password: "e2e-only", persistent: false });
 const admin = createDb(pg.url("postgres"), { max: 1 });
@@ -249,6 +283,26 @@ try {
     // Empty month shows a clear empty state instead of zeros only.
     await page.click("button[aria-label='Następny miesiąc']");
     await page.waitFor("document.body.textContent.includes('Brak wpisów w tym miesiącu.')");
+  });
+
+  await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
+    const screens: [string, string][] = [["Miesiąc", "month"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
+    for (const dark of [false, true]) {
+      await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }] });
+      for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+        await page.viewport(w, h, mobile);
+        for (const [label, id] of screens) {
+          await page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
+          await page.waitFor(`location.hash === '#${id}' && !!document.querySelector('main .wrap')`);
+          await Bun.sleep(150);
+          await layoutCheck(page, w);
+          await visualCheck(page, `${id} ${w}px ${dark ? "dark" : "light"}`);
+          await page.screenshot(join(ART, `visual-${id}-${w}-${dark ? "dark" : "light"}.png`));
+        }
+      }
+    }
+    await page.send("Emulation.setEmulatedMedia", { features: [] });
+    await page.viewport(1280, 860, false);
   });
 
   await step("no uncaught browser errors", async () => {

@@ -91,7 +91,7 @@
               <span class="grow ellip">{d.label}<span class="footnote sec" style="display:block">{d.revokedAt ? "Odwołane" : `Token …${d.credentials[0]?.hint ?? ""}`}</span></span>
               {#if !d.revokedAt}
                 <button class="textbtn" onclick={() => rotate(d)}>Nowy token</button>
-                <button class="textbtn" style="color:var(--red)" onclick={() => revoke(d)}>Odwołaj</button>
+                <button class="textbtn" style="color:var(--bad)" onclick={() => revoke(d)}>Odwołaj</button>
               {/if}
             </div>
           {/each}
@@ -112,7 +112,7 @@
         <div class="group-h">Konto</div>
         <div class="group">
           <button class="row" onclick={revokeOthers}><Tile tile={MISC.lock} /><span class="grow">Wyloguj inne sesje</span></button>
-          <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--red)">Wyloguj</span></button>
+          <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--bad)">Wyloguj</span></button>
         </div>
       </section>
     </div>

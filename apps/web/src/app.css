@@ -1,6 +1,6 @@
 /* Ant Design v5 tokens and layout. Spec: .design/briefs/antd-redesign/design-system.md (base 14/22, 8px grid). */
 :root {
-  --primary: #1677ff; --primary-hover: #4096ff; --primary-bg: #e6f4ff; --primary-bd: #91caff;
+  --primary: #1677ff; --primary-ink: #0958d9; --primary-fill: #0958d9; --primary-hover: #4096ff; --primary-bg: #e6f4ff; --primary-bd: #91caff;
   --ok: #237804; --ok-bg: #f6ffed; --ok-bd: #b7eb8f;
   --bad: #cf1322; --bad-bg: #fff1f0; --bad-bd: #ffa39e; --error: #ff4d4f;
   --warn: #ad6800; --warn-bg: #fffbe6; --warn-bd: #ffe58f;
@@ -16,7 +16,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --primary: #1668dc; --primary-hover: #3c89e8; --primary-bg: #111a2c; --primary-bd: #15325b;
+    --primary: #1668dc; --primary-ink: #3c89e8; --primary-fill: #1554ad; --primary-hover: #3c89e8; --primary-bg: #111a2c; --primary-bd: #15325b;
     --ok: #6abe39; --ok-bg: #162312; --ok-bd: #274916;
     --bad: #f37370; --bad-bg: #2a1215; --bad-bd: #58181c; --error: #dc4446;
     --warn: #e8b339; --warn-bg: #2b2111; --warn-bd: #594214;
@@ -46,7 +46,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .pos { color: var(--ok); }
 .neg-red { color: var(--bad); }
 .ellip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.link { color: var(--primary); }
+.link { color: var(--primary-ink); }
 
 /* Shell */
 .shell { min-height: 100vh; }
@@ -59,18 +59,19 @@ main { padding: 0 0 calc(env(safe-area-inset-bottom) + 72px); }
 .tabbar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; padding: 0 0 env(safe-area-inset-bottom); background: var(--card); border-top: 1px solid var(--split); z-index: 10; }
 .tab { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 56px; font-size: 12px; line-height: 16px; color: var(--t2); background: none; border: 0; border-top: 2px solid transparent; cursor: pointer; }
 .tab svg { width: 20px; height: 20px; }
-.tab.on { color: var(--primary); border-top-color: var(--primary); }
+.tab.on { color: var(--primary-ink); border-top-color: var(--primary); }
 
 /* Buttons */
-.btn { min-height: 32px; border-radius: 6px; border: 1px solid var(--primary); padding: 4px 15px; cursor: pointer; background: var(--primary); color: #fff; display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 2px 0 rgba(5, 145, 255, 0.1); }
-.btn:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+/* Filled primary uses blue-7: white on blue-6 (#1677ff) is 4.1:1, under WCAG AA for 14px text. */
+.btn { min-height: 32px; border-radius: 6px; border: 1px solid var(--primary-fill); padding: 4px 15px; cursor: pointer; background: var(--primary-fill); color: #fff; display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 2px 0 rgba(5, 145, 255, 0.1); }
+.btn:hover:not(:disabled) { filter: brightness(1.1); }
 .btn.secondary { background: var(--card); border-color: var(--bd); color: var(--t1); box-shadow: 0 2px 0 rgba(0, 0, 0, 0.02); }
 .btn.secondary:hover:not(:disabled) { background: var(--card); border-color: var(--primary-hover); color: var(--primary-hover); }
 .btn.danger { background: var(--card); border-color: var(--error); color: var(--bad); box-shadow: none; }
 .btn.danger:hover:not(:disabled) { background: var(--bad-bg); border-color: var(--error); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn.block { width: 100%; }
-.textbtn { border: 0; background: none; color: var(--primary); min-height: 32px; padding: 0 8px; cursor: pointer; border-radius: 6px; }
+.textbtn { border: 0; background: none; color: var(--primary-ink); min-height: 32px; padding: 0 8px; cursor: pointer; border-radius: 6px; }
 .textbtn:hover:not(:disabled) { background: var(--fill); }
 .textbtn:disabled { opacity: 0.5; cursor: not-allowed; }
 .iconbtn { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--bd); background: var(--card); color: var(--t1); border-radius: 6px; cursor: pointer; font-size: 16px; }
@@ -82,7 +83,7 @@ main { padding: 0 0 calc(env(safe-area-inset-bottom) + 72px); }
 .seg button { flex: 1; min-height: 32px; padding: 0 15px; border: 1px solid var(--bd); margin-left: -1px; background: var(--card); color: var(--t1); cursor: pointer; white-space: nowrap; }
 .seg button:first-child { margin-left: 0; border-radius: 6px 0 0 6px; }
 .seg button:last-child { border-radius: 0 6px 6px 0; }
-.seg button.on { border-color: var(--primary); color: var(--primary); position: relative; z-index: 1; }
+.seg button.on { border-color: var(--primary); color: var(--primary-ink); position: relative; z-index: 1; }
 .seg button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Cards and list rows (Ant Card + List) */
@@ -110,7 +111,7 @@ button.row:hover:not(:disabled), a.row:hover { background: var(--fill); }
 .badge { font-size: 12px; line-height: 20px; padding: 0 7px; border-radius: 4px; border: 1px solid var(--bd); white-space: nowrap; background: var(--fill2); color: var(--t1); }
 .b-green { background: var(--ok-bg); border-color: var(--ok-bd); color: var(--ok); }
 .b-orange { background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn); }
-.b-blue { background: var(--primary-bg); border-color: var(--primary-bd); color: var(--primary); }
+.b-blue { background: var(--primary-bg); border-color: var(--primary-bd); color: var(--primary-ink); }
 .b-red { background: var(--bad-bg); border-color: var(--bad-bd); color: var(--bad); }
 .b-gray { background: var(--fill2); border-color: var(--bd); color: var(--t2); }
 
@@ -120,6 +121,16 @@ button.row:hover:not(:disabled), a.row:hover { background: var(--fill); }
 .hero .subhead.sec { color: var(--t2); }
 .bar { height: 8px; border-radius: 100px; background: var(--fill); overflow: hidden; margin-top: 8px; }
 .bar i { display: block; height: 100%; border-radius: 100px; background: var(--primary); }
+
+/* Statistic cards (Ant Card + Statistic) */
+.kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.stat { background: var(--card); border: 1px solid var(--split); border-radius: 8px; padding: 16px; text-align: left; color: inherit; min-width: 0; }
+button.stat { cursor: pointer; font: inherit; }
+button.stat:hover { border-color: var(--primary-bd); }
+.stat .l { color: var(--t2); }
+.stat .v { font-size: 20px; line-height: 28px; margin-top: 4px; overflow-wrap: anywhere; }
+.stat .f { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--split); color: var(--t2); font-size: 12px; line-height: 20px; }
+.hide-phone { display: none; }
 
 /* Feedback (Ant Alert) */
 .error { color: var(--bad); background: var(--bad-bg); border: 1px solid var(--bad-bd); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
@@ -141,7 +152,7 @@ button.row:hover:not(:disabled), a.row:hover { background: var(--fill); }
   .sidebar button { display: flex; align-items: center; gap: 12px; height: 40px; margin: 4px 8px; padding: 0 16px; border-radius: 8px; width: calc(100% - 16px); border: 0; background: none; color: inherit; cursor: pointer; text-align: left; }
   .sidebar button svg { width: 16px; height: 16px; }
   .sidebar button:hover { color: #fff; }
-  .sidebar button.on { background: var(--primary); color: #fff; }
+  .sidebar button.on { background: var(--primary-fill); color: #fff; }
   .topbar { display: flex; align-items: center; justify-content: space-between; height: 56px; padding: 0 24px; background: var(--card); border-bottom: 1px solid var(--split); }
   .topbar .crumb { color: var(--t2); }
   .topbar .crumb b { color: var(--t1); font-weight: 400; }
@@ -152,6 +163,11 @@ button.row:hover:not(:disabled), a.row:hover { background: var(--fill); }
   .navbar .headline { font-size: 20px; line-height: 28px; flex: 1; text-align: center; }
   .wrap > .large-title:first-child, .wrap > h1.large-title { display: none; }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .cols > * { min-width: 0; }
+  .kpis { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
+  .stat { padding: 16px 24px; }
+  .stat .v { font-size: 24px; line-height: 32px; }
+  .hide-phone { display: inline; }
   .sheet-bg { justify-content: flex-end; align-items: stretch; }
   .sheet { max-width: 480px; max-height: none; height: 100vh; border-radius: 0; background: var(--card); }
   .sheet .navbar { position: sticky; top: 0; background: var(--card); border-bottom: 1px solid var(--split); border-radius: 0; margin: 0 -16px 16px; padding: 12px 16px; }
