@@ -74,7 +74,7 @@ async function visualCheck(page: Page, where: string) {
         const srOnly = el.clientWidth <= 1 && cs.clipPath !== 'none';
         if (!srOnly && cs.textOverflow !== 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'visible') clipped.push(label);
       }
-      if (el.matches('.kpis, .cols, .actions, .row, .navbar, .topbar')) {
+      if (el.matches('.kpis, .cols, .actions, .row, .navbar, .topbar, .ph, .g2, .todo, .toolbar, .chips, .steps')) {
         const kids = [...el.children].filter(visible).map(k => [k, k.getBoundingClientRect()]).filter(([, b]) => b.width && b.height);
         for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
           const a = kids[i][1], b = kids[j][1];
@@ -135,15 +135,38 @@ try {
 
   await step("phone 390px: income 1000,00 → net 987,66", async () => {
     await page.click("[data-testid=add]");
-    await page.click(".seg button", "Wpływ");
+    await page.click(".sheet .seg button", "Wpływ");
     await page.fill("[data-testid=amount]", "1000,00");
     await page.fill("[data-testid=description]", "Wpływ e2e");
     await page.click("[data-testid=save]");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
   });
 
+  await step("phone 390px: Pulpit queue → Wpisy bez kategorii → inline category → queue clears; back returns", async () => {
+    // "Wpływ e2e" has no category, so the queue lists it.
+    await page.waitFor("document.querySelector('[data-testid=todo]')?.textContent.includes('Wpis bez kategorii')");
+    await page.click("[data-testid=todo-uncategorized]");
+    await page.waitFor("location.hash === '#entries?f=uncategorized' && document.querySelector('[data-testid=txns]')?.textContent.includes('Wpływ e2e')");
+    if ((await page.text("[data-testid=txns]")).includes("Bułki e2e")) throw new Error("categorised entry shown under Bez kategorii");
+    await layoutCheck(page, 390);
+    await visualCheck(page, "entries uncategorized 390px");
+    await page.screenshot(join(ART, "phone-entries-uncategorized.png"));
+    await page.selectByText("[data-testid=inline-category]", "Wynagrodzenie");
+    await page.waitFor("document.querySelector('[data-testid=txns]')?.textContent.includes('Każdy wpis ma kategorię.')");
+    // Search narrows the full list client-side.
+    await page.click(".chip", "Wszystkie");
+    await page.fill("[data-testid=search]", "bułki");
+    await page.waitFor("(() => { const t = document.querySelector('[data-testid=txns]')?.textContent ?? ''; return t.includes('Bułki e2e') && !t.includes('Wpływ e2e'); })()");
+    await page.eval("history.back()");
+    await page.eval("history.back()");
+    await page.waitFor("(location.hash === '' || location.hash === '#home') && !!document.querySelector('[data-testid=todo]')");
+    await page.waitFor("document.querySelector('[data-testid=todo]')?.textContent.includes('Wszystko zrobione')");
+    const net = (await page.text("[data-testid=net]")).replace(/\s/g, "");
+    if (!net.includes("987,66")) throw new Error(`category change moved the balance: ${net}`);
+  });
+
   await step("phone 390px: every tab renders without overflow; tab bar visible", async () => {
-    for (const t of ["Faktury", "Analiza", "Ustawienia", "Miesiąc"]) {
+    for (const t of ["Wpisy", "Faktury", "Analiza", "Ustawienia", "Pulpit"]) {
       await page.click(".tabbar .tab", t);
       await page.waitFor(`document.querySelector('h1')?.textContent.includes(${JSON.stringify(t)})`);
       await layoutCheck(page, 390);
@@ -163,7 +186,7 @@ try {
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Czynsz garaż')");
     await page.screenshot(join(ART, "phone-categories.png"));
 
-    await page.click(".tabbar .tab", "Miesiąc");
+    await page.click(".tabbar .tab", "Pulpit");
     await page.click("[data-testid=add]");
     await page.fill("[data-testid=amount]", "50,00");
     await page.selectByText("[data-testid=category]", "Czynsz garaż");
@@ -180,13 +203,28 @@ try {
     await page.click("[data-testid=save-category]");
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż') && !document.querySelector('.sheet')");
 
-    await page.eval("window.confirm = () => true");
+    // The in-app dialog replaces window.confirm: Anuluj keeps the category, the confirm button archives it.
+    const archiveBtn = "[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelector('[data-testid=archive-category]').click()";
+    await page.eval(archiveBtn);
+    await page.waitFor("!!document.querySelector('[data-testid=confirm]')");
+    await visualCheck(page, "confirm dialog 390px");
+    await page.click("[data-testid=confirm] .btn.secondary", "Anuluj");
+    await page.waitFor("!document.querySelector('[data-testid=confirm]')");
+    // Leaving the screen with the dialog open cancels it, so a later OK cannot act on a screen that is gone.
     await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelector('[data-testid=archive-category]').click()");
+    await page.waitFor("!!document.querySelector('[data-testid=confirm]')");
+    await page.eval("history.back()");
+    await page.waitFor("location.hash === '#settings' && !document.querySelector('[data-testid=confirm]')");
+    await page.click("[data-testid=open-categories]");
+    await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
+    await page.waitFor("!document.querySelector('[data-testid=confirm]') && document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
+    await page.eval(archiveBtn);
+    await page.click("[data-testid=confirm-ok]");
     await page.waitFor("!document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
     await page.click(".seg button", "Archiwum");
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
 
-    await page.click(".tabbar .tab", "Miesiąc");
+    await page.click(".tabbar .tab", "Pulpit");
     await page.waitFor("document.querySelector('[data-testid=txns]')?.textContent.includes('Garaż')");
     await page.click("[data-testid=add]");
     const offered = await page.eval<boolean>("[...document.querySelectorAll('[data-testid=category] option')].some(o => o.textContent.includes('Garaż'))");
@@ -194,7 +232,7 @@ try {
     await page.click(".sheet .textbtn", "Anuluj");
 
     // The old entry still offers its archived category; then remove it so later balance checks are unaffected.
-    await page.eval("[...document.querySelectorAll('[data-testid=txns] button.row')].find(r => r.textContent.includes('Garaż')).click()");
+    await page.eval("[...document.querySelectorAll('[data-testid=txns] .entry-open')].find(r => r.textContent.includes('Garaż')).click()");
     await page.waitFor("[...document.querySelectorAll('[data-testid=category] option')].some(o => o.selected && o.textContent.includes('Garaż'))");
     await page.click(".sheet .btn.danger", "Usuń wpis");
     await page.waitFor("!document.querySelector('.sheet') && document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
@@ -232,44 +270,51 @@ try {
     await page.waitFor("document.querySelector('[data-testid=gross]')?.textContent.replace(/\\s/g,'').includes('246,00')");
     await page.click("[data-testid=save-invoice]");
     await page.click("[data-testid=issue]");
-    await page.waitFor("document.querySelector('.navbar .headline')?.textContent.includes('TEST-FV/1/')");
+    await page.waitFor("document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/1/')");
+    // Issued but unsent: the next action is KSeF, the lifecycle shows two steps done.
+    await page.waitFor("document.querySelector('[data-testid=next]')?.textContent.includes('Wyślij fakturę do KSeF') && document.querySelectorAll('[data-testid=steps] .step.done').length === 2");
+    // The detail lives in the URL: refresh keeps it, back returns to the list.
+    await page.reload();
+    await page.waitFor("/^#invoices\\/[0-9a-f-]{36}$/.test(location.hash) && document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/1/')");
 
-    await page.click(".sidebar button", "Miesiąc");
+    await page.click(".sidebar button", "Pulpit");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
     // Issued invoice shows as a receivable, not as income.
     await page.waitFor("document.querySelector('[data-testid=receivables]')?.textContent.replace(/\\s/g,'').includes('246,00')");
-    await page.click(".seg button", "Firma");
-    await page.waitFor("document.querySelector('.seg button[aria-pressed=true]')?.textContent === 'Firma' && document.querySelector('[data-testid=expense]')?.textContent.replace(/\\s/g,'').startsWith('0,00')");
-    await page.click(".seg button", "Wszystko");
+    await page.click(".ph .seg button", "Firma");
+    await page.waitFor("document.querySelector('.ph .seg button[aria-pressed=true]')?.textContent === 'Firma' && document.querySelector('[data-testid=expense]')?.textContent.replace(/\\s/g,'').startsWith('0,00')");
+    await page.click(".ph .seg button", "Wszystko");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
 
     await page.click(".sidebar button", "Faktury");
     await page.waitFor("document.querySelector('[data-testid=receivables-total]')?.textContent.replace(/\\s/g,'').includes('246,00')");
-    await page.click(".seg button", "Do zapłaty");
-    await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('TEST-FV/1/')");
-    await page.click(".seg button", "Szkice");
+    await page.click(".chip", "Do zapłaty");
+    await page.waitFor("location.hash === '#invoices?f=open' && document.querySelector('[data-testid=invoice-list]')?.textContent.includes('TEST-FV/1/')");
+    await page.click(".chip", "Szkice");
     await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Brak szkiców.')");
-    await page.click(".seg button", "Wszystkie");
+    await page.eval("history.back()");
+    await page.waitFor("location.hash === '#invoices?f=open'");
+    await page.click(".chip", "Wszystkie");
     await page.click(".row", "TEST-FV/1/");
     await page.click("[data-testid=pay-new]");
     await page.click("[data-testid=pay-save]");
     await page.waitFor("document.querySelector('[data-testid=settlement]')?.textContent.includes('Opłacona') && !document.querySelector('[data-testid=settlement]')?.textContent.includes('częściowo')");
 
-    await page.click(".sidebar button", "Miesiąc");
+    await page.click(".sidebar button", "Pulpit");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('1233,66')");
     if (await page.eval("!!document.querySelector('[data-testid=receivables]')")) throw new Error("paid invoice still shown as receivable");
     await page.click(".sidebar button", "Faktury");
     await page.waitFor("document.querySelector('[data-testid=receivables-total]')?.textContent.replace(/\\s/g,'').startsWith('0,00')");
-    await page.click(".seg button", "Do zapłaty");
+    await page.click(".chip", "Do zapłaty");
     await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Nic do zapłaty.')");
-    await page.click(".sidebar button", "Miesiąc");
+    await page.click(".sidebar button", "Pulpit");
     await page.waitFor("!!document.querySelector('[data-testid=net]')");
     await page.screenshot(join(ART, "desktop-after-invoice.png"));
   });
 
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
-    await page.click(".sidebar button", "Miesiąc");
+    await page.click(".sidebar button", "Pulpit");
     await page.click("[data-testid=add]");
     const unnamed = await page.eval<string[]>(`[...document.querySelectorAll('input, select, textarea, button')]
       .filter(e => e.offsetParent !== null)
@@ -297,7 +342,7 @@ try {
   });
 
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
-    const screens: [string, string][] = [["Miesiąc", "month"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
+    const screens: [string, string][] = [["Pulpit", "home"], ["Wpisy", "entries"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
     for (const dark of [false, true]) {
       await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }] });
       for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
@@ -310,14 +355,14 @@ try {
           await visualCheck(page, `${id} ${w}px ${dark ? "dark" : "light"}`);
           // One h1 naming the screen, in the accessibility tree (not display:none or visibility:hidden).
           const h1 = await page.eval<string>("[...document.querySelectorAll('h1')].filter(h => getComputedStyle(h).display !== 'none' && getComputedStyle(h).visibility !== 'hidden').map(h => h.textContent.trim()).join('|')");
-          const want = label === "Miesiąc" ? "Miesiąc" : label;
+          const want = label;
           if (h1 !== want) throw new Error(`${id} ${w}px: h1 is "${h1}", want "${want}"`);
           await page.screenshot(join(ART, `visual-${id}-${w}-${dark ? "dark" : "light"}.png`));
         }
         const tag = `${w}-${dark ? "dark" : "light"}`;
         const nav = (label: string) => page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
         // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
-        await nav("Miesiąc");
+        await nav("Pulpit");
         await page.click("[data-testid=add]");
         await page.waitFor("!!document.querySelector('.sheet [data-testid=amount]')");
         await layoutCheck(page, w);
@@ -330,13 +375,14 @@ try {
         await layoutCheck(page, w);
         await visualCheck(page, `invoice detail ${tag}`);
         await page.screenshot(join(ART, `visual-invoice-detail-${tag}.png`));
-        await page.click(".navbar .textbtn", "Faktury");
+        await page.click(".back", "Faktury");
         await page.click("[data-testid=new-invoice]");
         await page.waitFor("!!document.querySelector('[data-testid=line-name]')");
         await layoutCheck(page, w);
         await visualCheck(page, `invoice editor ${tag}`);
         await page.screenshot(join(ART, `visual-invoice-editor-${tag}.png`));
-        await page.click(".navbar .textbtn", "Anuluj");
+        await page.click("[data-testid=cancel-invoice]");
+        await page.waitFor("location.hash === '#invoices'");
         await nav("Ustawienia");
         await page.click("[data-testid=open-categories]");
         await page.waitFor("!!document.querySelector('[data-testid=category-list]')");
@@ -348,7 +394,7 @@ try {
         await page.waitFor("[...document.querySelectorAll('.sheet .seg button')].every(b => b.disabled)");
         await visualCheck(page, `category sheet (disabled) ${tag}`);
         await page.click(".sheet .textbtn", "Anuluj");
-        await page.click(".navbar .textbtn", "Ustawienia");
+        await page.click(".back", "Ustawienia");
       }
     }
     await page.send("Emulation.setEmulatedMedia", { features: [] });

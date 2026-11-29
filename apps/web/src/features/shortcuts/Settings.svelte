@@ -5,8 +5,9 @@
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
   import Categories from "../categories/Categories.svelte";
-  let { onLogout }: { onLogout: () => void } = $props();
-  let showCategories = $state(false);
+  import { ask } from "../../lib/confirm.ts";
+  let { parts = [], go, onLogout }: { parts?: string[]; go: (hash: string) => void; onLogout: () => void } = $props();
+  const showCategories = $derived(parts[0] === "categories");
 
   let devices = $state<any[]>([]);
   let label = $state("iPhone");
@@ -54,8 +55,8 @@
       const r = await post(`/devices/${d.id}/rotate`);
       shownToken = { label: d.label, token: r.token };
     });
-  const revoke = (d: any) => {
-    if (!confirm(`Odwołać „${d.label}”? Skrót na tym urządzeniu przestanie działać. Tego nie można cofnąć.`)) return;
+  const revoke = async (d: any) => {
+    if (!(await ask({ title: `Odwołać „${d.label}”?`, body: "Skrót na tym urządzeniu przestanie działać. Tego nie można cofnąć.", ok: "Odwołaj", danger: true }))) return;
     run(() => post(`/devices/${d.id}/revoke`));
   };
   const saveSeller = (e: Event) => {
@@ -66,11 +67,10 @@
 </script>
 
 {#if showCategories}
-<Categories onBack={() => (showCategories = false)} />
+<Categories onBack={() => go("settings")} />
 {:else}
-<header class="navbar"><span></span><span class="headline">Ustawienia</span><span></span></header>
+<div class="ph"><h1>Ustawienia</h1></div>
 <div class="wrap">
-  <h1 class="large-title" style="padding:4px 0 2px">Ustawienia</h1>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if saved}<p class="notice" role="status" style="margin-top:12px">{saved}</p>{/if}
 
@@ -107,7 +107,7 @@
       <section>
         <div class="group-h">Wpisy</div>
         <div class="group">
-          <button class="row" onclick={() => (showCategories = true)} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
+          <button class="row" onclick={() => go("settings/categories")} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
         </div>
       </section>
 

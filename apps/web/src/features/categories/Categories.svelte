@@ -1,5 +1,6 @@
 <script lang="ts">
   import { get, post, put, errorText, ApiFailure } from "../../lib/api.ts";
+  import { ask } from "../../lib/confirm.ts";
 
   let { onBack }: { onBack: () => void } = $props();
 
@@ -80,22 +81,21 @@
     }
   }
 
-  const archive = (c: any) => {
-    if (!confirm(`Zarchiwizować „${c.name}”? Zniknie z wyboru przy nowych wpisach. Stare wpisy ją zachowają.`)) return;
+  const archive = async (c: any) => {
+    if (!(await ask({ title: `Zarchiwizować „${c.name}”?`, body: "Zniknie z wyboru przy nowych wpisach. Stare wpisy ją zachowają. Możesz ją przywrócić z Archiwum.", ok: "Archiwizuj", danger: true }))) return;
     run(() => post(`/categories/${c.id}/archive`));
   };
   const restore = (c: any) => run(() => post(`/categories/${c.id}/restore`));
 </script>
 
-<header class="navbar">
-  <button class="textbtn" onclick={onBack}>‹ Ustawienia</button>
-  <span class="headline">Kategorie</span>
-  <button class="iconbtn" aria-label="Nowa kategoria" data-testid="new-category" onclick={() => open(null)}>
-    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+<div class="ph">
+  <div class="back-row"><button class="textbtn back" onclick={onBack}>‹ Ustawienia</button></div>
+  <h1>Kategorie</h1>
+  <button class="btn" data-testid="new-category" onclick={() => open(null)}>
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Nowa kategoria
   </button>
-</header>
+</div>
 <div class="wrap">
-  <h1 class="large-title" style="padding:4px 0 12px">Kategorie</h1>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div class="seg" role="group" aria-label="Rodzaj kategorii">
     {#each TABS as t}

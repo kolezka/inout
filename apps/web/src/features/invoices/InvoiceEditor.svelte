@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { get, post, put, del, money, errorText } from "../../lib/api.ts";
+  import { ask } from "../../lib/confirm.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
 
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
@@ -82,7 +83,7 @@
   }
 
   async function remove() {
-    if (!id || !confirm("Usunąć ten szkic? Tego nie można cofnąć.")) return;
+    if (!id || !(await ask({ title: "Usunąć szkic?", body: "Tego nie można cofnąć.", ok: "Usuń szkic", danger: true }))) return;
     try {
       await del(`/invoicing/invoices/${id}`);
       onDone();
@@ -93,10 +94,10 @@
 </script>
 
 <form onsubmit={save}>
-  <div class="navbar">
-    <button type="button" class="textbtn" onclick={() => onDone(id)}>Anuluj</button>
-    <span class="headline">{correctionOf ? `Korekta ${correctionOf.number}` : id ? "Edytuj szkic" : "Nowa faktura"}</span>
-    <button type="submit" class="textbtn headline" disabled={busy} data-testid="save-invoice">Zapisz szkic</button>
+  <div class="ph">
+    <h1>{correctionOf ? `Korekta ${correctionOf.number}` : id ? "Edytuj szkic" : "Nowa faktura"}</h1>
+    <button type="button" class="btn secondary" onclick={() => onDone(correctionOf ? correctionOf.id : id)} data-testid="cancel-invoice">Anuluj</button>
+    <button type="submit" class="btn" disabled={busy} data-testid="save-invoice">Zapisz szkic</button>
   </div>
   <div class="wrap">
     {#if !seller}<p class="notice" style="margin-top:12px">Uzupełnij dane sprzedawcy w Ustawieniach, zanim wystawisz fakturę.</p>{/if}

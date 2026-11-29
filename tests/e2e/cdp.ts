@@ -67,7 +67,7 @@ export class Page {
   async click(selector: string, text?: string) {
     const q = JSON.stringify(selector);
     const t = JSON.stringify(text ?? null);
-    await this.waitFor(`(() => { const t = ${t}; const el = [...document.querySelectorAll(${q})].find(e => e.offsetParent !== null && (t === null || e.textContent.includes(t))); if (!el) return false; el.click(); return true; })()`);
+    await this.waitFor(`(() => { const t = ${t}; const el = [...document.querySelectorAll(${q})].find(e => (e.offsetParent !== null || (getComputedStyle(e).position === 'fixed' && getComputedStyle(e).display !== 'none')) && (t === null || e.textContent.includes(t))); if (!el) return false; el.click(); return true; })()`);
   }
   async fill(selector: string, value: string) {
     const q = JSON.stringify(selector);
