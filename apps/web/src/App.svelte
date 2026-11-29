@@ -47,19 +47,25 @@
 {:else}
   <div class="shell">
     <nav class="sidebar" aria-label="Nawigacja">
-      <div class="brand">InOut</div>
+      <div class="brand"><i aria-hidden="true"></i>InOut</div>
       {#each TABS as t}
         <button class:on={tab === t.id} aria-current={tab === t.id ? "page" : undefined} onclick={() => go(t.id)}>
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={t.icon} /></svg>{t.label}
         </button>
       {/each}
     </nav>
+    <div>
+    <header class="topbar">
+      <div class="crumb">InOut / <b>{TABS.find((t) => t.id === tab)?.label}</b></div>
+      <button class="textbtn" onclick={logout}>Wyloguj</button>
+    </header>
     <main>
       {#if tab === "month"}<Month onNavigate={go} />
       {:else if tab === "invoices"}<Invoices />
       {:else if tab === "insights"}<Insights />
       {:else}<Settings onLogout={logout} />{/if}
     </main>
+    </div>
     <nav class="tabbar" aria-label="Nawigacja">
       {#each TABS as t}
         <button class="tab" class:on={tab === t.id} aria-current={tab === t.id ? "page" : undefined} onclick={() => go(t.id)}>

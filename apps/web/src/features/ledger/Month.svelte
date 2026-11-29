@@ -72,47 +72,41 @@
 </script>
 
 <header class="navbar">
-  <button class="textbtn" aria-label="Poprzedni miesiąc" onclick={() => (month = shiftMonth(month, -1))}>‹ {cap(nominative(shiftMonth(month, -1)))}</button>
+  <button class="iconbtn" aria-label="Poprzedni miesiąc" onclick={() => (month = shiftMonth(month, -1))}>‹</button>
   <span class="headline ellip">{monthLabel(month)}</span>
-  <span style="display:flex">
-    <button class="iconbtn" aria-label="Następny miesiąc" onclick={() => (month = shiftMonth(month, 1))}>›</button>
-    <button class="iconbtn" aria-label="Dodaj wpis" data-testid="add" onclick={() => (editing = null)}>
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-    </button>
-  </span>
+  <button class="iconbtn" aria-label="Następny miesiąc" onclick={() => (month = shiftMonth(month, 1))}>›</button>
+  <button class="btn" aria-label="Dodaj wpis" data-testid="add" onclick={() => (editing = null)}>
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg><span class="hide-phone">Dodaj wpis</span>
+  </button>
 </header>
 <div class="wrap">
-  <h1 class="large-title" style="padding:4px 0 2px">Miesiąc</h1>
+  <h1 class="large-title">Miesiąc</h1>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if summary}
-    <div class="hero">
-      <div class="subhead sec">Bilans {genitive(month)}</div>
-      <div class="amt num" data-testid="net" class:pos={summary.netCashFlowMinor > 0}>{summary.netCashFlowMinor > 0 ? "+" : ""}{money(summary.netCashFlowMinor)}</div>
-    </div>
-    <div class="seg" role="group" aria-label="Zakres">
+    <div class="seg" role="group" aria-label="Zakres" style="margin-bottom:16px">
       {#each SCOPES as s}
         <button class:on={scope === s.id} aria-pressed={scope === s.id} onclick={() => (scope = s.id)}>{s.label}</button>
       {/each}
     </div>
+    <div class="kpis">
+      <div class="stat">
+        <div class="l">Bilans {genitive(month)}</div>
+        <div class="v num" data-testid="net" class:pos={summary.netCashFlowMinor > 0} class:neg-red={summary.netCashFlowMinor < 0}>{summary.netCashFlowMinor > 0 ? "+" : ""}{money(summary.netCashFlowMinor)}</div>
+        <div class="f">{summary.count} {summary.count === 1 ? "wpis" : "wpisów"} · strefa Europe/Warsaw</div>
+      </div>
+      <div class="stat"><div class="l">Wpływy</div><div class="v num" data-testid="income">{money(summary.incomeMinor)}</div></div>
+      <div class="stat"><div class="l">Wydatki</div><div class="v num" data-testid="expense">{money(summary.expenseMinor)}</div></div>
+      {#if summary.openReceivables?.count > 0}
+        <button class="stat" data-testid="receivables" onclick={() => onNavigate("invoices")}>
+          <div class="l">Należności z faktur</div>
+          <div class="v num">{money(summary.openReceivables.remainingMinor)}</div>
+          <div class="f">Nie liczą się jako wpływ, dopóki nie wpłyną · <span class="link">Faktury ›</span></div>
+        </button>
+      {/if}
+    </div>
 
     <div class="cols">
       <div>
-        <section>
-          <div class="group-h">Podsumowanie</div>
-          <div class="group">
-            <div class="row"><Tile tile={TOTAL.income} /><span class="grow">Wpływy</span><span class="num pos" data-testid="income">{money(summary.incomeMinor)}</span></div>
-            <div class="row"><Tile tile={TOTAL.expense} /><span class="grow">Wydatki</span><span class="num" data-testid="expense">{money(summary.expenseMinor)}</span></div>
-            {#if summary.openReceivables?.count > 0}
-              <button class="row" data-testid="receivables" onclick={() => onNavigate("invoices")}>
-                <Tile tile={TOTAL.receivables} />
-                <span class="grow">Należności z faktur<span class="footnote sec" style="display:block">Nie liczą się jako wpływ, dopóki nie wpłyną</span></span>
-                <span class="num">{money(summary.openReceivables.remainingMinor)}</span><Chevron />
-              </button>
-            {/if}
-          </div>
-          <div class="group-f">{summary.count} {summary.count === 1 ? "wpis" : "wpisów"}. Miesiąc liczony w strefie Europe/Warsaw.</div>
-        </section>
-
         {#if expenses.length}
           <section>
             <div class="group-h">Wydatki według kategorii</div>

@@ -115,7 +115,7 @@
             <button class="textbtn" disabled={busy} onclick={() => restore(c)}>Przywróć</button>
           {:else}
             <button class="textbtn" onclick={() => open(c)} data-testid="edit-category">Edytuj</button>
-            <button class="textbtn" style="color:var(--red)" disabled={busy} onclick={() => archive(c)}>Archiwizuj</button>
+            <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => archive(c)} data-testid="archive-category">Archiwizuj</button>
           {/if}
         </div>
       {:else}

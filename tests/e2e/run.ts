@@ -46,6 +46,48 @@ async function layoutCheck(page: Page, width: number) {
   if (r.small.length) throw new Error(`touch targets under 32px: ${r.small.join(", ")}`);
 }
 
+// Stand-in for looking at screenshots: text contrast (WCAG AA 4.5:1), clipped text and overlapping siblings.
+async function visualCheck(page: Page, where: string) {
+  const r = await page.eval<{ contrast: string[]; clipped: string[]; overlap: string[]; unknown: string[] }>(`(() => {
+    const rgb = (s) => { const m = s.match(/[\\d.]+/g); return m ? m.map(Number) : null; };
+    const lum = ([r, g, b]) => { const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+    const bgOf = (el) => { let stack = []; for (let e = el; e; e = e.parentElement) { const c = rgb(getComputedStyle(e).backgroundColor); if (c && (c[3] ?? 1) > 0) { stack.push(c); if ((c[3] ?? 1) >= 1) break; } } let out = stack.pop() ?? [255, 255, 255]; while (stack.length) { const c = stack.pop(); const a = c[3] ?? 1; out = [0, 1, 2].map(i => c[i] * a + out[i] * (1 - a)); } return out; };
+    const contrast = [], clipped = [], overlap = [], unknown = [];
+    const visible = (e) => e.offsetParent !== null || getComputedStyle(e).position === 'fixed';
+    // Effective opacity multiplies up the tree; filter: opacity() counts too.
+    const alphaOf = (el) => { let a = 1; for (let e = el; e; e = e.parentElement) { const cs = getComputedStyle(e); a *= Number(cs.opacity); const f = cs.filter.match(/opacity\\(([\\d.]+)\\)/); if (f) a *= Number(f[1]); } return a; };
+    const imageBehind = (el) => { for (let e = el; e; e = e.parentElement) { const cs = getComputedStyle(e); if (cs.backgroundImage !== 'none') return true; const c = rgb(cs.backgroundColor); if (c && (c[3] ?? 1) >= 1) return false; } return false; };
+    for (const el of document.querySelectorAll('body *')) {
+      if (!visible(el) || el.closest('[aria-hidden=true]')) continue;
+      const own = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+      if (own) {
+        const cs = getComputedStyle(el); const fg = rgb(cs.color); const bg = bgOf(el);
+        const label = el.textContent.trim().slice(0, 24);
+        if (imageBehind(el)) unknown.push(label);
+        else {
+          // Disabled controls are exempt from AA but must stay legible: 3:1 instead of 4.5:1.
+          const disabled = !!el.closest(':disabled');
+          const a = (fg[3] ?? 1) * alphaOf(el); const mix = [0, 1, 2].map(i => fg[i] * a + bg[i] * (1 - a));
+          const L1 = lum(mix), L2 = lum(bg); const ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
+          if (ratio < (disabled ? 3 : 4.5)) contrast.push(label + ' ' + ratio.toFixed(2));
+        }
+        const srOnly = el.clientWidth <= 1 && cs.clipPath !== 'none';
+        if (!srOnly && cs.textOverflow !== 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'visible') clipped.push(label);
+      }
+      if (el.matches('.kpis, .cols, .actions, .row, .navbar, .topbar')) {
+        const kids = [...el.children].filter(visible).map(k => [k, k.getBoundingClientRect()]).filter(([, b]) => b.width && b.height);
+        for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
+          const a = kids[i][1], b = kids[j][1];
+          if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlap.push((kids[i][0].textContent || '').trim().slice(0, 16) + ' x ' + (kids[j][0].textContent || '').trim().slice(0, 16));
+        }
+      }
+    }
+    return { contrast: [...new Set(contrast)].slice(0, 8), clipped: [...new Set(clipped)].slice(0, 8), overlap: [...new Set(overlap)].slice(0, 8), unknown: [...new Set(unknown)].slice(0, 8) };
+  })()`);
+  const bad = [r.contrast.length && `low contrast: ${r.contrast.join(", ")}`, r.clipped.length && `clipped: ${r.clipped.join(", ")}`, r.overlap.length && `overlap: ${r.overlap.join(", ")}`, r.unknown.length && `text over a background image, contrast not measurable: ${r.unknown.join(", ")}`].filter(Boolean);
+  if (bad.length) throw new Error(`${where}: ${bad.join("; ")}`);
+}
+
 const pgDir = join(tmpdir(), `inout-e2e-pg-${process.pid}`);
 const pg = await startDevPg({ dir: pgDir, port: 57000 + (process.pid % 1000), password: "e2e-only", persistent: false });
 const admin = createDb(pg.url("postgres"), { max: 1 });
@@ -67,6 +109,9 @@ try {
   await step("phone 390px: login", async () => {
     await page.viewport(390, 844, true);
     await page.goto(ORIGIN);
+    await page.waitFor("!!document.querySelector('#u')");
+    await layoutCheck(page, 390);
+    await visualCheck(page, "login 390px");
     await page.fill("#u", USER);
     await page.fill("#p", PASS);
     await page.click("button[type=submit]");
@@ -136,7 +181,7 @@ try {
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż') && !document.querySelector('.sheet')");
 
     await page.eval("window.confirm = () => true");
-    await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelectorAll('button')[1].click()");
+    await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelector('[data-testid=archive-category]').click()");
     await page.waitFor("!document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
     await page.click(".seg button", "Archiwum");
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
@@ -249,6 +294,65 @@ try {
     // Empty month shows a clear empty state instead of zeros only.
     await page.click("button[aria-label='Następny miesiąc']");
     await page.waitFor("document.body.textContent.includes('Brak wpisów w tym miesiącu.')");
+  });
+
+  await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
+    const screens: [string, string][] = [["Miesiąc", "month"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
+    for (const dark of [false, true]) {
+      await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }] });
+      for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+        await page.viewport(w, h, mobile);
+        for (const [label, id] of screens) {
+          await page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
+          await page.waitFor(`location.hash === '#${id}' && !!document.querySelector('main .wrap')`);
+          await Bun.sleep(150);
+          await layoutCheck(page, w);
+          await visualCheck(page, `${id} ${w}px ${dark ? "dark" : "light"}`);
+          // One h1 naming the screen, in the accessibility tree (not display:none or visibility:hidden).
+          const h1 = await page.eval<string>("[...document.querySelectorAll('h1')].filter(h => getComputedStyle(h).display !== 'none' && getComputedStyle(h).visibility !== 'hidden').map(h => h.textContent.trim()).join('|')");
+          const want = label === "Miesiąc" ? "Miesiąc" : label;
+          if (h1 !== want) throw new Error(`${id} ${w}px: h1 is "${h1}", want "${want}"`);
+          await page.screenshot(join(ART, `visual-${id}-${w}-${dark ? "dark" : "light"}.png`));
+        }
+        const tag = `${w}-${dark ? "dark" : "light"}`;
+        const nav = (label: string) => page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
+        // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
+        await nav("Miesiąc");
+        await page.click("[data-testid=add]");
+        await page.waitFor("!!document.querySelector('.sheet [data-testid=amount]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `entry sheet ${tag}`);
+        await page.screenshot(join(ART, `visual-entry-${tag}.png`));
+        await page.click(".sheet .textbtn", "Anuluj");
+        await nav("Faktury");
+        await page.click(".row", "TEST-FV/1/");
+        await page.waitFor("!!document.querySelector('[data-testid=settlement]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `invoice detail ${tag}`);
+        await page.screenshot(join(ART, `visual-invoice-detail-${tag}.png`));
+        await page.click(".navbar .textbtn", "Faktury");
+        await page.click("[data-testid=new-invoice]");
+        await page.waitFor("!!document.querySelector('[data-testid=line-name]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `invoice editor ${tag}`);
+        await page.screenshot(join(ART, `visual-invoice-editor-${tag}.png`));
+        await page.click(".navbar .textbtn", "Anuluj");
+        await nav("Ustawienia");
+        await page.click("[data-testid=open-categories]");
+        await page.waitFor("!!document.querySelector('[data-testid=category-list]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `categories ${tag}`);
+        await page.screenshot(join(ART, `visual-categories-${tag}.png`));
+        // A built-in category has its direction locked: the sheet shows disabled buttons.
+        await page.click("[data-testid=edit-category]");
+        await page.waitFor("[...document.querySelectorAll('.sheet .seg button')].every(b => b.disabled)");
+        await visualCheck(page, `category sheet (disabled) ${tag}`);
+        await page.click(".sheet .textbtn", "Anuluj");
+        await page.click(".navbar .textbtn", "Ustawienia");
+      }
+    }
+    await page.send("Emulation.setEmulatedMedia", { features: [] });
+    await page.viewport(1280, 860, false);
   });
 
   await step("no uncaught browser errors", async () => {
