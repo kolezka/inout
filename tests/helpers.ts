@@ -1,5 +1,6 @@
 import { SQL } from "bun";
 import { createApp } from "../apps/api/src/app.ts";
+import type { PdfRenderer } from "../apps/api/src/modules/invoices/pdf.ts";
 import { createDb, type Db } from "../apps/api/src/db.ts";
 import type { AppConfig } from "../apps/api/src/context.ts";
 import { migrate } from "../scripts/migrate.ts";
@@ -47,12 +48,12 @@ export async function freshDb(): Promise<{ db: Db; url: string; drop: () => Prom
   };
 }
 
-export async function setup(overrides: Partial<AppConfig> = {}): Promise<TestCtx> {
+export async function setup(overrides: Partial<AppConfig> = {}, extra: { pdf?: PdfRenderer } = {}): Promise<TestCtx> {
   const { db, url, drop } = await freshDb();
   await migrate(db);
   await db`insert into owner (id, username, password_hash) values (1, ${OWNER.username}, ${await hashPassword(OWNER.password)})`;
   const config: AppConfig = { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, ...overrides };
-  const app = createApp({ db, config });
+  const app = createApp({ db, config, pdf: extra.pdf });
   return { db, url, app, config, close: drop };
 }
 

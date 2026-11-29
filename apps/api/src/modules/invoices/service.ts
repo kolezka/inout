@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Db } from "../../db.ts";
-import { fail } from "../../../../../packages/contracts/src/index.ts";
+import { fail, uuid } from "../../../../../packages/contracts/src/index.ts";
 import {
   computeLines,
   correctionDelta,
@@ -15,6 +15,7 @@ import {
   type LineInput,
 } from "../../../../../packages/domain/src/invoices.ts";
 import { renderInvoiceHtml, type PartySnapshot } from "./document.ts";
+import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
@@ -39,6 +40,7 @@ export interface DraftInput {
   notes: string;
   lines: LineInput[];
   correctionReason?: string;
+  templateId?: string | null;
 }
 
 export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
@@ -62,6 +64,7 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     paymentMethod: pm,
     notes,
     lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? "") })),
+    templateId: o.templateId ? uuid(o.templateId, "templateId") : null,
   };
   if (kind === "correction") {
     const r = get("correctionReason");
@@ -104,6 +107,14 @@ async function currentStateOf(tx: Db, originalId: string): Promise<InvoiceTotals
   return orig.totals_snapshot as InvoiceTotals;
 }
 
+// Null means "use the default template when issuing". A built-in choice is only possible as that default.
+async function templateRef(tx: any, templateId: string | null | undefined): Promise<string | null> {
+  if (!templateId) return null;
+  const [t] = await tx`select id from invoice_templates where id = ${templateId}`;
+  if (!t) throw fail("validation_failed", "Unknown template", 400, { field: "templateId" });
+  return t.id;
+}
+
 export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?: string) {
   return db.begin(async (tx) => {
     const [b] = await tx`select id from buyers where id = ${d.buyerId} and archived_at is null`;
@@ -118,8 +129,8 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?
     const s = await seriesFor(tx, d.kind, env);
     const totals = rule(() => computeLines(d.lines));
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
     return inv.id as string;
@@ -137,7 +148,7 @@ export async function updateDraft(db: Db, id: string, version: number, d: DraftI
     const totals = rule(() => computeLines(d.lines));
     await tx`update invoices set buyer_id = ${d.buyerId}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
       place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
-      correction_reason = ${inv.kind === "correction" ? (d.correctionReason ?? null) : null}, version = version + 1, updated_at = now()
+      correction_reason = ${inv.kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${await templateRef(tx, d.templateId)}, version = version + 1, updated_at = now()
       where id = ${id}`;
     await writeLines(tx, id, totals.lines);
   });
@@ -180,6 +191,7 @@ export async function buildPreview(db: Db, id: string) {
     const before = await currentStateOf(db, inv.corrected_invoice_id);
     correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta: correctionDelta(before, totals) };
   }
+  const tpl = await resolveTemplate(db, inv.template_id);
   return renderInvoiceHtml({
     kind: inv.kind,
     number: null,
@@ -194,7 +206,7 @@ export async function buildPreview(db: Db, id: string) {
     totals,
     correction,
     environment: inv.environment,
-  });
+  }, tpl.compiled);
 }
 
 export function isoDate(d: any): string {
@@ -245,6 +257,7 @@ export async function issueInvoice(db: Db, id: string, opts: { allowProduction: 
 
     const sellerSnapshot = sellerSnap(seller);
     const buyerSnapshot = buyerSnap(buyer);
+    const tpl = await resolveTemplate(tx, inv.template_id);
     const html = renderInvoiceHtml({
       kind: inv.kind,
       number,
@@ -259,10 +272,10 @@ export async function issueInvoice(db: Db, id: string, opts: { allowProduction: 
       totals,
       correction,
       environment: inv.environment,
-    });
+    }, tpl.compiled);
     const sha = createHash("sha256").update(html).digest("hex");
     await tx`update invoices set status = 'issued', number = ${number}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
-      totals_snapshot = ${totalsSnapshot}, amount_due_minor = ${amountDue}, document_html = ${html}, document_sha256 = ${sha},
+      totals_snapshot = ${totalsSnapshot}, amount_due_minor = ${amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
       issued_at = now(), version = version + 1, updated_at = now()
       where id = ${id}`;
     return { id, number, alreadyIssued: false };
@@ -380,6 +393,8 @@ export async function invoiceDetail(db: Db, id: string) {
     sellerSnapshot: inv.seller_snapshot,
     buyerSnapshot: inv.buyer_snapshot,
     documentSha256: inv.document_sha256,
+    templateId: inv.template_id ?? null,
+    templateVersionId: inv.template_version_id ?? null,
     issuedAt: inv.issued_at,
     settlement: settle,
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),

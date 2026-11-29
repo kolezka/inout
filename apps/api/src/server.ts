@@ -2,6 +2,7 @@ import { createApp } from "./app.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { createDb } from "./db.ts";
 import { log } from "./log.ts";
+import { chromiumPdf } from "./modules/invoices/pdf.ts";
 
 let config;
 try {
@@ -15,7 +16,8 @@ try {
 }
 
 const db = createDb(config.databaseUrl);
-const app = createApp({ db, config });
+const pdf = chromiumPdf();
+const app = createApp({ db, config, pdf });
 
 const server = Bun.serve({
   port: config.port,
@@ -27,6 +29,7 @@ log("info", "listening", { event: "start", port: server.port, ai: !!config.ai, k
 
 const shutdown = async () => {
   server.stop();
+  await pdf.close();
   await db.close({ timeout: 5 });
   process.exit(0);
 };

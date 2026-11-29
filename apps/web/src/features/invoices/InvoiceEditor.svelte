@@ -15,17 +15,19 @@
   let preview = $state<any>(null);
   let error = $state("");
   let busy = $state(false);
+  let templates = $state<any[]>([]);
   let newBuyer = $state<{ name: string; nip: string; addressLine1: string } | null>(null);
 
   onMount(async () => {
     try {
-      const [b, s] = await Promise.all([get("/invoicing/buyers"), get("/invoicing/seller")]);
+      const [b, s, t] = await Promise.all([get("/invoicing/buyers"), get("/invoicing/seller"), get("/invoicing/templates")]);
       buyers = b.buyers;
+      templates = t.templates.filter((x: any) => !x.builtin);
       seller = s.seller;
       if (id) {
         const inv = await get(`/invoicing/invoices/${id}`);
         version = inv.version;
-        d = { buyerId: inv.buyerId, issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", lines: inv.lines.map((l: any) => ({ ...l })) };
+        d = { buyerId: inv.buyerId, issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", lines: inv.lines.map((l: any) => ({ ...l })), templateId: inv.templateId ?? "" };
       } else if (correctionOf) {
         d = { ...d, buyerId: correctionOf.buyerId, saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate })) };
       }
@@ -128,6 +130,15 @@
         <div class="row"><label for="id">Wystawienia</label><input id="id" type="date" bind:value={d.issueDate} /></div>
         <div class="row"><label for="sd">Sprzedaży</label><input id="sd" type="date" bind:value={d.saleDate} /></div>
         <div class="row"><label for="dd">Termin płatności</label><input id="dd" type="date" bind:value={d.dueDate} /></div>
+        {#if templates.length}
+          <div class="row">
+            <label for="tpl">Szablon</label>
+            <select id="tpl" bind:value={d.templateId} data-testid="invoice-template">
+              <option value="">Domyślny</option>
+              {#each templates as t}<option value={t.id}>{t.name}</option>{/each}
+            </select>
+          </div>
+        {/if}
       </div>
     </section>
     {#if correctionOf || d.correctionReason}

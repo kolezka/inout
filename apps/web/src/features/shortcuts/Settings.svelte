@@ -5,9 +5,11 @@
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
   import Categories from "../categories/Categories.svelte";
+  import Templates from "../invoices/Templates.svelte";
   import { ask } from "../../lib/confirm.ts";
   let { parts = [], go, onLogout }: { parts?: string[]; go: (hash: string) => void; onLogout: () => void } = $props();
   const showCategories = $derived(parts[0] === "categories");
+  const showTemplates = $derived(parts[0] === "templates");
 
   let devices = $state<any[]>([]);
   let label = $state("iPhone");
@@ -68,6 +70,8 @@
 
 {#if showCategories}
 <Categories onBack={() => go("settings")} />
+{:else if showTemplates}
+<Templates onBack={() => go("settings")} />
 {:else}
 <div class="ph"><h1>Ustawienia</h1></div>
 <div class="wrap">
@@ -108,6 +112,7 @@
         <div class="group-h">Wpisy</div>
         <div class="group">
           <button class="row" onclick={() => go("settings/categories")} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
+          <button class="row" onclick={() => go("settings/templates")} data-testid="open-templates"><Tile tile={MISC.doc} /><span class="grow">Szablony faktur<span class="footnote sec" style="display:block">Wygląd dokumentu i PDF</span></span><Chevron /></button>
         </div>
       </section>
 

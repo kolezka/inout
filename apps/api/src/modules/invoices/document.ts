@@ -1,5 +1,6 @@
 import { formatMinor } from "../../../../../packages/domain/src/money.ts";
 import type { InvoiceTotals, RateTotal } from "../../../../../packages/domain/src/invoices.ts";
+import { compileTemplate, renderTemplate, type Compiled } from "../../../../../packages/domain/src/template.ts";
 
 export interface PartySnapshot {
   name: string;
@@ -33,10 +34,6 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 const rateLabel = (r: string) => (r === "zw" ? "zw" : `${r}%`);
 const PAY: Record<string, string> = { transfer: "przelew", cash: "gotówka", card: "karta" };
 
-function party(title: string, p: PartySnapshot) {
-  return `<section class="party"><h2>${title}</h2><p><strong>${esc(p.name)}</strong><br>${esc(p.addressLine1)}${p.addressLine2 ? "<br>" + esc(p.addressLine2) : ""}<br>NIP: ${esc(p.nip)}</p></section>`;
-}
-
 function linesTable(t: InvoiceTotals) {
   const rows = t.lines
     .map(
@@ -52,32 +49,63 @@ function ratesTable(byRate: RateTotal[], totals: { netMinor: number; vatMinor: n
   return `<table class="rates"><thead><tr><th>Stawka</th><th>Netto</th><th>VAT</th><th>Brutto</th></tr></thead><tbody>${rows}<tr class="sum"><td>Razem</td><td class="n">${formatMinor(totals.netMinor)}</td><td class="n">${formatMinor(totals.vatMinor)}</td><td class="n">${formatMinor(totals.grossMinor)}</td></tr></tbody></table>`;
 }
 
-/** Self-contained printable HTML. The issued version is stored byte-for-byte and hashed. */
-export function renderInvoiceHtml(d: DocumentInput): string {
+/** Everything a template can read. Amounts are pre-formatted strings; tables are app-rendered HTML. */
+export function documentView(d: DocumentInput) {
   const draft = d.number === null;
-  const title = d.kind === "correction" ? "Faktura korygująca" : "Faktura VAT";
-  const banner = draft
-    ? `<div class="banner">PODGLĄD SZKICU. To nie jest wystawiona faktura.</div>`
-    : d.environment !== "prod"
-      ? `<div class="banner">Środowisko ${d.environment.toUpperCase()}. Dokument testowy, bez skutków podatkowych.</div>`
-      : "";
-  const exempt = d.seller.vatStatus === "exempt" ? `<p>Sprzedaż zwolniona z VAT. Podstawa: ${esc(d.seller.exemptionBasis ?? "")}</p>` : "";
-  const corr = d.correction
-    ? `<section><p>Korekta faktury nr <strong>${esc(d.correction.originalNumber)}</strong> z dnia ${esc(d.correction.originalIssueDate)}. Przyczyna: ${esc(d.correction.reason)}</p>
-<h3>Przed korektą</h3>${linesTable(d.correction.before)}${ratesTable(d.correction.before.byRate, d.correction.before)}
-<h3>Po korekcie</h3></section>`
-    : "";
   const due = d.correction ? d.correction.delta.grossMinor : d.totals.grossMinor;
-  const tail = d.correction ? `<h3>Różnica</h3>${ratesTable(d.correction.delta.byRate, d.correction.delta)}` : "";
-  return `<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>${title} ${esc(d.number ?? "szkic")}</title>
+  const partyView = (p: PartySnapshot) => ({ name: p.name, nip: p.nip, addressLine1: p.addressLine1, addressLine2: p.addressLine2, bankAccount: p.bankAccount ?? "", email: p.email ?? "" });
+  const amounts = (t: { netMinor: number; vatMinor: number; grossMinor: number }) => ({ net: formatMinor(t.netMinor), vat: formatMinor(t.vatMinor), gross: formatMinor(t.grossMinor) });
+  const rates = (byRate: RateTotal[]) => byRate.map((r) => ({ rate: rateLabel(r.vatRate), ...amounts(r) }));
+  return {
+    title: d.kind === "correction" ? "Faktura korygująca" : "Faktura VAT",
+    isCorrection: d.kind === "correction",
+    isDraft: draft,
+    number: d.number ?? "",
+    banner: draft ? "PODGLĄD SZKICU. To nie jest wystawiona faktura." : d.environment !== "prod" ? `Środowisko ${d.environment.toUpperCase()}. Dokument testowy, bez skutków podatkowych.` : "",
+    issueDate: d.issueDate,
+    saleDate: d.saleDate,
+    dueDate: d.dueDate,
+    placeOfIssue: d.placeOfIssue,
+    paymentMethod: PAY[d.paymentMethod] ?? d.paymentMethod,
+    notes: d.notes,
+    seller: { ...partyView(d.seller), exempt: d.seller.vatStatus === "exempt", exemptionBasis: d.seller.exemptionBasis ?? "" },
+    buyer: partyView(d.buyer),
+    lines: d.totals.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit: l.unit, unitNetPrice: l.unitNetPrice, vatRate: rateLabel(l.vatRate), net: formatMinor(l.netMinor) })),
+    rates: rates(d.totals.byRate),
+    totals: amounts(d.totals),
+    amountDue: { label: due >= 0 ? "Do zapłaty" : "Do zwrotu", value: formatMinor(Math.abs(due)) },
+    correction: d.correction
+      ? { originalNumber: d.correction.originalNumber, originalIssueDate: d.correction.originalIssueDate, reason: d.correction.reason, before: { rates: rates(d.correction.before.byRate), totals: amounts(d.correction.before) }, delta: { rates: rates(d.correction.delta.byRate), totals: amounts(d.correction.delta) } }
+      : null,
+    tables: {
+      lines: linesTable(d.totals),
+      rates: ratesTable(d.totals.byRate, d.totals),
+      before: d.correction ? linesTable(d.correction.before) + ratesTable(d.correction.before.byRate, d.correction.before) : "",
+      delta: d.correction ? ratesTable(d.correction.delta.byRate, d.correction.delta) : "",
+    },
+  };
+}
+
+export type DocumentView = ReturnType<typeof documentView>;
+
+/** Built-in template, version 1. Its output is byte-identical to the documents issued before templates existed. */
+export const BUILTIN_TEMPLATE = `<!doctype html><html lang="pl"><head><meta charset="utf-8"><title>{{title}} {{#isDraft}}szkic{{/isDraft}}{{^isDraft}}{{number}}{{/isDraft}}</title>
 <style>body{font:14px/1.4 system-ui,sans-serif;max-width:800px;margin:2rem auto;padding:0 1rem}h1{font-size:1.5rem}.banner{border:2px dashed #b00;padding:.5rem;margin-bottom:1rem;font-weight:bold}
 table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #999;padding:.3rem .4rem;text-align:left}.n{text-align:right;white-space:nowrap}.parties{display:flex;gap:2rem}.party{flex:1}.sum td{font-weight:bold}
 @media print{.banner{border-color:#000}}</style></head><body>
-${banner}<h1>${title} ${draft ? "(szkic)" : "nr " + esc(d.number!)}</h1>
-<p>Data wystawienia: ${esc(d.issueDate)}${d.placeOfIssue ? ", " + esc(d.placeOfIssue) : ""}<br>Data sprzedaży: ${esc(d.saleDate)}<br>Termin płatności: ${esc(d.dueDate)}, ${PAY[d.paymentMethod] ?? esc(d.paymentMethod)}</p>
-<div class="parties">${party("Sprzedawca", d.seller)}${party("Nabywca", d.buyer)}</div>
-${corr}${linesTable(d.totals)}${ratesTable(d.totals.byRate, d.totals)}${tail}${exempt}
-<p><strong>${due >= 0 ? "Do zapłaty" : "Do zwrotu"}: ${formatMinor(Math.abs(due))}</strong></p>
-${d.seller.bankAccount ? `<p>Rachunek: ${esc(d.seller.bankAccount)}</p>` : ""}${d.notes ? `<p>Uwagi: ${esc(d.notes)}</p>` : ""}
+{{#banner}}<div class="banner">{{banner}}</div>{{/banner}}<h1>{{title}} {{#isDraft}}(szkic){{/isDraft}}{{^isDraft}}nr {{number}}{{/isDraft}}</h1>
+<p>Data wystawienia: {{issueDate}}{{#placeOfIssue}}, {{placeOfIssue}}{{/placeOfIssue}}<br>Data sprzedaży: {{saleDate}}<br>Termin płatności: {{dueDate}}, {{paymentMethod}}</p>
+<div class="parties">{{#seller}}<section class="party"><h2>Sprzedawca</h2><p><strong>{{name}}</strong><br>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}<br>NIP: {{nip}}</p></section>{{/seller}}{{#buyer}}<section class="party"><h2>Nabywca</h2><p><strong>{{name}}</strong><br>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}<br>NIP: {{nip}}</p></section>{{/buyer}}</div>
+{{#correction}}<section><p>Korekta faktury nr <strong>{{originalNumber}}</strong> z dnia {{originalIssueDate}}. Przyczyna: {{reason}}</p>
+<h3>Przed korektą</h3>{{{tables.before}}}
+<h3>Po korekcie</h3></section>{{/correction}}{{{tables.lines}}}{{{tables.rates}}}{{#correction}}<h3>Różnica</h3>{{{tables.delta}}}{{/correction}}{{#seller.exempt}}<p>Sprzedaż zwolniona z VAT. Podstawa: {{seller.exemptionBasis}}</p>{{/seller.exempt}}
+<p><strong>{{amountDue.label}}: {{amountDue.value}}</strong></p>
+{{#seller.bankAccount}}<p>Rachunek: {{seller.bankAccount}}</p>{{/seller.bankAccount}}{{#notes}}<p>Uwagi: {{notes}}</p>{{/notes}}
 </body></html>`;
+
+const builtinCompiled = compileTemplate(BUILTIN_TEMPLATE);
+
+/** Renders an invoice with a template source (the built-in one when omitted). */
+export function renderInvoiceHtml(d: DocumentInput, template?: Compiled): string {
+  return renderTemplate(template ?? builtinCompiled, documentView(d));
 }

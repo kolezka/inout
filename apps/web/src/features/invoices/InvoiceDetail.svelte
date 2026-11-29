@@ -166,6 +166,7 @@
           <button class="btn" disabled={busy} onclick={issue} data-testid="issue">Wystaw fakturę</button>
           <button class="btn secondary" onclick={() => go(`invoices/${id}/edit`)}>Edytuj</button>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener">Podgląd</a>
+          <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf?inline=1" target="_blank" rel="noopener">Podgląd PDF</a>
         {:else}
           {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
           {#if remaining > 0 && !pay}
@@ -173,7 +174,8 @@
             <button class="btn secondary" disabled={busy} onclick={() => openPay("link")} data-testid="pay-link">Powiąż istniejący wpływ</button>
           {/if}
           {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
-          <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz dokument</a>
+          <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
+          <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
           {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
         {/if}
       </div>
