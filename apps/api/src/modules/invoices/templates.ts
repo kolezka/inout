@@ -2,6 +2,7 @@ import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { compileTemplate, renderTemplate, TemplateError, type Compiled } from "../../../../../packages/domain/src/template.ts";
 import { BUILTIN_TEMPLATE, documentView, type DocumentInput } from "./document.ts";
+import type { PdfRenderer } from "./pdf.ts";
 
 type Tx = any;
 
@@ -35,11 +36,29 @@ const SAMPLE: DocumentInput = {
   environment: "prod",
 };
 
+// A correction of the sample, with an amount due different from its gross total, so a template that
+// drops the correction block or prints the gross where the amount due belongs is caught.
+const CORRECTION_SAMPLE: DocumentInput = {
+  ...SAMPLE,
+  kind: "correction",
+  number: "WZOR-KOR/2026/11/2",
+  totals: { ...SAMPLE.totals, lines: [{ ...SAMPLE.totals.lines[0]!, unitNetPrice: "1000.00", netMinor: 100000 }, SAMPLE.totals.lines[1]!], byRate: [{ vatRate: "23", netMinor: 100000, vatMinor: 23000, grossMinor: 123000 }, SAMPLE.totals.byRate[1]!], netMinor: 148000, vatMinor: 26840, grossMinor: 174840 },
+  correction: {
+    originalNumber: "WZOR/2026/10/31",
+    originalIssueDate: "2026-10-31",
+    reason: "Rabat posprzedażowy",
+    before: SAMPLE.totals,
+    delta: { byRate: [{ vatRate: "23", netMinor: -50000, vatMinor: -11500, grossMinor: -61500 }], netMinor: -50000, vatMinor: -11500, grossMinor: -61500 },
+  },
+};
+
 export const sampleView = () => documentView(SAMPLE);
 
-/** Fields a VAT invoice must show (art. 106e ustawy o VAT, simplified); checked on the rendered sample. */
-function requiredFields(): { label: string; text: string }[] {
-  const v = documentView(SAMPLE);
+type Field = { label: string; text: string };
+
+/** Fields a VAT invoice must show (art. 106e ustawy o VAT, simplified). */
+function vatFields(d: DocumentInput): Field[] {
+  const v = documentView(d);
   return [
     { label: "numer faktury", text: v.number },
     { label: "data wystawienia", text: v.issueDate },
@@ -58,16 +77,30 @@ function requiredFields(): { label: string; text: string }[] {
   ];
 }
 
-// Visible text only: drop head, scripts, styles, comments and tags, decode the entities escapeHtml produces.
-export function visibleText(html: string): string {
+/** A correction must also name the corrected invoice, its date, the reason and the difference. */
+function correctionFields(): Field[] {
+  const v = documentView(CORRECTION_SAMPLE);
+  const c = v.correction!;
+  return [
+    { label: "korekta: numer korygowanej faktury", text: c.originalNumber },
+    { label: "korekta: data korygowanej faktury", text: c.originalIssueDate },
+    { label: "korekta: przyczyna", text: c.reason },
+    { label: "korekta: kwota różnicy", text: c.delta.totals.gross },
+    { label: "korekta: kwota do zwrotu", text: v.amountDue.value },
+  ];
+}
+
+// Fallback when no browser is available: strips markup only, so it cannot see CSS hiding.
+export function visibleTextApprox(html: string): string {
   return html
     .replace(/<head[\s\S]*?<\/head>/gi, " ")
-    .replace(/<(script|style|template)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<(script|style|template|noscript|textarea|title)[\s\S]*?<\/\1>/gi, " ")
     .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, "\u00a0").replace(/&amp;/g, "&")
-    .replace(/\s+/g, " ");
+    .replace(/<("[^"]*"|'[^']*'|[^'">])*>/g, " ")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, "\u00a0").replace(/&amp;/g, "&");
 }
+
+const norm = (s: string) => s.replace(/[\s\u00a0]+/g, " ");
 
 export interface CheckResult {
   compiled: Compiled;
@@ -75,20 +108,28 @@ export interface CheckResult {
   missing: string[];
 }
 
-/** Compiles the source and renders the sample; throws a 400 with the line for syntax errors. */
-export function checkTemplate(src: string): CheckResult {
-  let compiled: Compiled;
-  let html: string;
+function compileAndRender(src: string, d: DocumentInput) {
   try {
-    compiled = compileTemplate(src);
-    html = renderTemplate(compiled, documentView(SAMPLE));
+    const compiled = compileTemplate(src);
+    return { compiled, html: renderTemplate(compiled, documentView(d)) };
   } catch (e) {
     if (e instanceof TemplateError) throw fail("validation_failed", e.message, 400, { field: "html", line: e.line });
     throw e;
   }
-  const text = visibleText(html).replace(/\u00a0/g, " ");
-  const missing = requiredFields().filter((f) => !text.includes(f.text.replace(/\u00a0/g, " "))).map((f) => f.label);
-  return { compiled, html, missing };
+}
+
+/**
+ * Renders the VAT and correction samples and reports required fields a reader would not see.
+ * With a renderer, "see" means laid out on the printed page, legible and not hidden by CSS.
+ */
+export async function checkTemplate(src: string, pdf?: PdfRenderer): Promise<CheckResult> {
+  const vat = compileAndRender(src, SAMPLE);
+  const corr = compileAndRender(src, CORRECTION_SAMPLE);
+  const textOf = async (html: string) => norm(pdf ? await pdf.visibleText(html) : visibleTextApprox(html));
+  const [vatText, corrText] = await Promise.all([textOf(vat.html), textOf(corr.html)]);
+  const miss = (text: string, fields: Field[]) => fields.filter((f) => !text.includes(norm(f.text))).map((f) => f.label);
+  const missing = [...new Set([...miss(vatText, vatFields(SAMPLE)), ...miss(corrText, [...vatFields(CORRECTION_SAMPLE), ...correctionFields()]).map((l) => (l.startsWith("korekta:") ? l : `korekta: ${l}`))])];
+  return { compiled: vat.compiled, html: vat.html, missing };
 }
 
 const toApi = (r: any) => ({
@@ -129,8 +170,8 @@ function refuseMissing(c: CheckResult) {
 const nameTaken = () => fail("conflict", "A template with this name already exists", 409, { field: "name" });
 const isUnique = (e: any) => e?.errno === "23505";
 
-export async function createTemplate(db: Db, name: string, html: string) {
-  refuseMissing(checkTemplate(html));
+export async function createTemplate(db: Db, name: string, html: string, pdf?: PdfRenderer) {
+  refuseMissing(await checkTemplate(html, pdf));
   try {
     return await db.begin(async (tx: Tx) => {
       const [t] = await tx`insert into invoice_templates (name) values (${name}) returning id`;
@@ -143,9 +184,9 @@ export async function createTemplate(db: Db, name: string, html: string) {
   }
 }
 
-export async function saveTemplate(db: Db, id: string, name: string, html: string) {
+export async function saveTemplate(db: Db, id: string, name: string, html: string, pdf?: PdfRenderer) {
   if (id === BUILTIN_ID) throw fail("conflict", "The built-in template cannot be edited; copy it first", 409);
-  refuseMissing(checkTemplate(html));
+  refuseMissing(await checkTemplate(html, pdf));
   try {
     return await db.begin(async (tx: Tx) => {
       const [t] = await tx`select id from invoice_templates where id = ${id} for update`;
@@ -164,6 +205,8 @@ export async function saveTemplate(db: Db, id: string, name: string, html: strin
 
 export async function setDefaultTemplate(db: Db, id: string) {
   return db.begin(async (tx: Tx) => {
+    // Serializes concurrent default changes; otherwise two can race on the one-default index.
+    await tx`lock table invoice_templates in share row exclusive mode`;
     if (id !== BUILTIN_ID) {
       const [t] = await tx`select id from invoice_templates where id = ${id} for update`;
       if (!t) throw fail("not_found", "Template not found", 404);

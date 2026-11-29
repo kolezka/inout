@@ -5,13 +5,22 @@ import { loggedIn, setup, type Client, type TestCtx } from "../helpers.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { BUILTIN_TEMPLATE } from "../../apps/api/src/modules/invoices/document.ts";
 import { chromiumPdf, type PdfRenderer } from "../../apps/api/src/modules/invoices/pdf.ts";
+import { visibleTextApprox } from "../../apps/api/src/modules/invoices/templates.ts";
 
 let ctx: TestCtx;
 let c: Client;
 let buyerId: string;
 // Records what was sent to the renderer, so tests can check the PDF comes from the right HTML.
 const rendered: string[] = [];
-const fakePdf: PdfRenderer = { async render(html) { rendered.push(html); return new TextEncoder().encode(`%PDF-fake ${html.length}`); }, async close() {} };
+// Visible-text checks use the real browser when present, so CSS hiding is tested for real.
+const chrome = process.env.CHROME_PATH ?? "/usr/bin/chromium";
+const hasChrome = existsSync(chrome);
+const realPdf = hasChrome ? chromiumPdf(chrome) : null;
+const fakePdf: PdfRenderer = {
+  async render(html) { rendered.push(html); return new TextEncoder().encode(`%PDF-fake ${html.length}`); },
+  visibleText: (html) => (realPdf ? realPdf.visibleText(html) : Promise.resolve(visibleTextApprox(html))),
+  async close() {},
+};
 
 const T = "/api/v1/invoicing/templates";
 const custom = (marker: string) => BUILTIN_TEMPLATE.replace("<body>", `<body><p class="marker">${marker}</p>`);
@@ -33,7 +42,10 @@ beforeAll(async () => {
   await c.put("/api/v1/invoicing/seller", { name: "Sprzedawca Szablonowy", nip: generateSyntheticNip(), addressLine1: "ul. Testowa 1", vatStatus: "vat" });
   buyerId = (await c.post("/api/v1/invoicing/buyers", { name: "Nabywca Szablonowy", nip: generateSyntheticNip(), addressLine1: "ul. Kupiecka 2" })).body.id;
 });
-afterAll(() => ctx.close());
+afterAll(async () => {
+  await ctx.close();
+  await realPdf?.close();
+});
 
 describe("template list", () => {
   test("the built-in template is listed, read-only and the default", async () => {
@@ -66,6 +78,35 @@ describe("saving templates", () => {
     expect(r.body.error.details.missing).toEqual(expect.arrayContaining(["NIP sprzedawcy", "NIP nabywcy"]));
   });
 
+  test("a template that drops the correction block is refused for corrections", async () => {
+    const html = BUILTIN_TEMPLATE.replace(/\{\{#correction\}\}[\s\S]*?\{\{\/correction\}\}/g, "").replace("{{amountDue.value}}", "{{totals.gross}}");
+    const r = await c.post(T, { name: "Bez korekty", html });
+    expect(r.status).toBe(400);
+    expect(r.body.error.details.missing).toEqual(expect.arrayContaining(["korekta: numer korygowanej faktury", "korekta: przyczyna", "korekta: kwota do zwrotu"]));
+  });
+
+  test("a required field inside an attribute that contains > does not count", async () => {
+    const html = BUILTIN_TEMPLATE.replace(/NIP: \{\{nip\}\}/g, "").replace("<body>", '<body><div title="> {{seller.nip}} {{buyer.nip}}">x</div>');
+    const r = await c.post(T, { name: "Atrybut", html });
+    expect(r.status).toBe(400);
+    expect(r.body.error.details.missing).toEqual(expect.arrayContaining(["NIP sprzedawcy", "NIP nabywcy"]));
+  });
+
+  test.skipIf(!hasChrome)("required fields hidden by CSS do not count", async () => {
+    const wrap = (style: string) => BUILTIN_TEMPLATE.replace('<div class="parties">', `<div class="parties" style="${style}">`);
+    for (const [name, html] of [
+      ["display none", wrap("display:none")],
+      ["white tiny", wrap("color:#fff;font-size:1px")],
+      ["off page", wrap("position:absolute;left:-9999px")],
+      ["faint", wrap("opacity:.1")],
+      ["print only hidden", BUILTIN_TEMPLATE.replace("</style>", "@media print{.parties{display:none}}</style>")],
+      ["noscript", BUILTIN_TEMPLATE.replace('<div class="parties">', "<noscript><div>").replace('</div>\n{{#correction}}', "</div></noscript>\n{{#correction}}")],
+    ] as const) {
+      const r = await c.post(`${T}/preview`, { html });
+      expect({ name, missing: r.body.missing }).toEqual({ name, missing: expect.arrayContaining(["nazwa sprzedawcy", "NIP nabywcy"]) });
+    }
+  });
+
   test("a syntax error is a 400 with the line number", async () => {
     const r = await c.post(T, { name: "Zepsuty", html: "<p>\n{{#lines}}\n<b>{{name}}</b>" });
     expect(r.status).toBe(400);
@@ -74,6 +115,23 @@ describe("saving templates", () => {
 
   test("names are unique, case-insensitive", async () => {
     expect((await c.post(T, { name: "firmowy", html: custom("x") })).status).toBe(409);
+  });
+
+  test("concurrent default changes all succeed and leave exactly one default", async () => {
+    const ids = [];
+    for (const n of ["Równoległy A", "Równoległy B", "Równoległy C"]) ids.push((await c.post(T, { name: n, html: custom(n) })).body.id);
+    const rs = await Promise.all([...ids, ...ids].map((id) => c.post(`${T}/${id}/default`)));
+    expect(rs.map((r) => r.status)).toEqual(Array(6).fill(200));
+    expect((await c.get(T)).body.templates.filter((t: any) => t.isDefault).length).toBe(1);
+    await c.post(`${T}/builtin/default`);
+  });
+
+  test("documents are served with a CSP that blocks scripts and framing by other sites", async () => {
+    const d = (await c.post("/api/v1/invoicing/invoices", draftBody())).body;
+    const csp = (await c.get(`/api/v1/invoicing/invoices/${d.id}/preview`)).headers.get("content-security-policy")!;
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("frame-ancestors 'self'");
+    expect(csp).not.toContain("script-src");
   });
 
   test("editing adds a version only when the source changes", async () => {
@@ -174,8 +232,7 @@ describe("PDF download", () => {
 });
 
 // Real Chromium: skipped where no browser is installed (the image and CI have one at CHROME_PATH or /usr/bin/chromium).
-const chrome = process.env.CHROME_PATH ?? "/usr/bin/chromium";
-describe.skipIf(!existsSync(chrome))("Chromium renderer", () => {
+describe.skipIf(!hasChrome)("Chromium renderer", () => {
   const pdf = chromiumPdf(chrome);
   afterAll(() => pdf.close());
 
@@ -200,6 +257,51 @@ describe.skipIf(!existsSync(chrome))("Chromium renderer", () => {
     } finally {
       srv.stop(true);
     }
+  });
+
+  test("file:// stays unreadable from a template, in every loading path", async () => {
+    const secret = `/tmp/inout-pdf-secret-${process.pid}.txt`;
+    await Bun.write(secret, "TOPSECRET-FILE-CONTENT");
+    const u = `file://${secret}`;
+    const html = `<!doctype html><html><head><link rel="stylesheet" href="${u}"><style>@import url("${u}");</style></head><body>
+      <p>OK</p><iframe src="${u}"></iframe><object data="${u}"></object><embed src="${u}"><img src="${u}">
+      <svg><image href="${u}" width="10" height="10"/></svg><iframe src="data:text/html,<iframe src='${u}'></iframe>"></iframe></body></html>`;
+    const bytes = await pdf.render(html);
+    const path = `/tmp/inout-pdf-test-${process.pid}-file.pdf`;
+    await Bun.write(path, bytes);
+    const text = Bun.spawnSync(["pdftotext", path, "-"]).stdout.toString();
+    if (text) {
+      expect(text).toContain("OK");
+      expect(text).not.toContain("TOPSECRET");
+    }
+    expect(await pdf.visibleText(html)).not.toContain("TOPSECRET");
+  });
+
+  test("a render past the deadline kills the browser and the next render works", async () => {
+    const slow = chromiumPdf(chrome, { timeoutMs: 300 });
+    try {
+      await slow.render("<p>warm</p>");
+      const first = slow.pid();
+      // One screen tall (passes the length guard) but very slow to lay out.
+      const huge = `<div style="height:900px;overflow:hidden;font-size:1px">${"<span>x</span>".repeat(400000)}</div>`;
+      await expect(slow.render(huge)).rejects.toThrow("timed out");
+      expect(first).not.toBeNull();
+      expect(() => process.kill(first!, 0)).toThrow();
+      const ok = await slow.render("<p>after</p>");
+      expect(new TextDecoder().decode(ok.slice(0, 5))).toBe("%PDF-");
+      expect(slow.pid()).not.toBe(first);
+    } finally {
+      await slow.close();
+    }
+  });
+
+  test("renders queue one at a time and all finish", async () => {
+    const results = await Promise.all(Array.from({ length: 4 }, (_, i) => pdf.render(`<p>doc ${i}</p>`)));
+    for (const b of results) expect(new TextDecoder().decode(b.slice(0, 5))).toBe("%PDF-");
+  });
+
+  test("an overly long document is refused before printing", async () => {
+    await expect(pdf.render(`<div style="height:${60 * 1123}px">tall</div>`)).rejects.toThrow("too long");
   });
 
   test("the built-in template renders through Chromium", async () => {

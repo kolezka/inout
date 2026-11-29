@@ -143,7 +143,7 @@ export function invoiceRoutes() {
 
   r.get("/invoices/:id/preview", async (c) => {
     const html = await buildPreview(c.get("deps").db, uuid(c.req.param("id"), "id"));
-    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'" } });
+    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'" } });
   });
 
   r.get("/invoices/:id/document", async (c) => {
@@ -156,7 +156,7 @@ export function invoiceRoutes() {
         "content-type": "text/html; charset=utf-8",
         "content-disposition": `attachment; filename="${file}"`,
         "x-document-sha256": inv.document_sha256,
-        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'",
       },
     });
   });
@@ -182,13 +182,13 @@ export function invoiceRoutes() {
     const o = obj(await c.req.json().catch(() => null));
     const name = str(o, "name", { min: 1, max: 80 })!;
     const html = templateHtml(o);
-    return c.json(await createTemplate(c.get("deps").db, name, html), 201);
+    return c.json(await createTemplate(c.get("deps").db, name, html, c.get("deps").pdf), 201);
   });
 
   r.put("/templates/:id", async (c) => {
     const o = obj(await c.req.json().catch(() => null));
     const name = str(o, "name", { min: 1, max: 80 })!;
-    return c.json(await saveTemplate(c.get("deps").db, templateIdParam(c.req.param("id")), name, templateHtml(o)));
+    return c.json(await saveTemplate(c.get("deps").db, templateIdParam(c.req.param("id")), name, templateHtml(o), c.get("deps").pdf));
   });
 
   r.post("/templates/:id/default", async (c) => c.json({ templates: await setDefaultTemplate(c.get("deps").db, templateIdParam(c.req.param("id"))) }));
@@ -196,7 +196,7 @@ export function invoiceRoutes() {
   // Live preview while editing: renders the posted source with sample data. Never stored.
   r.post("/templates/preview", async (c) => {
     const o = obj(await c.req.json().catch(() => null));
-    const res = checkTemplate(templateHtml(o));
+    const res = await checkTemplate(templateHtml(o), c.get("deps").pdf);
     return c.json({ html: res.html, missing: res.missing });
   });
 
@@ -204,7 +204,7 @@ export function invoiceRoutes() {
     const deps = c.get("deps");
     if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
     const o = obj(await c.req.json().catch(() => null));
-    const res = checkTemplate(templateHtml(o));
+    const res = await checkTemplate(templateHtml(o), deps.pdf);
     return new Response(await deps.pdf.render(res.html), { headers: { "content-type": "application/pdf", "content-disposition": 'inline; filename="wzor.pdf"', "cache-control": "no-store" } });
   });
 
