@@ -3,7 +3,10 @@
   import { get, post, put, errorText } from "../../lib/api.ts";
   import { MISC } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
+  import Chevron from "../../lib/Chevron.svelte";
+  import Categories from "../categories/Categories.svelte";
   let { onLogout }: { onLogout: () => void } = $props();
+  let showCategories = $state(false);
 
   let devices = $state<any[]>([]);
   let label = $state("iPhone");
@@ -51,7 +54,10 @@
       const r = await post(`/devices/${d.id}/rotate`);
       shownToken = { label: d.label, token: r.token };
     });
-  const revoke = (d: any) => run(() => post(`/devices/${d.id}/revoke`));
+  const revoke = (d: any) => {
+    if (!confirm(`Odwołać „${d.label}”? Skrót na tym urządzeniu przestanie działać. Tego nie można cofnąć.`)) return;
+    run(() => post(`/devices/${d.id}/revoke`));
+  };
   const saveSeller = (e: Event) => {
     e.preventDefault();
     run(() => put("/invoicing/seller", seller), "Zapisano dane sprzedawcy.");
@@ -59,6 +65,9 @@
   const revokeOthers = () => run(() => post("/auth/sessions/revoke-others"), "Wylogowano inne sesje.");
 </script>
 
+{#if showCategories}
+<Categories onBack={() => (showCategories = false)} />
+{:else}
 <header class="navbar"><span></span><span class="headline">Ustawienia</span><span></span></header>
 <div class="wrap">
   <h1 class="large-title" style="padding:4px 0 2px">Ustawienia</h1>
@@ -85,7 +94,7 @@
               <span class="grow ellip">{d.label}<span class="footnote sec" style="display:block">{d.revokedAt ? "Odwołane" : `Token …${d.credentials[0]?.hint ?? ""}`}</span></span>
               {#if !d.revokedAt}
                 <button class="textbtn" onclick={() => rotate(d)}>Nowy token</button>
-                <button class="textbtn" style="color:var(--red)" onclick={() => revoke(d)}>Odwołaj</button>
+                <button class="textbtn" style="color:var(--bad)" onclick={() => revoke(d)}>Odwołaj</button>
               {/if}
             </div>
           {/each}
@@ -96,10 +105,17 @@
       </section>
 
       <section>
+        <div class="group-h">Wpisy</div>
+        <div class="group">
+          <button class="row" onclick={() => (showCategories = true)} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
+        </div>
+      </section>
+
+      <section>
         <div class="group-h">Konto</div>
         <div class="group">
           <button class="row" onclick={revokeOthers}><Tile tile={MISC.lock} /><span class="grow">Wyloguj inne sesje</span></button>
-          <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--red)">Wyloguj</span></button>
+          <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--bad)">Wyloguj</span></button>
         </div>
       </section>
     </div>
@@ -128,3 +144,4 @@
     </div>
   </div>
 </div>
+{/if}

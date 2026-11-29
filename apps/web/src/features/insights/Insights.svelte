@@ -16,7 +16,7 @@
     explanation = null;
     status = "";
     try {
-      const [c, cats] = await Promise.all([get(`/insights/context?month=${month}`), categories.length ? null : get("/categories")]);
+      const [c, cats] = await Promise.all([get(`/insights/context?month=${month}`), categories.length ? null : get("/categories?includeArchived=1")]);
       ctx = c;
       if (cats) categories = cats.categories;
     } catch (e) {

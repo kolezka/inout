@@ -82,7 +82,7 @@
   }
 
   async function remove() {
-    if (!id) return;
+    if (!id || !confirm("Usunąć ten szkic? Tego nie można cofnąć.")) return;
     try {
       await del(`/invoicing/invoices/${id}`);
       onDone();
@@ -148,11 +148,11 @@
             <label for="v{i}">VAT</label>
             <select id="v{i}" bind:value={l.vatRate}>{#each RATES as r}<option value={r}>{r === "zw" ? "zw." : `${r}%`}</option>{/each}</select>
           </div>
-          {#if d.lines.length > 1}<button type="button" class="row textbtn" style="color:var(--red)" onclick={() => d.lines.splice(i, 1)}>Usuń pozycję</button>{/if}
+          {#if d.lines.length > 1}<button type="button" class="row textbtn" style="color:var(--bad)" onclick={() => d.lines.splice(i, 1)}>Usuń pozycję</button>{/if}
         </div>
       </section>
     {/each}
-    <button type="button" class="btn secondary block" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" })}>Dodaj pozycję</button>
+    <button type="button" class="btn secondary block dashed" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" })}>Dodaj pozycję</button>
     <section>
       <div class="group-h">Podsumowanie (liczone przez serwer)</div>
       <div class="group" data-testid="preview">

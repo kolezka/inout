@@ -1,7 +1,10 @@
 import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
-import { fail, obj, parseTransactionInput, str, uuid } from "../../../../../packages/contracts/src/index.ts";
+import { fail, obj, oneOf, parseTransactionInput, str, uuid } from "../../../../../packages/contracts/src/index.ts";
+import { CATEGORY_CODE_RE } from "../../../../../packages/domain/src/categories.ts";
+import { DIRECTIONS } from "../../../../../packages/domain/src/ledger.ts";
+import { createCategory, listCategories, setArchived, updateCategory } from "./categories.ts";
 import { isMonth, localMonthOf, previousMonth } from "../../../../../packages/domain/src/ledger.ts";
 import { insertTransaction, listTransactions, monthSummary, openReceivables, toApiTransaction, updateTransaction, voidTransaction } from "./service.ts";
 
@@ -22,25 +25,30 @@ export function ledgerRoutes() {
   r.use("*", requireSession);
 
   r.get("/categories", async (c) => {
-    const rows = await c.get("deps").db`select id, code, name, direction from categories where archived_at is null order by direction, name`;
-    return c.json({ categories: rows });
+    const includeArchived = c.req.query("includeArchived") === "1";
+    return c.json({ categories: await listCategories(c.get("deps").db, includeArchived) });
   });
 
   r.post("/categories", async (c) => {
     const o = obj(await c.req.json().catch(() => null));
     const name = str(o, "name", { max: 60, min: 1 })!;
-    const direction = o.direction === "income" ? "income" : o.direction === "expense" ? "expense" : null;
-    if (!direction) throw fail("validation_failed", "direction must be income or expense", 400, { field: "direction" });
-    const code = (str(o, "code", { max: 32, optional: true }) ?? "").toLowerCase();
-    if (!/^[a-z][a-z0-9_]{1,31}$/.test(code)) throw fail("validation_failed", "code must be lowercase letters, digits, underscore", 400, { field: "code" });
-    try {
-      const [row] = await c.get("deps").db`insert into categories (code, name, direction) values (${code}, ${name}, ${direction}) returning id, code, name, direction`;
-      return c.json(row, 201);
-    } catch (e: any) {
-      if (e?.errno === "23505" || /unique/i.test(String(e?.message))) throw fail("conflict", "Category code already exists", 409);
-      throw e;
-    }
+    const direction = oneOf(o, "direction", DIRECTIONS);
+    const raw = str(o, "code", { max: 32, optional: true });
+    const code = raw?.toLowerCase();
+    if (code !== undefined && !CATEGORY_CODE_RE.test(code)) throw fail("validation_failed", "code must be lowercase letters, digits, underscore", 400, { field: "code" });
+    return c.json(await createCategory(c.get("deps").db, { name, direction, code }), 201);
   });
+
+  r.put("/categories/:id", async (c) => {
+    const id = uuid(c.req.param("id"), "id");
+    const o = obj(await c.req.json().catch(() => null));
+    const name = str(o, "name", { max: 60, min: 1 })!;
+    const direction = o.direction === undefined ? undefined : oneOf(o, "direction", DIRECTIONS);
+    return c.json(await updateCategory(c.get("deps").db, id, { name, direction }));
+  });
+
+  r.post("/categories/:id/archive", async (c) => c.json(await setArchived(c.get("deps").db, uuid(c.req.param("id"), "id"), true)));
+  r.post("/categories/:id/restore", async (c) => c.json(await setArchived(c.get("deps").db, uuid(c.req.param("id"), "id"), false)));
 
   r.get("/transactions", async (c) => {
     const deps = c.get("deps");

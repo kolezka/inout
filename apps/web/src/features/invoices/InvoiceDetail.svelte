@@ -42,7 +42,10 @@
 
   const issue = () => act(() => post(`/invoicing/invoices/${id}/issue`));
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
-  const removePayment = (pid: string) => act(() => del(`/invoicing/invoices/${id}/payments/${pid}`));
+  const removePayment = (pid: string) => {
+    if (!confirm("Odłączyć tę płatność od faktury? Wpływ zostaje w Miesiącu, a należność wraca.")) return;
+    act(() => del(`/invoicing/invoices/${id}/payments/${pid}`));
+  };
 
   async function openPay(mode: "new" | "link") {
     const remaining = inv.settlement?.remainingMinor ?? 0;
@@ -79,6 +82,8 @@
     rejected: "Odrzucona przez KSeF",
     needs_reconciliation: "Wymaga sprawdzenia. Nie wysyłamy ponownie automatycznie.",
   };
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
+  const overdue = $derived(!!inv && inv.status === "issued" && (inv.settlement?.remainingMinor ?? 0) > 0 && !!inv.dueDate && inv.dueDate < today);
   const SETTLE: Record<string, string> = { unpaid: "Nieopłacona", partially_paid: "Opłacona częściowo", paid: "Opłacona", nothing_due: "Brak należności" };
 </script>
 
@@ -88,35 +93,38 @@
   <header class="navbar">
     <button class="textbtn" onclick={onBack}>‹ Faktury</button>
     <span class="headline ellip">{inv?.number ?? "Szkic"}</span>
-    <span style="width:60px"></span>
+    {#if inv?.status === "draft"}<button class="btn" disabled={busy} onclick={issue} data-testid="issue">Wystaw</button>
+    {:else}<span></span>{/if}
   </header>
   <div class="wrap">
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#if inv}
-      <div class="hero">
-        <div class="sec subhead">{inv.buyerName}{inv.environment === "test" ? " · TEST" : ""}</div>
-        <div class="amt num" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</div>
-        {#if inv.settlement}<span class="badge {inv.settlement.status === 'paid' ? 'b-green' : 'b-orange'}" data-testid="settlement">{SETTLE[inv.settlement.status]}</span>
+      <div class="tags" style="margin-bottom:16px">
+        {#if inv.settlement}<span class="badge {inv.settlement.status === 'paid' ? 'b-green' : inv.settlement.status === 'partially_paid' ? 'b-blue' : 'b-orange'}" data-testid="settlement">{SETTLE[inv.settlement.status]}</span>
         {:else if inv.status === "draft"}<span class="badge b-gray">Szkic</span>{/if}
+        {#if overdue}<span class="badge b-red">po terminie</span>{/if}
+        {#if inv.environment === "test"}<span class="badge b-blue">TEST</span>{/if}
+        {#if inv.kind === "correction"}<span class="badge b-orange">Korekta</span>{/if}
       </div>
 
       <div class="cols">
         <div>
-          <section>
-            <div class="group-h">Kwoty</div>
-            <div class="group">
-              <div class="row"><Tile tile={MISC.doc} /><span class="grow">Netto</span><span class="num">{money(inv.totals?.netMinor)}</span></div>
-              <div class="row"><Tile tile={MISC.lock} /><span class="grow">VAT</span><span class="num">{money(inv.totals?.vatMinor)}</span></div>
-              <div class="row"><Tile tile={MISC.person} /><span class="grow">Wystawiona</span><span class="sec">{inv.issueDate}</span></div>
-              <div class="row"><Tile tile={MISC.due} /><span class="grow">Termin płatności</span><span class="sec">{inv.dueDate}</span></div>
-            </div>
+          <section style="margin-top:0">
+            <div class="group-h">Dane faktury</div>
+            <dl class="desc">
+              <div><dt>Nabywca</dt><dd>{inv.buyerName}</dd></div>
+              <div><dt>Brutto</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
+              <div><dt>Netto</dt><dd class="num">{money(inv.totals?.netMinor)}</dd></div>
+              <div><dt>VAT</dt><dd class="num">{money(inv.totals?.vatMinor)}</dd></div>
+              <div><dt>Wystawiona</dt><dd class="num">{inv.issueDate}</dd></div>
+              <div><dt>Termin płatności</dt><dd class="num">{inv.dueDate}</dd></div>
+            </dl>
           </section>
 
           {#if inv.status === "draft"}
             <section>
               <div class="group-h">Szkic</div>
               <div class="group">
-                <button class="row" disabled={busy} onclick={issue} data-testid="issue"><span class="grow link">Wystaw</span><Chevron /></button>
                 <button class="row" onclick={() => onEdit(id)}><span class="grow link">Edytuj</span><Chevron /></button>
                 <a class="row" style="text-decoration:none;color:inherit" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener"><span class="grow link">Podgląd</span><Chevron /></a>
               </div>
@@ -148,7 +156,7 @@
                   <div class="row">
                     <Tile tile={MISC.paid} />
                     <span class="grow num">{money(p.amountMinor)}</span>
-                    <button class="textbtn" style="color:var(--red)" disabled={busy} onclick={() => removePayment(p.id)}>Odłącz</button>
+                    <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removePayment(p.id)}>Odłącz</button>
                   </div>
                 {:else}
                   <div class="row sec">Brak płatności.</div>

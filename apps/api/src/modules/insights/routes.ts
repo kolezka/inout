@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { BUILTIN_CATEGORY_CODES } from "../../../../../packages/domain/src/categories.ts";
 import { createHash } from "node:crypto";
 import type { Db } from "../../db.ts";
 import type { Env } from "../../context.ts";
@@ -37,12 +38,11 @@ export async function buildContext(db: Db, month: string): Promise<InsightsReque
 }
 
 // Seeded codes are generic. Owner-made codes can carry names (e.g. "rent_jan_kowalski"), so they leave as opaque aliases.
-const BUILTIN_CODES = new Set(["food", "transport", "housing", "utilities", "health", "shopping", "entertainment", "business_costs", "other_expense", "salary", "sales", "other_income"]);
 
 /** The request as the provider sees it, plus the map from its metric ids back to local ones. */
 export function providerView(ctx: InsightsRequest): { request: InsightsRequest; toLocal: Map<string, string> } {
   const alias = new Map<string, string>();
-  for (const code of [...new Set(ctx.metrics.map((m) => m.categoryCode).filter((c): c is string => !!c && !BUILTIN_CODES.has(c)))].sort()) {
+  for (const code of [...new Set(ctx.metrics.map((m) => m.categoryCode).filter((c): c is string => !!c && !BUILTIN_CATEGORY_CODES.has(c)))].sort()) {
     alias.set(code, `custom_${alias.size + 1}`);
   }
   const toLocal = new Map<string, string>();
