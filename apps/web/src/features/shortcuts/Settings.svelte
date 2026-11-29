@@ -114,6 +114,7 @@
           {:else}
             <div class="row" data-testid="shortcut-link-missing"><Tile tile={MISC.phone} /><span class="grow">Link do skrótu nie jest ustawiony<span class="footnote sec" style="display:block">Ustaw IOS_SHORTCUT_URL na serwerze (link iCloud ze Skrótów).</span></span></div>
           {/if}
+          <a class="row" href="/api/v1/devices/shortcut-file" download="InOut.shortcut" data-testid="shortcut-file"><Tile tile={MISC.doc} /><span class="grow link">Pobierz plik skrótu (do podpisania na Macu)<span class="footnote sec" style="display:block">shortcuts sign --mode anyone --input InOut.shortcut --output InOut-signed.shortcut</span></span></a>
           <div class="row"><span class="grow ellip">Adres<span class="footnote sec" style="display:block">{shortcut.host}</span></span><button class="textbtn" onclick={() => navigator.clipboard?.writeText(shortcut.host)}>Kopiuj</button></div>
         </div>
         <div class="group-f">Kolejność: Dodaj urządzenie, skopiuj token, otwórz link na iPhonie i wklej adres oraz token. Potem w Skrótach: Automatyzacja → + → Transakcja → uruchom skrót InOut. Instrukcja: ios/README.md.</div>

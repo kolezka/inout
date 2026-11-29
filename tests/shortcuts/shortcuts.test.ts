@@ -119,7 +119,7 @@ describe("shortcut ingestion", () => {
   test("income via shortcut, and validation errors", async () => {
     const d = await device(ctx, owner);
     expect((await deviceReq(ctx, d.token, payload({ direction: "income", merchant: undefined }))).status).toBe(201);
-    expect((await deviceReq(ctx, d.token, payload({ eventId: "not-a-uuid" }))).status).toBe(400);
+    expect((await deviceReq(ctx, d.token, payload({ eventId: "short" }))).status).toBe(400);
     expect((await deviceReq(ctx, d.token, payload({ currency: "USD" }))).body.error.code).toBe("unsupported_currency");
     expect((await deviceReq(ctx, d.token, payload({ amountMinor: "23,50" }))).body.error.code).toBe("invalid_amount");
   });
@@ -140,5 +140,64 @@ describe("shortcut install link", () => {
 
   test("without a configured link the url is null", async () => {
     expect((await owner.get("/api/v1/devices")).body.shortcut.url).toBeNull();
+  });
+});
+
+describe("Wallet shortcut without maths", () => {
+  const wallet = (over: Record<string, unknown> = {}) => ({ direction: "expense", currency: "PLN", amount: "23,50 zł", merchant: "Żabka", cardAlias: "mBank Visa", occurredAt: "2026-11-29T21:43:16+01:00", ...over });
+
+  test("amount text is parsed and a retry without eventId is one entry", async () => {
+    const d = await device(ctx, owner);
+    const before = await count();
+    const a = await deviceReq(ctx, d.token, wallet());
+    expect(a.status).toBe(201);
+    expect(a.body.transaction.amountMinor).toBe(2350);
+    const b = await deviceReq(ctx, d.token, wallet());
+    expect(b.status).toBe(200);
+    expect(b.body.id).toBe(a.body.id);
+    expect(await count()).toBe(before + 1);
+  });
+
+  test("a different second or merchant is a separate entry", async () => {
+    const d = await device(ctx, owner);
+    const a = await deviceReq(ctx, d.token, wallet({ merchant: "Lidl" }));
+    const b = await deviceReq(ctx, d.token, wallet({ merchant: "Lidl", occurredAt: "2026-11-29T21:43:17+01:00" }));
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(201);
+    expect(b.body.id).not.toBe(a.body.id);
+  });
+
+  test("other amount formats from Wallet", async () => {
+    const d = await device(ctx, owner);
+    for (const [amount, minor] of [["PLN 1 234,56", 123456], ["12.30", 1230], ["7 zł", 700]] as const) {
+      const r = await deviceReq(ctx, d.token, wallet({ amount, merchant: `M ${amount}` }));
+      expect(r.status).toBe(201);
+      expect(r.body.transaction.amountMinor).toBe(minor);
+    }
+    expect((await deviceReq(ctx, d.token, wallet({ amount: "abc" }))).body.error.code).toBe("invalid_amount");
+  });
+
+  test("a text eventId (not a UUID) deduplicates", async () => {
+    const d = await device(ctx, owner);
+    const p = wallet({ eventId: "2026-11-29T21:43:16-4821" });
+    const a = await deviceReq(ctx, d.token, p);
+    expect((await deviceReq(ctx, d.token, p)).body.id).toBe(a.body.id);
+  });
+});
+
+describe("shortcut file download", () => {
+  test("owner gets an unsigned plist with the host and no token", async () => {
+    const res = await ctx.app.fetch(new Request(`${ctx.config.publicOrigin}/api/v1/devices/shortcut-file`, { headers: { cookie: owner.cookie } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toContain("InOut.shortcut");
+    const body = await res.text();
+    expect(body).toContain(`${ctx.config.publicOrigin}/api/v1/shortcuts/transactions`);
+    expect(body).toContain("WFWorkflowImportQuestions");
+    expect(body).not.toMatch(/dev_[A-Za-z0-9_-]{20,}/);
+  });
+
+  test("anonymous gets 401", async () => {
+    const res = await ctx.app.fetch(new Request(`${ctx.config.publicOrigin}/api/v1/devices/shortcut-file`));
+    expect(res.status).toBe(401);
   });
 });

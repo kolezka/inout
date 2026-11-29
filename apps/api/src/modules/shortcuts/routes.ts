@@ -5,6 +5,7 @@ import { requireSession } from "../auth/routes.ts";
 import { fail, obj, parseShortcutInput, str, uuid } from "../../../../../packages/contracts/src/index.ts";
 import { hashToken, newToken } from "../auth/tokens.ts";
 import { insertTransaction, toApiTransaction } from "../ledger/service.ts";
+import { buildShortcut, toXmlPlist } from "./file.ts";
 
 /** Bearer device credential. It grants exactly one capability: creating entries. */
 export const requireDevice: MiddlewareHandler<Env> = async (c, next) => {
@@ -26,14 +27,24 @@ function payloadHash(i: ReturnType<typeof parseShortcutInput>) {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A phone UUID stays as is; any other key becomes a stable name-based UUID for the uuid column. */
+export function eventUuid(key: string): string {
+  if (UUID_RE.test(key)) return key;
+  const h = createHash("sha256").update(key).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${((parseInt(h[16]!, 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
 /** POST /api/v1/shortcuts/transactions */
 export function shortcutIngestRoutes() {
   const r = new Hono<Env>();
   r.post("/transactions", requireDevice, async (c) => {
     const deps = c.get("deps");
     const { deviceId } = c.get("device");
-    const input = parseShortcutInput(await c.req.json().catch(() => null));
-    const hash = payloadHash(input);
+    const parsed = parseShortcutInput(await c.req.json().catch(() => null));
+    const input = { ...parsed, eventId: eventUuid(parsed.eventKey) };
+    const hash = payloadHash(parsed);
 
     const result = await deps.db.begin(async (tx) => {
       // Claim the (device, event) key first. A concurrent duplicate blocks here until we commit,
@@ -90,6 +101,13 @@ export function deviceRoutes() {
       shortcut: { url: iosShortcutUrl ?? null, host: publicOrigin },
     });
   });
+
+  // Unsigned shortcut with this server's address. No token inside: the import asks for it.
+  r.get("/shortcut-file", (c) =>
+    new Response(toXmlPlist(buildShortcut(c.get("deps").config.publicOrigin)), {
+      headers: { "content-type": "application/octet-stream", "content-disposition": 'attachment; filename="InOut.shortcut"', "cache-control": "no-store" },
+    }),
+  );
 
   r.post("/", async (c) => {
     const o = obj(await c.req.json().catch(() => null));

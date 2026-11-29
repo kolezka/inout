@@ -6,6 +6,18 @@ Records a card payment from an Apple Wallet transaction automation. Retries neve
 
 In InOut: **Ustawienia → Skróty iOS → Dodaj urządzenie**. Copy the `dev_…` token. It is shown once. To replace it later use **Nowy token**; the old token stops working immediately and queued retries from the same device still deduplicate.
 
+## 1a. Get the ready-made file (owner, once)
+
+**Ustawienia → Skróty iOS → Pobierz plik skrótu** downloads `InOut.shortcut` with this server's address already filled in. It holds no token. iOS imports only signed files, so on a Mac:
+
+```bash
+shortcuts sign --mode anyone --input InOut.shortcut --output InOut-signed.shortcut
+```
+
+AirDrop `InOut-signed.shortcut` to the iPhone and tap **Dodaj skrót**. The import asks for the `dev_…` token. To get a link for other devices, share the imported shortcut via iCloud and set `IOS_SHORTCUT_URL` (section 5).
+
+The shortcut sends the Wallet **Amount** as text (for example `23,50 zł`); the server parses it. Without an `eventId` the server builds one from amount, merchant, card and the second of the payment, so a retry is one entry and two identical purchases in the same second would merge into one.
+
 ## 2. Install from the link (normal path)
 
 Once the owner has shared the shortcut (section 5) and set `IOS_SHORTCUT_URL` on the server, **Ustawienia → Skróty iOS** shows **Dodaj skrót na iPhone'a** and the host with a **Kopiuj** button.

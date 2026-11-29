@@ -1,6 +1,6 @@
 // Request validation and stable error codes shared by API and web.
 import { DIRECTIONS, SCOPES, type Direction, type Scope } from "../../domain/src/ledger.ts";
-import { assertAmountMinor, assertCurrency, MoneyError } from "../../domain/src/money.ts";
+import { assertAmountMinor, assertCurrency, MoneyError, parseAmountToMinor } from "../../domain/src/money.ts";
 
 export const ERROR_CODES = [
   "unauthorized",
@@ -132,7 +132,8 @@ export function parseTransactionInput(body: unknown): TransactionInput {
 }
 
 export interface ShortcutInput {
-  eventId: string;
+  /** A UUID sent by the phone (used as is), or text the server hashes into one. */
+  eventKey: string;
   direction: Direction;
   amountMinor: number;
   currency: "PLN";
@@ -141,15 +142,46 @@ export interface ShortcutInput {
   cardAlias?: string;
 }
 
+/**
+ * Wallet sends the amount as display text ("23,50 zł", "PLN 23.50"). Shortcuts cannot do exact
+ * maths on it, so the server takes it as is and parses it in major units.
+ */
+export function shortcutAmount(o: Obj): number {
+  if (o.amountMinor !== undefined && o.amountMinor !== null && o.amountMinor !== "") return amount(o);
+  const v = o.amount;
+  if (typeof v !== "string" && typeof v !== "number") throw fail("invalid_amount", "amountMinor or amount is required", 400, { field: "amount" });
+  const text = String(v).replace(/[^\d.,-]/g, "");
+  try {
+    return parseAmountToMinor(text.replace(/^-/, ""));
+  } catch (e) {
+    if (e instanceof MoneyError) throw fail("invalid_amount", `Invalid amount: ${String(v)}`, 400, { field: "amount" });
+    throw e;
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function parseShortcutInput(body: unknown): ShortcutInput {
   const o = obj(body);
-  return {
-    eventId: uuid(o.eventId, "eventId"),
-    direction: oneOf(o, "direction", DIRECTIONS),
-    amountMinor: amount(o),
-    currency: currency(o),
-    occurredAt: instant(o, "occurredAt")!,
-    merchant: str(o, "merchant", { max: 200, optional: true }),
-    cardAlias: str(o, "cardAlias", { max: 60, optional: true }),
-  };
+  const amountMinor = shortcutAmount(o);
+  const occurredAt = instant(o, "occurredAt")!;
+  const merchant = str(o, "merchant", { max: 200, optional: true });
+  const cardAlias = str(o, "cardAlias", { max: 60, optional: true });
+  const direction = oneOf(o, "direction", DIRECTIONS, "expense");
+  // eventKey is what the server hashes into the uuid dedup key. Without an id from the phone it is the
+  // payment itself: a retry sends the same values and deduplicates, but two identical purchases in the
+  // same second merge into one entry.
+  let eventKey: string;
+  const raw = o.eventId;
+  if (raw === undefined || raw === null || raw === "") {
+    const second = new Date(Math.floor(occurredAt.getTime() / 1000) * 1000).toISOString();
+    eventKey = JSON.stringify(["derived", direction, amountMinor, second, merchant ?? null, cardAlias ?? null]);
+  } else if (typeof raw === "string" && UUID_RE.test(raw)) {
+    eventKey = raw.toLowerCase();
+  } else if (typeof raw === "string" && raw.trim().length >= 8 && raw.trim().length <= 100) {
+    eventKey = `id:${raw.trim()}`;
+  } else {
+    throw fail("validation_failed", "eventId must be a UUID or 8 to 100 characters", 400, { field: "eventId" });
+  }
+  return { eventKey, direction, amountMinor, currency: currency(o), occurredAt, merchant, cardAlias };
 }
