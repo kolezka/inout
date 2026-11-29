@@ -28,7 +28,8 @@ export function toApiTransaction(r: any) {
 // An archived category is refused, except as the category the entry already had: old entries stay editable.
 async function checkCategory(tx: Tx, categoryId: string | undefined, direction: string, currentCategoryId?: string | null) {
   if (!categoryId) return;
-  const [c] = await tx`select direction from categories where id = ${categoryId} and (archived_at is null or id = ${currentCategoryId ?? null})`;
+  // FOR SHARE waits for a concurrent direction change or archive of this category, so the two cannot both commit.
+  const [c] = await tx`select direction from categories where id = ${categoryId} and (archived_at is null or id = ${currentCategoryId ?? null}) for share`;
   if (!c) throw fail("validation_failed", "Unknown category", 400, { field: "categoryId" });
   if (c.direction !== direction) throw fail("validation_failed", "Category does not match direction", 400, { field: "categoryId" });
 }

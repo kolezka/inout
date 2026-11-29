@@ -59,16 +59,23 @@ async function freeCode(tx: Tx, name: string): Promise<string> {
 }
 
 export async function createCategory(db: Db, input: { name: string; direction: "income" | "expense"; code?: string }): Promise<ApiCategory> {
-  try {
-    return await db.begin(async (tx: Tx) => {
-      const code = input.code ?? (await freeCode(tx, input.name));
-      const [row] = await tx`insert into categories (code, name, direction) values (${code}, ${input.name}, ${input.direction}) returning *`;
-      return toApi(row);
-    });
-  } catch (e: any) {
-    if (!isUnique(e)) throw e;
-    if (/code/i.test(String(e?.constraint_name ?? e?.constraint ?? e?.message))) throw fail("conflict", "Category code already exists", 409, { field: "code" });
-    throw nameTaken();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await db.begin(async (tx: Tx) => {
+        // Name first, so a taken name is reported as such even when the code is also taken.
+        const [dup] = await tx`select 1 from categories where direction = ${input.direction} and lower(name) = lower(${input.name}) and archived_at is null`;
+        if (dup) throw nameTaken();
+        const code = input.code ?? (await freeCode(tx, input.name));
+        const [row] = await tx`insert into categories (code, name, direction) values (${code}, ${input.name}, ${input.direction}) returning *`;
+        return toApi(row);
+      });
+    } catch (e: any) {
+      if (!isUnique(e)) throw e;
+      if (e.constraint !== "categories_code_key") throw nameTaken();
+      if (input.code) throw fail("conflict", "Category code already exists", 409, { field: "code" });
+      // Another request took the generated code between freeCode and insert: pick again.
+      if (attempt >= 3) throw nameTaken();
+    }
   }
 }
 
@@ -96,10 +103,10 @@ export async function updateCategory(db: Db, id: string, input: { name: string; 
 export async function setArchived(db: Db, id: string, archived: boolean): Promise<ApiCategory> {
   try {
     return await db.begin(async (tx: Tx) => {
-      const [cur] = await tx`select id from categories where id = ${id} for update`;
-      if (!cur) throw fail("not_found", "Category not found", 404);
-      if (archived) await tx`update categories set archived_at = coalesce(archived_at, now()) where id = ${id}`;
-      else await tx`update categories set archived_at = null where id = ${id}`;
+      const rows = archived
+        ? await tx`update categories set archived_at = coalesce(archived_at, now()) where id = ${id} returning id`
+        : await tx`update categories set archived_at = null where id = ${id} returning id`;
+      if (!rows.length) throw fail("not_found", "Category not found", 404);
       return toApi(await one(tx, id));
     });
   } catch (e) {

@@ -172,3 +172,80 @@ describe("archiving categories", () => {
     expect((await anon.post(`/api/v1/categories/${food.id}/archive`)).status).toBe(401);
   });
 });
+
+// Entries and the category's direction or archive flag must never disagree, even when requests overlap.
+describe("concurrency", () => {
+  test("direction change and a new entry never both succeed", async () => {
+    let mismatched = 0;
+    for (let i = 0; i < 15; i++) {
+      const k = (await c.post("/api/v1/categories", { name: `Wyścig ${i}`, direction: "expense" })).body;
+      await Promise.all([spend(k.id), c.put(`/api/v1/categories/${k.id}`, { name: `Wyścig ${i}`, direction: "income" })]);
+      const [row] = await ctx.db`select count(*)::int as n from transactions t join categories c on c.id = t.category_id where c.id = ${k.id} and t.direction <> c.direction`;
+      mismatched += row.n;
+    }
+    expect(mismatched).toBe(0);
+  });
+
+  test("an entry sent while the category is being archived is refused", async () => {
+    const k = (await c.post("/api/v1/categories", { name: "Zamykana", direction: "expense" })).body;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    // Archive in a transaction that stays open until the entry request is in flight.
+    const archiving = ctx.db.begin(async (tx: any) => {
+      await tx`update categories set archived_at = now() where id = ${k.id}`;
+      locked();
+      await held;
+    });
+    await isLocked;
+    const entry = spend(k.id);
+    await Bun.sleep(200);
+    release();
+    await archiving;
+    expect((await entry).status).toBe(400);
+  });
+
+  test("parallel creates of one name report a name conflict", async () => {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => c.post("/api/v1/categories", { name: "Równoległa", direction: "expense" })));
+    expect(rs.filter((r) => r.status === 201).length).toBe(1);
+    for (const r of rs.filter((r) => r.status !== 201)) expect(r.body.error.details).toMatchObject({ field: "name" });
+  });
+
+  test("a taken name with a free explicit code reports the name", async () => {
+    const r = await c.post("/api/v1/categories", { name: "Mieszkanie", code: "zupelnie_nowy", direction: "expense" });
+    expect(r.status).toBe(409);
+    expect(r.body.error.details).toMatchObject({ field: "name" });
+  });
+});
+
+describe("generated codes", () => {
+  test("an underscore in the base is matched literally when picking a suffix", async () => {
+    // "aaxb" would match LIKE 'aa_b%' with an unescaped underscore and push the new code to a suffix.
+    await c.post("/api/v1/categories", { name: "Inny", code: "aaxb_9", direction: "expense" });
+    const r = await c.post("/api/v1/categories", { name: "Aa b", direction: "expense" });
+    expect(r.body.code).toBe("aa_b");
+  });
+
+  test("taken suffixes are skipped", async () => {
+    await c.post("/api/v1/categories", { name: "Pies A", code: "pies", direction: "expense" });
+    await c.post("/api/v1/categories", { name: "Pies B", code: "pies_2", direction: "expense" });
+    const r = await c.post("/api/v1/categories", { name: "Pies", direction: "income" });
+    expect(r.status).toBe(201);
+    expect(r.body.code).toBe("pies_3");
+  });
+
+  test("a very long name gives a code within the limit, and its twin a distinct one", async () => {
+    const name = "Bardzo długa nazwa kategorii która przekracza limit kodu";
+    const a = (await c.post("/api/v1/categories", { name, direction: "expense" })).body;
+    const b = (await c.post("/api/v1/categories", { name: name + " 2", direction: "expense" })).body;
+    for (const x of [a, b]) expect(x.code).toMatch(/^[a-z][a-z0-9_]{1,31}$/);
+    expect(a.code).not.toBe(b.code);
+  });
+});
+
+test("archive and restore of an unknown category are 404", async () => {
+  const id = "00000000-0000-4000-8000-000000000000";
+  expect((await c.post(`/api/v1/categories/${id}/archive`)).status).toBe(404);
+  expect((await c.post(`/api/v1/categories/${id}/restore`)).status).toBe(404);
+});
