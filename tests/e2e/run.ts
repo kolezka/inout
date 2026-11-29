@@ -11,6 +11,7 @@ import { hashPassword } from "../../apps/api/src/modules/auth/tokens.ts";
 import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { launch, type Page } from "./cdp.ts";
+import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
 
 setQuiet(true);
 const ROOT = join(import.meta.dir, "../..");
@@ -100,7 +101,8 @@ await db`insert into owner (id, username, password_hash) values (1, ${USER}, ${a
 await buildWeb();
 const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r, s) => app.fetch(r, s) });
 const ORIGIN = `http://127.0.0.1:${server.port}`;
-const app = createApp({ db, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, staticDir: join(ROOT, "dist/web") } });
+const pdf = chromiumPdf();
+const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
 const page = browser.page;
@@ -312,6 +314,48 @@ try {
     await page.screenshot(join(ART, "desktop-after-invoice.png"));
   });
 
+  await step("desktop: copy the template, break and fix it, make it default; issued invoice downloads as a PDF with it", async () => {
+    await page.click(".sidebar button", "Ustawienia");
+    await page.click("[data-testid=open-templates]");
+    await page.click("[data-testid=new-template]");
+    await page.waitFor("document.querySelector('[data-testid=template-source]')?.value.includes('{{{tables.lines}}}')");
+    await page.waitFor("!!document.querySelector('[data-testid=template-ok]')");
+    // Dropping the buyer block makes the editor list the missing fields and blocks saving.
+    await page.eval(`(() => { const t = document.querySelector('[data-testid=template-source]'); const v = t.value.replace(/\\{\\{#buyer\\}\\}[\\s\\S]*?\\{\\{\\/buyer\\}\\}/, ''); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, v); t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.waitFor("document.querySelector('[data-testid=template-missing]')?.textContent.includes('NIP nabywcy')");
+    if (!(await page.eval<boolean>("document.querySelector('[data-testid=save-template]').disabled"))) throw new Error("save enabled while required fields are missing");
+    await page.eval(`(() => { const t = document.querySelector('[data-testid=template-source]'); const v = t.value.replace('<body>', '<body><p>Szablon E2E Zażółć</p>').replace('<div class="parties">', '<div class="parties">{{#buyer}}<section><h2>Nabywca</h2><p>{{name}} NIP: {{nip}} {{addressLine1}}</p></section>{{/buyer}}'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, v); t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.waitFor("!!document.querySelector('[data-testid=template-ok]') && document.querySelector('[data-testid=template-preview]')?.srcdoc.includes('Szablon E2E')");
+    await page.fill("[data-testid=template-name]", "Szablon E2E");
+    await page.click("[data-testid=save-template]");
+    await page.waitFor("document.body.textContent.includes('Zapisano wersję 1.')");
+    await layoutCheck(page, 1280);
+    await page.screenshot(join(ART, "desktop-template-editor.png"));
+    await page.click(".navbar .textbtn", "Szablony");
+    await page.eval("[...document.querySelectorAll('[data-testid=template-list] .row')].find(r => r.textContent.includes('Szablon E2E')).querySelector('button').click()");
+    await page.waitFor("[...document.querySelectorAll('[data-testid=template-list] .row')].find(r => r.textContent.includes('Szablon E2E'))?.textContent.includes('Domyślny')");
+
+    // Issue an invoice through the API (UI flow is covered above) and download its PDF in the browser session.
+    const res = await page.eval<{ number: string; status: number; type: string; head: string; size: number }>(`(async () => {
+      const j = (r) => r.json();
+      const buyers = await fetch('/api/v1/invoicing/buyers').then(j);
+      const body = { buyerId: buyers.buyers[0].id, issueDate: '2026-11-29', saleDate: '2026-11-29', dueDate: '2026-12-13', paymentMethod: 'transfer', lines: [{ name: 'Usługa PDF', unit: 'szt.', quantity: '1', unitNetPrice: '10.00', vatRate: '23' }] };
+      const d = await fetch('/api/v1/invoicing/invoices', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(j);
+      const i = await fetch('/api/v1/invoicing/invoices/' + d.id + '/issue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then(j);
+      const p = await fetch('/api/v1/invoicing/invoices/' + d.id + '/pdf');
+      const buf = new Uint8Array(await p.arrayBuffer());
+      window.__pdf = btoa(String.fromCharCode(...buf));
+      return { number: i.invoice.number, status: p.status, type: p.headers.get('content-type'), head: String.fromCharCode(...buf.slice(0, 5)), size: buf.length };
+    })()`);
+    if (res.status !== 200 || res.type !== "application/pdf" || res.head !== "%PDF-") throw new Error(`pdf download: ${JSON.stringify(res)}`);
+    const pdfPath = join(ART, "invoice.pdf");
+    await Bun.write(pdfPath, Buffer.from(await page.eval<string>("window.__pdf"), "base64"));
+    const text = Bun.spawnSync(["pdftotext", pdfPath, "-"]).stdout.toString();
+    if (text && (!text.includes("Szablon E2E Zażółć") || !text.includes(res.number) || !text.includes("Usługa PDF"))) throw new Error(`PDF text misses template or invoice data: ${text.slice(0, 300)}`);
+    // Back to the built-in default so later steps see the stock document.
+    await page.eval("fetch('/api/v1/invoicing/templates/builtin/default', { method: 'POST' })");
+  });
+
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
     await page.click(".sidebar button", "Pulpit");
@@ -409,6 +453,7 @@ try {
   failed = true;
 } finally {
   await browser.close();
+  await pdf.close();
   server.stop(true);
   await db.close();
   await pg.stop();

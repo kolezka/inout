@@ -21,6 +21,11 @@ RUN apt-get update \
      && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
      && apt-get update && apt-get install -y --no-install-recommends postgresql-client-18) \
  && rm -rf /var/lib/apt/lists/*
+# Invoice PDFs: headless Chromium plus fonts covering Polish diacritics. No other browser features are used.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation2 \
+ && rm -rf /var/lib/apt/lists/*
+ENV CHROME_PATH=/usr/bin/chromium
 RUN groupadd --system --gid 10001 inout && useradd --system --uid 10001 --gid inout --home-dir /app --shell /usr/sbin/nologin inout
 WORKDIR /app
 COPY --from=build --chown=root:root /app/node_modules ./node_modules
