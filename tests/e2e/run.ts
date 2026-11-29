@@ -48,23 +48,31 @@ async function layoutCheck(page: Page, width: number) {
 
 // Stand-in for looking at screenshots: text contrast (WCAG AA 4.5:1), clipped text and overlapping siblings.
 async function visualCheck(page: Page, where: string) {
-  const r = await page.eval<{ contrast: string[]; clipped: string[]; overlap: string[] }>(`(() => {
+  const r = await page.eval<{ contrast: string[]; clipped: string[]; overlap: string[]; unknown: string[] }>(`(() => {
     const rgb = (s) => { const m = s.match(/[\\d.]+/g); return m ? m.map(Number) : null; };
     const lum = ([r, g, b]) => { const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
     const bgOf = (el) => { let stack = []; for (let e = el; e; e = e.parentElement) { const c = rgb(getComputedStyle(e).backgroundColor); if (c && (c[3] ?? 1) > 0) { stack.push(c); if ((c[3] ?? 1) >= 1) break; } } let out = stack.pop() ?? [255, 255, 255]; while (stack.length) { const c = stack.pop(); const a = c[3] ?? 1; out = [0, 1, 2].map(i => c[i] * a + out[i] * (1 - a)); } return out; };
-    const contrast = [], clipped = [], overlap = [];
+    const contrast = [], clipped = [], overlap = [], unknown = [];
     const visible = (e) => e.offsetParent !== null || getComputedStyle(e).position === 'fixed';
+    // Effective opacity multiplies up the tree; filter: opacity() counts too.
+    const alphaOf = (el) => { let a = 1; for (let e = el; e; e = e.parentElement) { const cs = getComputedStyle(e); a *= Number(cs.opacity); const f = cs.filter.match(/opacity\\(([\\d.]+)\\)/); if (f) a *= Number(f[1]); } return a; };
+    const imageBehind = (el) => { for (let e = el; e; e = e.parentElement) { const cs = getComputedStyle(e); if (cs.backgroundImage !== 'none') return true; const c = rgb(cs.backgroundColor); if (c && (c[3] ?? 1) >= 1) return false; } return false; };
     for (const el of document.querySelectorAll('body *')) {
       if (!visible(el) || el.closest('[aria-hidden=true]')) continue;
       const own = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
       if (own) {
         const cs = getComputedStyle(el); const fg = rgb(cs.color); const bg = bgOf(el);
-        if (cs.opacity === '1' && !el.closest(':disabled')) {
-          const a = fg[3] ?? 1; const mix = [0, 1, 2].map(i => fg[i] * a + bg[i] * (1 - a));
+        const label = el.textContent.trim().slice(0, 24);
+        if (imageBehind(el)) unknown.push(label);
+        else {
+          // Disabled controls are exempt from AA but must stay legible: 3:1 instead of 4.5:1.
+          const disabled = !!el.closest(':disabled');
+          const a = (fg[3] ?? 1) * alphaOf(el); const mix = [0, 1, 2].map(i => fg[i] * a + bg[i] * (1 - a));
           const L1 = lum(mix), L2 = lum(bg); const ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
-          if (ratio < 4.5) contrast.push(el.textContent.trim().slice(0, 24) + ' ' + ratio.toFixed(2));
+          if (ratio < (disabled ? 3 : 4.5)) contrast.push(label + ' ' + ratio.toFixed(2));
         }
-        if (cs.textOverflow !== 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'visible') clipped.push(el.textContent.trim().slice(0, 24));
+        const srOnly = el.clientWidth <= 1 && cs.clipPath !== 'none';
+        if (!srOnly && cs.textOverflow !== 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'visible') clipped.push(label);
       }
       if (el.matches('.kpis, .cols, .actions, .row, .navbar, .topbar')) {
         const kids = [...el.children].filter(visible).map(k => [k, k.getBoundingClientRect()]).filter(([, b]) => b.width && b.height);
@@ -74,9 +82,9 @@ async function visualCheck(page: Page, where: string) {
         }
       }
     }
-    return { contrast: [...new Set(contrast)].slice(0, 8), clipped: [...new Set(clipped)].slice(0, 8), overlap: [...new Set(overlap)].slice(0, 8) };
+    return { contrast: [...new Set(contrast)].slice(0, 8), clipped: [...new Set(clipped)].slice(0, 8), overlap: [...new Set(overlap)].slice(0, 8), unknown: [...new Set(unknown)].slice(0, 8) };
   })()`);
-  const bad = [r.contrast.length && `low contrast: ${r.contrast.join(", ")}`, r.clipped.length && `clipped: ${r.clipped.join(", ")}`, r.overlap.length && `overlap: ${r.overlap.join(", ")}`].filter(Boolean);
+  const bad = [r.contrast.length && `low contrast: ${r.contrast.join(", ")}`, r.clipped.length && `clipped: ${r.clipped.join(", ")}`, r.overlap.length && `overlap: ${r.overlap.join(", ")}`, r.unknown.length && `text over a background image, contrast not measurable: ${r.unknown.join(", ")}`].filter(Boolean);
   if (bad.length) throw new Error(`${where}: ${bad.join("; ")}`);
 }
 
@@ -173,7 +181,7 @@ try {
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż') && !document.querySelector('.sheet')");
 
     await page.eval("window.confirm = () => true");
-    await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelectorAll('button')[1].click()");
+    await page.eval("[...document.querySelectorAll('[data-testid=category-list] .row')].find(r => r.textContent.includes('Garaż')).querySelector('[data-testid=archive-category]').click()");
     await page.waitFor("!document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
     await page.click(".seg button", "Archiwum");
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
@@ -300,6 +308,10 @@ try {
           await Bun.sleep(150);
           await layoutCheck(page, w);
           await visualCheck(page, `${id} ${w}px ${dark ? "dark" : "light"}`);
+          // One h1 naming the screen, in the accessibility tree (not display:none or visibility:hidden).
+          const h1 = await page.eval<string>("[...document.querySelectorAll('h1')].filter(h => getComputedStyle(h).display !== 'none' && getComputedStyle(h).visibility !== 'hidden').map(h => h.textContent.trim()).join('|')");
+          const want = label === "Miesiąc" ? "Miesiąc" : label;
+          if (h1 !== want) throw new Error(`${id} ${w}px: h1 is "${h1}", want "${want}"`);
           await page.screenshot(join(ART, `visual-${id}-${w}-${dark ? "dark" : "light"}.png`));
         }
         const tag = `${w}-${dark ? "dark" : "light"}`;
@@ -331,6 +343,11 @@ try {
         await layoutCheck(page, w);
         await visualCheck(page, `categories ${tag}`);
         await page.screenshot(join(ART, `visual-categories-${tag}.png`));
+        // A built-in category has its direction locked: the sheet shows disabled buttons.
+        await page.click("[data-testid=edit-category]");
+        await page.waitFor("[...document.querySelectorAll('.sheet .seg button')].every(b => b.disabled)");
+        await visualCheck(page, `category sheet (disabled) ${tag}`);
+        await page.click(".sheet .textbtn", "Anuluj");
         await page.click(".navbar .textbtn", "Ustawienia");
       }
     }

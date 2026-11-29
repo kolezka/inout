@@ -4,7 +4,7 @@
   --ok: #237804; --ok-bg: #f6ffed; --ok-bd: #b7eb8f;
   --bad: #cf1322; --bad-bg: #fff1f0; --bad-bd: #ffa39e; --error: #ff4d4f;
   --warn: #ad6800; --warn-bg: #fffbe6; --warn-bd: #ffe58f;
-  --t1: rgba(0, 0, 0, 0.88); --t2: rgba(0, 0, 0, 0.65); --t3: rgba(0, 0, 0, 0.45);
+  --t1: rgba(0, 0, 0, 0.88); --t2: rgba(0, 0, 0, 0.65); --t3: rgba(0, 0, 0, 0.45); --dis-t: rgba(0, 0, 0, 0.5); --dis-bg: rgba(0, 0, 0, 0.04);
   --bd: #d9d9d9; --split: #f0f0f0; --bg: #f5f5f5; --card: #fff; --fill: rgba(0, 0, 0, 0.04); --fill2: rgba(0, 0, 0, 0.02);
   --sider: #001529; --sider-t: rgba(255, 255, 255, 0.65);
   --mask: rgba(0, 0, 0, 0.45); --shadow: 0 6px 16px rgba(0, 0, 0, 0.08), 0 3px 6px -4px rgba(0, 0, 0, 0.12), 0 9px 28px 8px rgba(0, 0, 0, 0.05);
@@ -20,7 +20,7 @@
     --ok: #6abe39; --ok-bg: #162312; --ok-bd: #274916;
     --bad: #f37370; --bad-bg: #2a1215; --bad-bd: #58181c; --error: #dc4446;
     --warn: #e8b339; --warn-bg: #2b2111; --warn-bd: #594214;
-    --t1: rgba(255, 255, 255, 0.85); --t2: rgba(255, 255, 255, 0.65); --t3: rgba(255, 255, 255, 0.5);
+    --t1: rgba(255, 255, 255, 0.85); --t2: rgba(255, 255, 255, 0.65); --t3: rgba(255, 255, 255, 0.5); --dis-t: rgba(255, 255, 255, 0.45); --dis-bg: rgba(255, 255, 255, 0.08);
     --bd: #424242; --split: #303030; --bg: #000; --card: #141414; --fill: rgba(255, 255, 255, 0.08); --fill2: rgba(255, 255, 255, 0.04);
     --sider: #141414; --mask: rgba(0, 0, 0, 0.65);
     --sider-bd: #303030;
@@ -70,12 +70,12 @@ main { padding: 0 0 calc(env(safe-area-inset-bottom) + 72px); }
 .btn.secondary:hover:not(:disabled) { background: var(--card); border-color: var(--primary-hover); color: var(--primary-hover); }
 .btn.danger { background: var(--card); border-color: var(--error); color: var(--bad); box-shadow: none; }
 .btn.danger:hover:not(:disabled) { background: var(--bad-bg); border-color: var(--error); }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn:disabled { background: var(--dis-bg); border-color: var(--bd); color: var(--dis-t); box-shadow: none; cursor: not-allowed; }
 .btn.block { width: 100%; }
 .btn.dashed { border-style: dashed; }
 .textbtn { border: 0; background: none; color: var(--primary-ink); min-height: 32px; padding: 0 8px; cursor: pointer; border-radius: 6px; }
 .textbtn:hover:not(:disabled) { background: var(--fill); }
-.textbtn:disabled { opacity: 0.5; cursor: not-allowed; }
+.textbtn:disabled { color: var(--dis-t); cursor: not-allowed; }
 .iconbtn { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--bd); background: var(--card); color: var(--t1); border-radius: 6px; cursor: pointer; font-size: 16px; }
 .iconbtn:hover { color: var(--primary-hover); border-color: var(--primary-hover); }
 .iconbtn svg { width: 16px; height: 16px; }
@@ -86,7 +86,8 @@ main { padding: 0 0 calc(env(safe-area-inset-bottom) + 72px); }
 .seg button:first-child { margin-left: 0; border-radius: 6px 0 0 6px; }
 .seg button:last-child { border-radius: 0 6px 6px 0; }
 .seg button.on { border-color: var(--primary); color: var(--primary-ink); position: relative; z-index: 1; }
-.seg button:disabled { opacity: 0.5; cursor: not-allowed; }
+.seg button:disabled { background: var(--dis-bg); color: var(--dis-t); cursor: not-allowed; }
+.seg button.on:disabled { border-color: var(--bd); background: var(--fill); color: var(--t2); }
 
 /* Cards and list rows (Ant Card + List) */
 section { margin-top: 16px; }
@@ -182,7 +183,8 @@ button.stat:hover { border-color: var(--primary-bd); }
   /* Page header: back/prev on the left, title, actions on the right. */
   .navbar { position: static; background: none; border: 0; padding: 16px 0 0; margin: 0 24px 16px; min-height: 0; }
   .navbar .headline { font-size: 20px; line-height: 28px; flex: 1; text-align: center; }
-  .wrap > .large-title:first-child, .wrap > h1.large-title { display: none; }
+  /* The navbar title shows the page name on desktop; the h1 stays for screen readers and outline. */
+  .wrap > h1.large-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   .cols > * { min-width: 0; }
   .kpis { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
