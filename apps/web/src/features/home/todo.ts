@@ -14,7 +14,7 @@ export interface Todo {
 const isOpen = (i: any) => i.status === "issued" && (i.remainingMinor ?? 0) > 0;
 const KSEF_ATTENTION = new Set(["rejected", "needs_reconciliation"]);
 
-export function buildTodos(uncategorized: any[], invoices: any[], money: (m: number) => string, today = warsawDay(new Date())): Todo[] {
+export function buildTodos(uncategorized: any[], invoices: any[], money: (m: number, currency?: string) => string, today = warsawDay(new Date())): Todo[] {
   const out: Todo[] = [];
   if (uncategorized.length) {
     const names = uncategorized.slice(0, 3).map((t) => t.merchant || t.description || "Bez opisu");
@@ -32,13 +32,16 @@ export function buildTodos(uncategorized: any[], invoices: any[], money: (m: num
   const overdue = invoices.filter((i) => isOpen(i) && i.dueDate && i.dueDate < today);
   if (overdue.length) {
     const first = overdue[0];
-    const total = overdue.reduce((n, i) => n + (i.remainingMinor ?? 0), 0);
+    // One amount per currency; PLN and USD are never added together.
+    const totals = new Map<string, number>();
+    for (const i of overdue) totals.set(i.currency ?? "PLN", (totals.get(i.currency ?? "PLN") ?? 0) + (i.remainingMinor ?? 0));
+    const total = [...totals].map(([c, m]) => money(m, c)).join(" · ");
     out.push({
       id: "overdue",
       tone: "bad",
       count: overdue.length,
       title: overdue.length === 1 ? "Faktura po terminie" : "Faktury po terminie",
-      detail: overdue.length === 1 ? `${first.number} · ${first.buyerName} · ${money(total)}` : `${money(total)} do odzyskania`,
+      detail: overdue.length === 1 ? `${first.number} · ${first.buyerName} · ${total}` : `${total} do odzyskania`,
       action: overdue.length === 1 ? "Otwórz" : "Pokaż",
       href: overdue.length === 1 ? `invoices/${first.id}` : "invoices?f=overdue",
     });

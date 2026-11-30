@@ -1,5 +1,6 @@
 // FA(3) invoice XML builder (schema http://crd.gov.pl/wzor/2025/06/25/13775/, KodFormularza "FA (3)" 1-0E).
-// Scope: domestic VAT invoice (RodzajFaktury VAT) and its correction (KOR, before/after lines), PLN, no advances/margin schemes.
+// Scope: VAT invoice (RodzajFaktury VAT) and its correction (KOR, before/after lines), PLN or USD, buyers from Poland, the EU
+// or elsewhere, no advances/margin schemes. Non-PLN invoices may only carry rates without VAT (no P_14_xW conversion).
 // The caller computes all amounts; this module only checks formats and that per-rate totals add up.
 export { sha256Base64 } from "./crypto.ts";
 
@@ -24,13 +25,25 @@ const RATE_FIELDS: Record<Fa3VatRate, { net: string; vat?: string }> = {
 // Emission order in the Fa sequence.
 const SUMMARY_ORDER = ["P_13_1", "P_14_1", "P_13_2", "P_14_2", "P_13_3", "P_14_3", "P_13_6_1", "P_13_7", "P_13_8", "P_13_9", "P_13_10"];
 
+export const FA3_CURRENCIES = ["PLN", "USD"] as const;
+export type Fa3Currency = (typeof FA3_CURRENCIES)[number];
+
+// EU member codes as in TKodyKrajowUE (Greece is EL, Northern Ireland XI).
+export const EU_VAT_CODES = ["AT", "BE", "BG", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "EL", "HR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PT", "RO", "SK", "SI", "ES", "SE", "XI"] as const;
+
+/** How the buyer is identified in Podmiot2/DaneIdentyfikacyjne. */
+export type Fa3BuyerId = { nip: string } | { euCode: string; euVatNumber: string } | { countryCode?: string; id: string } | { noId: true };
+
 export interface Fa3Party {
   nip: string;
   name: string;
-  address: { countryCode: "PL"; line1: string; line2?: string };
+  address: { countryCode: string; line1: string; line2?: string };
   email?: string;
   phone?: string;
 }
+
+/** A Polish buyer may still be given by `nip` alone; `id` covers every other case. */
+export type Fa3Buyer = Omit<Fa3Party, "nip"> & { nip?: string; id?: Fa3BuyerId; jst?: boolean; gv?: boolean };
 
 export interface Fa3Line {
   name: string;
@@ -53,14 +66,16 @@ export interface Fa3RateTotal {
 
 export interface Fa3Input {
   seller: Fa3Party;
-  buyer: Fa3Party & { jst?: boolean; gv?: boolean };
+  buyer: Fa3Buyer;
   invoiceNumber: string;
   /** P_1 issue date YYYY-MM-DD. */
   issueDate: string;
   issuePlace?: string;
   /** P_6 date of supply, YYYY-MM-DD (omit if equal to issue date). */
   saleDate?: string;
-  currency: "PLN";
+  currency: Fa3Currency;
+  /** P_18 "odwrotne obciążenie": the buyer accounts for the tax. */
+  reverseCharge?: boolean;
   lines: Fa3Line[];
   totals: Fa3RateTotal[];
   /** P_15 gross total, decimal string, 2 fraction digits. */
@@ -106,16 +121,34 @@ function check(cond: boolean, msg: string): asserts cond {
   if (!cond) throw new Error(`Fa3Input: ${msg}`);
 }
 
-function party(tag: "Podmiot1" | "Podmiot2", p: Fa3Party, extra = ""): string {
-  check(/^\d{10}$/.test(p.nip), `${tag} NIP must be 10 digits`);
+function idXml(tag: string, id: Fa3BuyerId): string {
+  if ("nip" in id) {
+    check(/^\d{10}$/.test(id.nip), `${tag} NIP must be 10 digits`);
+    return `<NIP>${id.nip}</NIP>`;
+  }
+  if ("euCode" in id) {
+    check((EU_VAT_CODES as readonly string[]).includes(id.euCode), `${tag} unknown EU code ${id.euCode}`);
+    check(/^[0-9A-Z+*]{1,12}$/.test(id.euVatNumber), `${tag} EU VAT number format`);
+    return `<KodUE>${id.euCode}</KodUE><NrVatUE>${id.euVatNumber}</NrVatUE>`;
+  }
+  if ("id" in id) {
+    check(!id.countryCode || /^[A-Z]{2}$/.test(id.countryCode), `${tag} id country code`);
+    check(id.id.trim().length > 0 && id.id.length <= 50, `${tag} tax id length`);
+    return (id.countryCode ? `<KodKraju>${id.countryCode}</KodKraju>` : "") + `<NrID>${xmlText(id.id)}</NrID>`;
+  }
+  return `<BrakID>1</BrakID>`;
+}
+
+function party(tag: "Podmiot1" | "Podmiot2", p: Omit<Fa3Party, "nip">, id: Fa3BuyerId, extra = ""): string {
   check(p.name.length > 0 && p.name.length <= 512, `${tag} name length`);
+  check(/^[A-Z]{2}$/.test(p.address.countryCode), `${tag} country code`);
   const contact =
     p.email || p.phone
       ? `<DaneKontaktowe>${p.email ? `<Email>${xmlText(p.email)}</Email>` : ""}${p.phone ? `<Telefon>${xmlText(p.phone)}</Telefon>` : ""}</DaneKontaktowe>`
       : "";
   return (
     `<${tag}>` +
-    `<DaneIdentyfikacyjne><NIP>${p.nip}</NIP><Nazwa>${xmlText(p.name)}</Nazwa></DaneIdentyfikacyjne>` +
+    `<DaneIdentyfikacyjne>${idXml(tag, id)}<Nazwa>${xmlText(p.name)}</Nazwa></DaneIdentyfikacyjne>` +
     `<Adres><KodKraju>${p.address.countryCode}</KodKraju><AdresL1>${xmlText(p.address.line1)}</AdresL1>` +
     (p.address.line2 ? `<AdresL2>${xmlText(p.address.line2)}</AdresL2>` : "") +
     `</Adres>` +
@@ -126,7 +159,7 @@ function party(tag: "Podmiot1" | "Podmiot2", p: Fa3Party, extra = ""): string {
 }
 
 export function buildFa3Xml(inv: Fa3Input): string {
-  check(inv.currency === "PLN", "only PLN supported");
+  check((FA3_CURRENCIES as readonly string[]).includes(inv.currency), `unsupported currency ${inv.currency}`);
   check(DATE.test(inv.issueDate), "issueDate format");
   check(!inv.saleDate || DATE.test(inv.saleDate), "saleDate format");
   check(inv.invoiceNumber.length > 0 && inv.invoiceNumber.length <= 256, "invoiceNumber length");
@@ -148,6 +181,7 @@ export function buildFa3Xml(inv: Fa3Input): string {
       check(PRICE.test(l.unitNetPrice), `unitNetPrice "${l.unitNetPrice}"`);
       const f = RATE_FIELDS[l.vatRate];
       check(!!f, `unsupported rate ${l.vatRate}`);
+      check(inv.currency === "PLN" || !f.vat, `rate ${l.vatRate} needs VAT in PLN, not supported for ${inv.currency}`);
       lineNet.set(f.net, (lineNet.get(f.net) ?? 0n) + sign * toCents(l.netAmount));
     }
   };
@@ -210,15 +244,15 @@ export function buildFa3Xml(inv: Fa3Input): string {
     `<DataWytworzeniaFa>${created}</DataWytworzeniaFa>` +
     (inv.systemInfo ? `<SystemInfo>${xmlText(inv.systemInfo)}</SystemInfo>` : "") +
     `</Naglowek>` +
-    party("Podmiot1", inv.seller) +
-    party("Podmiot2", inv.buyer, buyerExtra) +
-    `<Fa><KodWaluty>PLN</KodWaluty><P_1>${inv.issueDate}</P_1>` +
+    party("Podmiot1", inv.seller, { nip: inv.seller.nip }) +
+    party("Podmiot2", inv.buyer, inv.buyer.id ?? { nip: inv.buyer.nip ?? "" }, buyerExtra) +
+    `<Fa><KodWaluty>${inv.currency}</KodWaluty><P_1>${inv.issueDate}</P_1>` +
     (inv.issuePlace ? `<P_1M>${xmlText(inv.issuePlace)}</P_1M>` : "") +
     `<P_2>${xmlText(inv.invoiceNumber)}</P_2>` +
     (inv.saleDate ? `<P_6>${inv.saleDate}</P_6>` : "") +
     sums +
     `<P_15>${inv.grossTotal}</P_15>` +
-    `<Adnotacje><P_16>2</P_16><P_17>2</P_17><P_18>2</P_18><P_18A>2</P_18A>` +
+    `<Adnotacje><P_16>2</P_16><P_17>2</P_17><P_18>${inv.reverseCharge ? 1 : 2}</P_18><P_18A>2</P_18A>` +
     `<Zwolnienie><P_19N>1</P_19N></Zwolnienie><NoweSrodkiTransportu><P_22N>1</P_22N></NoweSrodkiTransportu>` +
     `<P_23>2</P_23><PMarzy><P_PMarzyN>1</P_PMarzyN></PMarzy></Adnotacje>` +
     korXml +

@@ -1,6 +1,7 @@
 import { SQL } from "bun";
 import { createApp } from "../apps/api/src/app.ts";
 import type { PdfRenderer } from "../apps/api/src/modules/invoices/pdf.ts";
+import type { FxLookup } from "../apps/api/src/modules/invoices/nbp.ts";
 import { createDb, type Db } from "../apps/api/src/db.ts";
 import type { AppConfig } from "../apps/api/src/context.ts";
 import { migrate } from "../scripts/migrate.ts";
@@ -48,12 +49,15 @@ export async function freshDb(): Promise<{ db: Db; url: string; drop: () => Prom
   };
 }
 
-export async function setup(overrides: Partial<AppConfig> = {}, extra: { pdf?: PdfRenderer } = {}): Promise<TestCtx> {
+/** Fixed NBP answer for tests, so they never touch the network. */
+export const TEST_FX: FxLookup = async (_currency, beforeDate) => ({ rate: "3.9876", tableNo: "231/A/NBP/2026", date: beforeDate === "2026-12-01" ? "2026-11-30" : "2026-11-27" });
+
+export async function setup(overrides: Partial<AppConfig> = {}, extra: { pdf?: PdfRenderer; fx?: FxLookup } = {}): Promise<TestCtx> {
   const { db, url, drop } = await freshDb();
   await migrate(db);
   await db`insert into owner (id, username, password_hash) values (1, ${OWNER.username}, ${await hashPassword(OWNER.password)})`;
   const config: AppConfig = { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, ...overrides };
-  const app = createApp({ db, config, pdf: extra.pdf });
+  const app = createApp({ db, config, pdf: extra.pdf, fx: extra.fx ?? TEST_FX });
   return { db, url, app, config, close: drop };
 }
 

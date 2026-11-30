@@ -7,6 +7,7 @@ import {
   formatInvoiceNumber,
   InvoiceRuleError,
   isIsoDate,
+  checkRates,
   numberingPeriod,
   settlement,
   totalsFromLines,
@@ -14,7 +15,10 @@ import {
   type InvoiceTotals,
   type LineInput,
 } from "../../../../../packages/domain/src/invoices.ts";
-import { renderInvoiceHtml, type PartySnapshot } from "./document.ts";
+import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
+import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
+import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
+import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
 
@@ -41,6 +45,10 @@ export interface DraftInput {
   lines: LineInput[];
   correctionReason?: string;
   templateId?: string | null;
+  /** Omitted: PLN on a new draft, the original's on a correction. */
+  currency?: InvoiceCurrency;
+  /** Omitted: the buyer's language. */
+  language?: DocLanguage;
 }
 
 export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
@@ -66,6 +74,14 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? "") })),
     templateId: o.templateId ? uuid(o.templateId, "templateId") : null,
   };
+  if (o.currency !== undefined && o.currency !== null) {
+    if (!isInvoiceCurrency(o.currency)) throw fail("validation_failed", "currency must be PLN or USD", 400, { field: "currency" });
+    d.currency = o.currency;
+  }
+  if (o.language !== undefined && o.language !== null) {
+    if (o.language !== "pl" && o.language !== "en") throw fail("validation_failed", "language must be pl or en", 400, { field: "language" });
+    d.language = o.language;
+  }
   if (kind === "correction") {
     const r = get("correctionReason");
     if (!r || r.length > 500) throw fail("validation_failed", "Correction reason is required", 400, { field: "correctionReason" });
@@ -117,20 +133,27 @@ async function templateRef(tx: any, templateId: string | null | undefined): Prom
 
 export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?: string) {
   return db.begin(async (tx) => {
-    const [b] = await tx`select id from buyers where id = ${d.buyerId} and archived_at is null`;
+    const [b] = await tx`select id, kind, language from buyers where id = ${d.buyerId} and archived_at is null`;
     if (!b) throw fail("validation_failed", "Unknown buyer", 400, { field: "buyerId" });
+    let currency: string = d.currency ?? "PLN";
+    let language: string = d.language ?? b.language;
     if (correctedId) {
-      const [orig] = await tx`select kind, status, buyer_id, environment from invoices where id = ${correctedId} for update`;
+      const [orig] = await tx`select kind, status, buyer_id, environment, currency, language from invoices where id = ${correctedId} for update`;
       if (!orig || orig.status !== "issued") throw fail("validation_failed", "Only issued invoices can be corrected", 400);
       if (orig.kind !== "vat") throw fail("invoice_type_unsupported", "Correct the original invoice, not a correction", 422);
       if (orig.buyer_id !== d.buyerId) throw fail("invoice_type_unsupported", "Changing the buyer by correction is not supported", 422);
       if (orig.environment !== env) throw fail("validation_failed", "Original invoice belongs to another environment", 400);
+      if (d.currency && d.currency !== orig.currency) throw fail("invoice_type_unsupported", "Changing the currency by correction is not supported", 422);
+      if (d.language && d.language !== orig.language) throw fail("invoice_type_unsupported", "A correction uses the language of the original invoice", 422);
+      currency = orig.currency;
+      language = orig.language;
     }
     const s = await seriesFor(tx, d.kind, env);
     const totals = rule(() => computeLines(d.lines));
+    draftRules(totals, currency, b.kind);
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
     return inv.id as string;
@@ -139,14 +162,21 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?
 
 export async function updateDraft(db: Db, id: string, version: number, d: DraftInput) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select status, version, kind from invoices where id = ${id} for update`;
+    const [inv] = await tx`select status, version, kind, currency, language, buyer_id from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status !== "draft") throw fail("invoice_frozen", "Issued invoices cannot be changed; create a correction", 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
-    const [b] = await tx`select id from buyers where id = ${d.buyerId} and archived_at is null`;
+    const [b] = await tx`select id, kind, language from buyers where id = ${d.buyerId} and archived_at is null`;
     if (!b) throw fail("validation_failed", "Unknown buyer", 400, { field: "buyerId" });
+    const isKor = inv.kind === "correction";
+    if (isKor && ((d.currency && d.currency !== inv.currency) || (d.language && d.language !== inv.language)))
+      throw fail("invoice_type_unsupported", "A correction keeps the currency and language of the original invoice", 422);
+    const currency = isKor ? inv.currency : (d.currency ?? inv.currency);
+    // Changing the buyer without naming a language follows the new buyer's default.
+    const language = isKor ? inv.language : (d.language ?? (d.buyerId !== inv.buyer_id ? b.language : inv.language));
     const totals = rule(() => computeLines(d.lines));
-    await tx`update invoices set buyer_id = ${d.buyerId}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
+    draftRules(totals, currency, b.kind);
+    await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${currency}, language = ${language}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
       place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
       correction_reason = ${inv.kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${await templateRef(tx, d.templateId)}, version = version + 1, updated_at = now()
       where id = ${id}`;
@@ -162,19 +192,26 @@ export async function deleteDraft(db: Db, id: string) {
 function sellerSnap(s: any): PartySnapshot {
   return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis };
 }
+// Domestic snapshots keep exactly the old shape, so documents and XML of Polish buyers do not change.
 function buyerSnap(b: any): PartySnapshot {
-  return { name: b.name, nip: b.nip, addressLine1: b.address_line1, addressLine2: b.address_line2, countryCode: b.country_code, email: b.email };
+  const base = { name: b.name, nip: b.nip, addressLine1: b.address_line1, addressLine2: b.address_line2, countryCode: b.country_code, email: b.email };
+  return b.kind === "domestic" ? base : { ...base, kind: b.kind, taxId: b.tax_id };
 }
 
-/** Rules for the approved first profile. Anything else is blocked with a message. */
-function checkProfile(seller: any, totals: InvoiceTotals) {
-  const rates = new Set(totals.byRate.map((r) => r.vatRate));
-  if (seller.vat_status === "exempt") {
-    if ([...rates].some((r) => r !== "zw")) throw fail("invoice_type_unsupported", "Seller is VAT-exempt: all lines must use rate 'zw'", 422);
-    if (!seller.exemption_basis) throw fail("validation_failed", "Seller profile needs the exemption legal basis", 400);
-  } else if (rates.has("zw")) {
-    throw fail("invoice_type_unsupported", "Exempt lines on a VAT payer's invoice need a per-line legal basis, which is not implemented yet", 422);
-  }
+/** Currency and buyer rules that hold already on a draft (the seller status is checked at issue). */
+function draftRules(totals: InvoiceTotals, currency: string, buyerKind: any) {
+  const rates = totals.byRate.map((r) => r.vatRate);
+  // The seller's VAT status may still change before issue, so only the rules independent of it apply here.
+  rule(() => checkRates(rates.filter((r) => r !== "zw"), { currency, buyerKind, sellerVatStatus: "vat" }));
+  if (currency !== "PLN" && rates.includes("zw")) rule(() => checkRates(rates, { currency, buyerKind, sellerVatStatus: "exempt" }));
+}
+
+/** Rules for the supported profiles. Anything else is blocked with a message. */
+function checkProfile(seller: any, totals: InvoiceTotals, currency: string, buyerKind: any, beforeRates: string[] = []) {
+  const rates = [...totals.byRate.map((r) => r.vatRate), ...beforeRates];
+  rule(() => checkRates(rates, { currency, buyerKind, sellerVatStatus: seller.vat_status }));
+  if (seller.vat_status === "exempt" && rates.includes("zw") && !seller.exemption_basis)
+    throw fail("validation_failed", "Seller profile needs the exemption legal basis", 400);
 }
 
 export async function buildPreview(db: Db, id: string) {
@@ -191,7 +228,7 @@ export async function buildPreview(db: Db, id: string) {
     const before = await currentStateOf(db, inv.corrected_invoice_id);
     correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta: correctionDelta(before, totals) };
   }
-  const tpl = await resolveTemplate(db, inv.template_id);
+  const tpl = await resolveTemplate(db, inv.template_id, inv.language);
   return renderInvoiceHtml({
     kind: inv.kind,
     number: null,
@@ -206,6 +243,8 @@ export async function buildPreview(db: Db, id: string) {
     totals,
     correction,
     environment: inv.environment,
+    currency: inv.currency,
+    language: inv.language,
   }, tpl.compiled);
 }
 
@@ -216,7 +255,18 @@ export function isoDate(d: any): string {
   return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
 }
 
-export async function issueInvoice(db: Db, id: string, opts: { allowProduction: boolean }) {
+export interface IssueOptions {
+  allowProduction: boolean;
+  /** NBP lookup for non-PLN invoices. */
+  fx?: FxLookup;
+  /** Owner-typed rate; wins over the lookup. */
+  manualFx?: FxInfo;
+}
+
+/** The rate date rule: the last NBP table before the earlier of sale and issue date. */
+export const fxReferenceDate = (saleDate: string, issueDate: string) => (saleDate < issueDate ? saleDate : issueDate);
+
+export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
@@ -230,8 +280,21 @@ export async function issueInvoice(db: Db, id: string, opts: { allowProduction: 
     const [buyer] = await tx`select * from buyers where id = ${inv.buyer_id}`;
     const lines = await loadLines(tx, id);
     const totals = totalsFromLines(lines);
-    checkProfile(seller, totals);
     const issueDate = isoDate(inv.issue_date);
+    let beforeRates: string[] = [];
+    if (inv.kind === "correction") beforeRates = (await currentStateOf(tx, inv.corrected_invoice_id)).byRate.map((r) => r.vatRate);
+    checkProfile(seller, totals, inv.currency, buyer.kind, beforeRates);
+
+    // A correction repeats the rate of the original; a new invoice gets the NBP rate before its dates.
+    let fx: FxInfo | null = null;
+    if (inv.currency !== "PLN") {
+      if (inv.kind === "correction") {
+        const [o] = await tx`select fx_rate::text as rate, fx_table_no, fx_date from invoices where id = ${inv.corrected_invoice_id}`;
+        fx = o?.rate ? { rate: normaliseRate(o.rate), tableNo: o.fx_table_no, date: isoDate(o.fx_date) } : null;
+      } else if (opts.manualFx) fx = opts.manualFx;
+      else if (opts.fx) fx = await opts.fx(inv.currency, fxReferenceDate(isoDate(inv.sale_date), issueDate));
+      else throw fail("fx_unavailable", "No exchange-rate source configured; enter the NBP rate by hand", 503);
+    }
 
     let totalsSnapshot: any = totals;
     let amountDue = totals.grossMinor;
@@ -257,7 +320,7 @@ export async function issueInvoice(db: Db, id: string, opts: { allowProduction: 
 
     const sellerSnapshot = sellerSnap(seller);
     const buyerSnapshot = buyerSnap(buyer);
-    const tpl = await resolveTemplate(tx, inv.template_id);
+    const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
     const html = renderInvoiceHtml({
       kind: inv.kind,
       number,
@@ -272,31 +335,38 @@ export async function issueInvoice(db: Db, id: string, opts: { allowProduction: 
       totals,
       correction,
       environment: inv.environment,
+      currency: inv.currency,
+      language: inv.language,
+      fx,
     }, tpl.compiled);
     const sha = createHash("sha256").update(html).digest("hex");
     await tx`update invoices set status = 'issued', number = ${number}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
       totals_snapshot = ${totalsSnapshot}, amount_due_minor = ${amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
+      fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
       issued_at = now(), version = version + 1, updated_at = now()
       where id = ${id}`;
     return { id, number, alreadyIssued: false };
   });
 }
 
-/** Amount due on an original invoice after all issued corrections, and what has been paid. */
+/** Amount due on an original invoice after all issued corrections, and what has been paid, in the invoice currency. */
 export async function settlementOf(tx: Db, originalId: string) {
   const [r] = await tx`
-    select i.amount_due_minor
+    select i.currency, i.amount_due_minor
       + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0) as due,
-      coalesce((select sum(p.amount_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid
+      coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid
     from invoices i where i.id = ${originalId}`;
   const due = Number(r.due);
   const paid = Number(r.paid);
-  return { amountDueMinor: due, paidMinor: paid, ...settlement(due, paid) };
+  return { currency: r.currency as string, amountDueMinor: due, paidMinor: paid, ...settlement(due, paid) };
 }
 
 export interface PaymentInput {
   transactionId?: string;
+  /** PLN taken from the ledger transaction. */
   amountMinor?: number;
+  /** Invoice-currency amount this payment settles. Required for non-PLN invoices, equal to amountMinor for PLN. */
+  settledMinor?: number;
   newTransaction?: { amountMinor: number; occurredAt: Date; description: string };
 }
 
@@ -304,17 +374,24 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
   if (!!p.transactionId === !!p.newTransaction) throw fail("validation_failed", "Provide either transactionId or newTransaction, not both", 400);
   return db.begin(async (tx) => {
     // Lock order: invoice, then transaction. Every allocation path follows it.
-    const [inv] = await tx`select id, kind, status, number from invoices where id = ${invoiceId} for update`;
+    const [inv] = await tx`select id, kind, status, number, currency from invoices where id = ${invoiceId} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status !== "issued") throw fail("validation_failed", "Payments can only be recorded for issued invoices", 400);
     if (inv.kind !== "vat") throw fail("validation_failed", "Record payments against the original invoice", 400);
     const s = await settlementOf(tx, invoiceId);
+    const pln = inv.currency === "PLN";
+    if (!pln && (p.settledMinor === undefined || (p.transactionId && p.amountMinor === undefined)))
+      throw fail("validation_failed", `For a ${inv.currency} invoice give both the PLN amount received and the ${inv.currency} amount it settles`, 400, { field: "settledMinor" });
+    if (pln && p.settledMinor !== undefined && p.settledMinor !== (p.amountMinor ?? p.newTransaction?.amountMinor))
+      throw fail("validation_failed", "For a PLN invoice the settled amount equals the payment", 400, { field: "settledMinor" });
+    if (!pln && p.settledMinor! > s.remainingMinor)
+      throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
 
     let txRow;
     let amount: number;
     if (p.newTransaction) {
       amount = p.newTransaction.amountMinor;
-      if (amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
+      if (pln && amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
       const [cat] = await tx`select id from categories where code = 'sales'`;
       txRow = await insertTransaction(tx as any, {
         direction: "income",
@@ -336,12 +413,13 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
       amount = p.amountMinor ?? Math.min(free, s.remainingMinor);
       if (!Number.isSafeInteger(amount) || amount <= 0) throw fail("over_allocation", "Nothing left to allocate from this transaction", 409, { freeMinor: free });
       if (amount > free) throw fail("over_allocation", "Transaction does not have that much unallocated", 409, { freeMinor: free });
-      if (amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
+      if (pln && amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
       txRow = t;
     }
     try {
-      const [pay] = await tx`insert into invoice_payments (invoice_id, transaction_id, amount_minor) values (${invoiceId}, ${txRow.id}, ${amount}) returning id`;
-      return { paymentId: pay.id, transactionId: txRow.id, amountMinor: amount, createdTransaction: !!p.newTransaction, settlement: await settlementOf(tx, invoiceId) };
+      const settled = pln ? amount : p.settledMinor!;
+      const [pay] = await tx`insert into invoice_payments (invoice_id, transaction_id, amount_minor, settled_minor) values (${invoiceId}, ${txRow.id}, ${amount}, ${settled}) returning id`;
+      return { paymentId: pay.id, transactionId: txRow.id, amountMinor: amount, settledMinor: settled, createdTransaction: !!p.newTransaction, settlement: await settlementOf(tx, invoiceId) };
     } catch (e: any) {
       if (e?.errno === "23505") throw fail("conflict", "This transaction is already linked to the invoice", 409);
       throw e;
@@ -367,7 +445,7 @@ export async function invoiceDetail(db: Db, id: string) {
   const lines = await loadLines(db, id);
   const liveTotals = totalsFromLines(lines);
   const payments = await db`
-    select p.id, p.amount_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor
+    select p.id, p.amount_minor, p.settled_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor
     from invoice_payments p join transactions t on t.id = p.transaction_id where p.invoice_id = ${id} order by t.occurred_at`;
   const corrections = await db`select id, number, status, amount_due_minor from invoices where corrected_invoice_id = ${id} order by created_at`;
   const settle = inv.status === "issued" && inv.kind === "vat" ? await settlementOf(db, id) : null;
@@ -388,6 +466,9 @@ export async function invoiceDetail(db: Db, id: string) {
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
     notes: inv.notes,
+    currency: inv.currency,
+    language: inv.language,
+    fx: inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no, date: isoDate(inv.fx_date) } : null,
     lines: lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, netMinor: l.netMinor })),
     totals: inv.status === "issued" ? inv.totals_snapshot : liveTotals,
     sellerSnapshot: inv.seller_snapshot,
@@ -397,7 +478,7 @@ export async function invoiceDetail(db: Db, id: string) {
     templateVersionId: inv.template_version_id ?? null,
     issuedAt: inv.issued_at,
     settlement: settle,
-    payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
+    payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
     ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available },
   };
@@ -405,8 +486,8 @@ export async function invoiceDetail(db: Db, id: string) {
 
 export async function listInvoices(db: Db) {
   const rows = await db`
-    select i.id, i.kind, i.status, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, b.name as buyer_name,
-      coalesce((select sum(p.amount_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
+    select i.id, i.kind, i.status, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, i.currency, b.name as buyer_name,
+      coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
       i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0) as due,
       k.state as ksef_state
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
@@ -421,6 +502,7 @@ export async function listInvoices(db: Db) {
       environment: r.environment,
       number: r.number,
       buyerName: r.buyer_name,
+      currency: r.currency,
       issueDate: isoDate(r.issue_date),
       dueDate: isoDate(r.due_date),
       amountDueMinor: due,

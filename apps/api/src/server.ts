@@ -3,6 +3,7 @@ import { ConfigError, loadConfig } from "./config.ts";
 import { createDb } from "./db.ts";
 import { log } from "./log.ts";
 import { chromiumPdf } from "./modules/invoices/pdf.ts";
+import { nbpLookup } from "./modules/invoices/nbp.ts";
 
 let config;
 try {
@@ -17,7 +18,7 @@ try {
 
 const db = createDb(config.databaseUrl);
 const pdf = chromiumPdf();
-const app = createApp({ db, config, pdf });
+const app = createApp({ db, config, pdf, fx: nbpLookup() });
 
 const server = Bun.serve({
   port: config.port,

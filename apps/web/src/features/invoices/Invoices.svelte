@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, money, errorText } from "../../lib/api.ts";
+  import { get, money, moneyByCurrency, sumByCurrency, errorText } from "../../lib/api.ts";
   import { MISC } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
@@ -16,7 +16,7 @@
   let { parts = [], filter: f = "", go }: { parts?: string[]; filter?: string; go: (hash: string) => void } = $props();
 
   let list = $state<any[]>([]);
-  let receivables = $state<{ count: number; remainingMinor: number } | null>(null);
+  let receivables = $state<{ count: number; remainingMinor: number; byCurrency?: { currency: string; count: number; remainingMinor: number }[] } | null>(null);
   let env = $state("test");
   let error = $state("");
   // #invoices, #invoices/new, #invoices/<id>, #invoices/<id>/edit, #invoices/<id>/correct
@@ -52,7 +52,8 @@
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
   const isOverdue = (i: any) => isOpen(i) && !!i.dueDate && i.dueDate < today;
   const counts = $derived({ open: list.filter(isOpen).length, overdue: list.filter(isOverdue).length, drafts: list.filter((i) => i.status === "draft").length });
-  const overdueMinor = $derived(list.filter(isOverdue).reduce((n, i) => n + (i.remainingMinor ?? 0), 0));
+  const overdueByCurrency = $derived(sumByCurrency(list.filter(isOverdue)));
+  const overdueAny = $derived(overdueByCurrency.some((r) => r.remainingMinor > 0));
   const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", overdue: "Nic po terminie.", all: "Brak faktur.", drafts: "Brak szkiców." };
   const countOf = (id: Filter) => (id === "open" ? counts.open : id === "overdue" ? counts.overdue : id === "drafts" ? counts.drafts : list.length);
 </script>
@@ -77,8 +78,8 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
     <div class="kpis" style="margin-bottom:16px">
-      <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{money(receivables?.remainingMinor ?? 0)}</div><div class="f">{counts.open} {counts.open === 1 ? "faktura otwarta" : "faktur otwartych"}</div></div>
-      <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueMinor > 0}>{money(overdueMinor)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
+      <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{moneyByCurrency(receivables?.byCurrency ?? [{ currency: "PLN", remainingMinor: receivables?.remainingMinor ?? 0 }])}</div><div class="f">{counts.open} {counts.open === 1 ? "faktura otwarta" : "faktur otwartych"}</div></div>
+      <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueAny}>{moneyByCurrency(overdueByCurrency)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
       <div class="stat"><div class="l">Szkice</div><div class="v num">{counts.drafts}</div><div class="f">Szkic można zapisać i wystawić później</div></div>
     </div>
     <div class="chips" role="group" aria-label="Filtr faktur" data-testid="invoice-filter">
@@ -99,7 +100,7 @@
               {#if isOverdue(i)}<span class="badge b-red" style="margin-top:4px;display:inline-block">po terminie</span>{/if}
             </span>
             <span style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-              <span class="num">{money(isOpen(i) ? i.remainingMinor : i.amountDueMinor)}</span>
+              <span class="num">{money(isOpen(i) ? i.remainingMinor : i.amountDueMinor, i.currency)}</span>
               {#if i.status === "draft"}<span class="badge b-gray">Szkic</span>
               {:else if i.settlementStatus}<span class="badge {SETTLE[i.settlementStatus]?.[1]}">{SETTLE[i.settlementStatus]?.[0]}</span>{/if}
               {#if KSEF[i.ksefState]?.[0]}<span class="badge {KSEF[i.ksefState]?.[1]}">{KSEF[i.ksefState]?.[0]}</span>{/if}

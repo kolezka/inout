@@ -356,6 +356,49 @@ try {
     await page.eval("fetch('/api/v1/invoicing/templates/builtin/default', { method: 'POST' })");
   });
 
+  await step("desktop: US buyer with tax id, USD np I invoice; no NBP source → manual rate; receivables per currency", async () => {
+    await page.click(".sidebar button", "Faktury");
+    await page.click("[data-testid=new-invoice]");
+    await page.click("button", "Nowy nabywca");
+    await page.fill("[data-testid=buyer-name]", "Acme Inc.");
+    await page.fill("[data-testid=buyer-nip]", "12-3456789");
+    await page.waitFor("document.querySelector('[data-testid=buyer-taxid-kind]')?.textContent.includes('Wybierz kraj')");
+    await page.fill("[data-testid=buyer-country]", "US");
+    await page.waitFor("document.querySelector('[data-testid=buyer-taxid-kind]')?.textContent.includes('Identyfikator zagraniczny (US)')");
+    await page.fill("[data-testid=buyer-address]", "1 Main St, Springfield");
+    await page.click("[data-testid=buyer-add]");
+    await page.waitFor("document.querySelector('[data-testid=buyer]')?.selectedOptions[0]?.textContent.includes('Acme Inc. (US)')");
+    await page.waitFor("document.querySelector('[data-testid=invoice-language]')?.selectedOptions[0]?.textContent.includes('angielski')");
+    await page.fill("[data-testid=invoice-currency]", "USD");
+    await page.waitFor("document.querySelector('[data-testid=line-rate]')?.value === 'np I' && ![...document.querySelector('[data-testid=line-rate]').options].some(o => o.value === '23')");
+    await page.fill("[data-testid=line-name]", "Consulting");
+    await page.fill("[data-testid=line-price]", "1000.00");
+    await page.waitFor("document.querySelector('[data-testid=gross]')?.textContent.replace(/\\s/g,'') === '1000,00USD'");
+    await page.click("[data-testid=save-invoice]");
+    await page.click("[data-testid=issue]");
+    // The e2e server has no NBP lookup, so issuing asks for the rate by hand.
+    await page.waitFor("!!document.querySelector('[data-testid=fx-form]')");
+    await page.fill("[data-testid=fx-rate]", "3,9876");
+    await page.fill("[data-testid=fx-table]", "231/A/NBP/2026");
+    await page.fill("[data-testid=fx-date]", "2026-11-27");
+    await page.click("[data-testid=fx-issue]");
+    await page.waitFor("document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/') && document.querySelector('[data-testid=invoice-fx]')?.textContent.includes('3.9876')");
+    await page.waitFor("document.querySelector('[data-testid=invoice-gross]')?.textContent.replace(/\\s/g,'') === '1000,00USD'");
+
+    await page.click("[data-testid=pay-new]");
+    await page.waitFor("!!document.querySelector('[data-testid=pay-settled]')");
+    await page.fill("[data-testid=pay-amount]", "1600,00");
+    await page.fill("[data-testid=pay-settled]", "400,00");
+    await page.click("[data-testid=pay-save]");
+    await page.waitFor("document.querySelector('[data-testid=remaining]')?.textContent.replace(/\\s/g,'') === '600,00USD' && document.querySelector('[data-testid=payments]')?.textContent.replace(/\\s/g,'').includes('400,00USD·1600,00zł')");
+
+    await page.click(".sidebar button", "Faktury");
+    // PLN and USD receivables are shown side by side, never summed.
+    await page.waitFor("(() => { const t = document.querySelector('[data-testid=receivables-total]')?.textContent.replace(/\\s/g,''); return t && t.includes('600,00USD') && !t.includes('600,00zł'); })()");
+    await page.click(".sidebar button", "Pulpit");
+    await page.waitFor("document.querySelector('[data-testid=receivables]')?.textContent.replace(/\\s/g,'').includes('600,00USD')");
+  });
+
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
     await page.click(".sidebar button", "Pulpit");

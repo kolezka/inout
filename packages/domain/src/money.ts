@@ -1,6 +1,10 @@
 // Money is integer minor units (grosze). Decimal values are handled as scaled BigInt, never floats.
 
+// Ledger amounts are PLN only (transactions.currency). Invoices also allow INVOICE_CURRENCIES.
 export const SUPPORTED_CURRENCIES = ["PLN"] as const;
+export const INVOICE_CURRENCIES = ["PLN", "USD"] as const;
+export type InvoiceCurrency = (typeof INVOICE_CURRENCIES)[number];
+export const isInvoiceCurrency = (c: unknown): c is InvoiceCurrency => typeof c === "string" && (INVOICE_CURRENCIES as readonly string[]).includes(c);
 export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
 export const MAX_AMOUNT_MINOR = 100_000_000_00; // PLN 100 million, a sanity bound for one entry
 
@@ -57,6 +61,15 @@ export function formatMinor(minor: number | bigint, currency: Currency = "PLN"):
   const whole = (abs / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0");
   const frac = (abs % 100n).toString().padStart(2, "0");
   return `${neg ? "-" : ""}${whole},${frac}\u00a0${currency === "PLN" ? "zł" : currency}`;
+}
+
+/** Invoice amount in the document language: "1 234,56 zł" / "1 234,56 USD" (pl), "PLN 1,234.56" / "USD 1,234.56" (en). */
+export function formatMoney(minor: number | bigint, currency: string, lang: "pl" | "en"): string {
+  if (lang === "pl") return currency === "PLN" ? formatMinor(minor) : formatMinor(minor).replace(/\u00a0zł$/, `\u00a0${currency}`);
+  const m = BigInt(minor);
+  const abs = m < 0n ? -m : m;
+  const whole = (abs / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${m < 0n ? "-" : ""}${currency}\u00a0${whole}.${(abs % 100n).toString().padStart(2, "0")}`;
 }
 
 /** Plain "123.45" representation used in XML and APIs. */

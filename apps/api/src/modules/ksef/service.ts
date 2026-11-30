@@ -2,11 +2,22 @@ import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
 import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
-import { buildFa3Xml, sha256Base64, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
+import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { isoDate } from "../invoices/service.ts";
+import { isReverseCharge } from "../invoices/document.ts";
+import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
 export const KSEF_QUEUE = "ksef";
-const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw" };
+const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw", "np I": "np I", "np II": "np II" };
+const NO_VAT_AMOUNT = new Set<Fa3VatRate>(["0 KR", "zw", "np I", "np II"]);
+
+/** Podmiot2 identification from the buyer snapshot; snapshots from before foreign buyers are Polish NIPs. */
+export function fa3BuyerId(b: any): Fa3BuyerId {
+  const kind = b.kind ?? "domestic";
+  if (kind === "domestic") return { nip: b.nip };
+  if (kind === "eu") return { euCode: countryToVatPrefix(b.countryCode), euVatNumber: b.taxId };
+  return b.taxId ? { countryCode: b.countryCode, id: b.taxId } : { noId: true };
+}
 
 const fa3Lines = (t: InvoiceTotals) =>
   t.lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, netAmount: minorToDecimalString(l.netMinor), vatRate: RATE_MAP[l.vatRate]! }));
@@ -31,16 +42,17 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
   const saleDate = isoDate(inv.sale_date);
   return {
     seller: { nip: s.nip, name: s.name, address: { countryCode: "PL", line1: s.addressLine1, line2: s.addressLine2 || undefined }, email: s.email || undefined },
-    buyer: { nip: b.nip, name: b.name, address: { countryCode: "PL", line1: b.addressLine1, line2: b.addressLine2 || undefined }, email: b.email || undefined },
+    buyer: { id: fa3BuyerId(b), name: b.name, address: { countryCode: b.countryCode ?? "PL", line1: b.addressLine1, line2: b.addressLine2 || undefined }, email: b.email || undefined },
     invoiceNumber: inv.number,
     issueDate,
     issuePlace: inv.place_of_issue || undefined,
     saleDate: saleDate !== issueDate ? saleDate : undefined,
-    currency: "PLN",
+    currency: inv.currency as Fa3Currency,
+    reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
     lines: fa3Lines(t),
     totals: sums.byRate
       .filter((r) => !isKor || r.netMinor !== 0 || r.vatMinor !== 0)
-      .map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: RATE_MAP[r.vatRate] === "0 KR" || r.vatRate === "zw" ? undefined : minorToDecimalString(r.vatMinor) })),
+      .map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: NO_VAT_AMOUNT.has(RATE_MAP[r.vatRate]!) ? undefined : minorToDecimalString(r.vatMinor) })),
     grossTotal: minorToDecimalString(sums.grossMinor),
     correction: isKor
       ? {

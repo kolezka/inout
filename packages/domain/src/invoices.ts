@@ -4,10 +4,43 @@
 // 3. gross = net + VAT per rate; invoice totals are sums over rates.
 import { mulToMinor, parseDec, roundHalfAwayFromZero, MoneyError, decToString } from "./money.ts";
 
-/** Rates supported in the first profile (domestic B2B, PLN). Others are blocked with a message. */
-export const SUPPORTED_VAT_RATES = ["23", "8", "5", "0", "zw"] as const;
+/**
+ * Supported rates. "np I": service outside Poland (e.g. to a non-EU business), "np II": B2B service to an EU
+ * taxable person (art. 100 ust. 1 pkt 4). Others are blocked with a message. New rates go last so the
+ * per-rate order of existing invoices does not change.
+ */
+export const SUPPORTED_VAT_RATES = ["23", "8", "5", "0", "zw", "np I", "np II"] as const;
 export type VatRate = (typeof SUPPORTED_VAT_RATES)[number];
-const RATE_PERCENT: Record<VatRate, bigint> = { "23": 23n, "8": 8n, "5": 5n, "0": 0n, zw: 0n };
+const RATE_PERCENT: Record<VatRate, bigint> = { "23": 23n, "8": 8n, "5": 5n, "0": 0n, zw: 0n, "np I": 0n, "np II": 0n };
+export const OUT_OF_SCOPE_RATES: readonly VatRate[] = ["np I", "np II"];
+export const isOutOfScopeRate = (r: string) => (OUT_OF_SCOPE_RATES as readonly string[]).includes(r);
+
+export interface RateContext {
+  currency: string;
+  buyerKind: "domestic" | "eu" | "foreign";
+  sellerVatStatus: "vat" | "exempt";
+}
+
+/**
+ * Which rates an invoice may use (docs/design/foreign-invoices.md). Throws invoice_type_unsupported.
+ * Non-PLN invoices carry no VAT, because converting VAT to PLN (P_14_xW) is not implemented.
+ */
+export function checkRates(rates: Iterable<string>, ctx: RateContext): void {
+  const set = new Set(rates);
+  const np = [...set].filter(isOutOfScopeRate);
+  if (ctx.currency !== "PLN" && [...set].some((r) => !isOutOfScopeRate(r)))
+    throw new InvoiceRuleError("invoice_type_unsupported", `An invoice in ${ctx.currency} may only use rates "np I" or "np II"`, "lines");
+  if (np.length && ctx.buyerKind === "domestic")
+    throw new InvoiceRuleError("invoice_type_unsupported", `Rate "np" is for services to buyers abroad, not to a Polish buyer`, "lines");
+  if (set.has("np II") && ctx.buyerKind !== "eu")
+    throw new InvoiceRuleError("invoice_type_unsupported", `Rate "np II" is only for EU business buyers`, "lines");
+  if (ctx.sellerVatStatus === "exempt") {
+    if ([...set].some((r) => r !== "zw" && !isOutOfScopeRate(r)))
+      throw new InvoiceRuleError("invoice_type_unsupported", "Seller is VAT-exempt: lines must use rate 'zw' (or 'np' for services abroad)", "lines");
+  } else if (set.has("zw")) {
+    throw new InvoiceRuleError("invoice_type_unsupported", "Exempt lines on a VAT payer's invoice need a per-line legal basis, which is not implemented yet", "lines");
+  }
+}
 
 export const QTY_SCALE = 6;
 export const PRICE_SCALE = 8;
@@ -56,7 +89,7 @@ export function assertVatRate(r: string, field = "vatRate"): VatRate {
   if ((SUPPORTED_VAT_RATES as readonly string[]).includes(r)) return r as VatRate;
   throw new InvoiceRuleError(
     "invoice_type_unsupported",
-    `VAT rate "${r}" is not supported in this version (supported: ${SUPPORTED_VAT_RATES.join(", ")}). Reverse charge, OSS, export and margin schemes are not implemented.`,
+    `VAT rate "${r}" is not supported in this version (supported: ${SUPPORTED_VAT_RATES.join(", ")}). OSS, export of goods and margin schemes are not implemented.`,
     field,
   );
 }
