@@ -1,12 +1,16 @@
 import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { compileTemplate, renderTemplate, TemplateError, type Compiled } from "../../../../../packages/domain/src/template.ts";
-import { BUILTIN_TEMPLATE, documentView, type DocumentInput } from "./document.ts";
+import { BUILTIN_TEMPLATE, BUILTIN_TEMPLATE_EN, documentView, type DocumentInput } from "./document.ts";
+import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import type { PdfRenderer } from "./pdf.ts";
 
 type Tx = any;
 
 export const BUILTIN_ID = "builtin";
+export const BUILTIN_EN_ID = "builtin-en";
+export const isBuiltinId = (id: string) => id === BUILTIN_ID || id === BUILTIN_EN_ID;
+const builtinLanguage = (id: string): DocLanguage => (id === BUILTIN_EN_ID ? "en" : "pl");
 
 // Values with distinctive text so their presence in the rendered output can be checked.
 const SAMPLE: DocumentInput = {
@@ -52,7 +56,44 @@ const CORRECTION_SAMPLE: DocumentInput = {
   },
 };
 
-export const sampleView = () => documentView(SAMPLE);
+// English sample: a USD service to a US company, outside the scope of Polish VAT, with the NBP rate line.
+const SAMPLE_EN: DocumentInput = {
+  ...SAMPLE,
+  number: "WZOR/2026/11/8",
+  notes: "Thank you for your business",
+  language: "en",
+  currency: "USD",
+  fx: { rate: "3.9876", tableNo: "231/A/NBP/2026", date: "2026-11-26" },
+  buyer: { name: "Sample Buyer Inc.", nip: null, kind: "foreign", taxId: "12-3456789", addressLine1: "100 Market Street", addressLine2: "San Francisco, CA 94105", countryCode: "US" },
+  totals: {
+    lines: [{ name: "Software development services", unit: "h", quantity: "40", unitNetPrice: "85.00", vatRate: "np I", netMinor: 340000 }],
+    byRate: [{ vatRate: "np I", netMinor: 340000, vatMinor: 0, grossMinor: 340000 }],
+    netMinor: 340000,
+    vatMinor: 0,
+    grossMinor: 340000,
+  },
+};
+
+const CORRECTION_SAMPLE_EN: DocumentInput = {
+  ...SAMPLE_EN,
+  kind: "correction",
+  number: "WZOR-KOR/2026/11/3",
+  totals: { ...SAMPLE_EN.totals, lines: [{ ...SAMPLE_EN.totals.lines[0]!, quantity: "30", netMinor: 255000 }], byRate: [{ vatRate: "np I", netMinor: 255000, vatMinor: 0, grossMinor: 255000 }], netMinor: 255000, grossMinor: 255000 },
+  correction: {
+    originalNumber: "WZOR/2026/10/30",
+    originalIssueDate: "2026-10-30",
+    reason: "Hours billed twice",
+    before: SAMPLE_EN.totals,
+    delta: { byRate: [{ vatRate: "np I", netMinor: -85000, vatMinor: 0, grossMinor: -85000 }], netMinor: -85000, vatMinor: 0, grossMinor: -85000 },
+  },
+};
+
+const SAMPLES: Record<DocLanguage, { vat: DocumentInput; correction: DocumentInput }> = {
+  pl: { vat: SAMPLE, correction: CORRECTION_SAMPLE },
+  en: { vat: SAMPLE_EN, correction: CORRECTION_SAMPLE_EN },
+};
+
+export const sampleView = (language: DocLanguage = "pl") => documentView(SAMPLES[language].vat);
 
 type Field = { label: string; text: string };
 
@@ -71,15 +112,18 @@ function vatFields(d: DocumentInput): Field[] {
     { label: "adres nabywcy", text: v.buyer.addressLine1 },
     ...v.lines.map((l, i) => ({ label: `nazwa pozycji ${i + 1}`, text: l.name })),
     ...v.rates.map((r) => ({ label: `netto dla stawki ${r.rate}`, text: r.net })),
-    ...v.rates.map((r) => ({ label: `VAT dla stawki ${r.rate}`, text: r.vat })),
+    // A rate outside Polish VAT has no VAT amount to show.
+    ...v.rates.filter((r) => r.rate !== v.labels.np).map((r) => ({ label: `VAT dla stawki ${r.rate}`, text: r.vat })),
+    ...(v.reverseCharge ? [{ label: "adnotacja odwrotne obciążenie", text: v.reverseCharge }] : []),
+    ...(v.fx ? [{ label: "kurs NBP", text: v.fx.text }] : []),
     { label: "suma brutto", text: v.totals.gross },
     { label: "kwota do zapłaty", text: v.amountDue.value },
   ];
 }
 
 /** A correction must also name the corrected invoice, its date, the reason and the difference. */
-function correctionFields(): Field[] {
-  const v = documentView(CORRECTION_SAMPLE);
+function correctionFields(d: DocumentInput): Field[] {
+  const v = documentView(d);
   const c = v.correction!;
   return [
     { label: "korekta: numer korygowanej faktury", text: c.originalNumber },
@@ -122,13 +166,14 @@ function compileAndRender(src: string, d: DocumentInput) {
  * Renders the VAT and correction samples and reports required fields a reader would not see.
  * With a renderer, "see" means laid out on the printed page, legible and not hidden by CSS.
  */
-export async function checkTemplate(src: string, pdf?: PdfRenderer): Promise<CheckResult> {
+export async function checkTemplate(src: string, pdf?: PdfRenderer, language: DocLanguage = "pl"): Promise<CheckResult> {
+  const { vat: SAMPLE, correction: CORRECTION_SAMPLE } = SAMPLES[language];
   const vat = compileAndRender(src, SAMPLE);
   const corr = compileAndRender(src, CORRECTION_SAMPLE);
   const textOf = async (html: string) => norm(pdf ? await pdf.visibleText(html) : visibleTextApprox(html));
   const [vatText, corrText] = await Promise.all([textOf(vat.html), textOf(corr.html)]);
   const miss = (text: string, fields: Field[]) => fields.filter((f) => !text.includes(norm(f.text))).map((f) => f.label);
-  const missing = [...new Set([...miss(vatText, vatFields(SAMPLE)), ...miss(corrText, [...vatFields(CORRECTION_SAMPLE), ...correctionFields()]).map((l) => (l.startsWith("korekta:") ? l : `korekta: ${l}`))])];
+  const missing = [...new Set([...miss(vatText, vatFields(SAMPLE)), ...miss(corrText, [...vatFields(CORRECTION_SAMPLE), ...correctionFields(CORRECTION_SAMPLE)]).map((l) => (l.startsWith("korekta:") ? l : `korekta: ${l}`))])];
   return { compiled: vat.compiled, html: vat.html, missing };
 }
 
@@ -136,13 +181,17 @@ const toApi = (r: any) => ({
   id: r.id as string,
   name: r.name as string,
   isDefault: !!r.is_default,
+  language: r.language as DocLanguage,
   builtin: false,
   version: Number(r.version),
   versionId: r.version_id as string,
   updatedAt: new Date(r.updated_at).toISOString(),
 });
 
-const BUILTIN = (isDefault: boolean) => ({ id: BUILTIN_ID, name: "Standardowy (wbudowany)", isDefault, builtin: true, version: 1, versionId: null, updatedAt: "2026-11-29T00:00:00.000Z" });
+const BUILTIN = (isDefault: boolean, language: DocLanguage = "pl") =>
+  language === "en"
+    ? { id: BUILTIN_EN_ID, name: "Standard English (built-in)", isDefault, language, builtin: true, version: 1, versionId: null, updatedAt: "2026-11-30T00:00:00.000Z" }
+    : { id: BUILTIN_ID, name: "Standardowy (wbudowany)", isDefault, language, builtin: true, version: 1, versionId: null, updatedAt: "2026-11-29T00:00:00.000Z" };
 
 export async function listTemplates(db: Db) {
   const rows = await db`
@@ -150,11 +199,15 @@ export async function listTemplates(db: Db) {
     join lateral (select id, version from invoice_template_versions where template_id = t.id order by version desc limit 1) v on true
     order by lower(t.name)`;
   const list = rows.map(toApi);
-  return [BUILTIN(!list.some((t: any) => t.isDefault)), ...list];
+  const noDefault = (l: DocLanguage) => !list.some((t: any) => t.isDefault && t.language === l);
+  return [BUILTIN(noDefault("pl"), "pl"), BUILTIN(noDefault("en"), "en"), ...list];
 }
 
 export async function getTemplate(db: Db, id: string) {
-  if (id === BUILTIN_ID) return { ...BUILTIN(!(await db`select 1 from invoice_templates where is_default`).length), html: BUILTIN_TEMPLATE };
+  if (isBuiltinId(id)) {
+    const l = builtinLanguage(id);
+    return { ...BUILTIN(!(await db`select 1 from invoice_templates where is_default and language = ${l}`).length, l), html: l === "en" ? BUILTIN_TEMPLATE_EN : BUILTIN_TEMPLATE };
+  }
   const [r] = await db`
     select t.*, v.version, v.id as version_id, v.html from invoice_templates t
     join lateral (select id, version, html from invoice_template_versions where template_id = t.id order by version desc limit 1) v on true
@@ -170,11 +223,11 @@ function refuseMissing(c: CheckResult) {
 const nameTaken = () => fail("conflict", "A template with this name already exists", 409, { field: "name" });
 const isUnique = (e: any) => e?.errno === "23505";
 
-export async function createTemplate(db: Db, name: string, html: string, pdf?: PdfRenderer) {
-  refuseMissing(await checkTemplate(html, pdf));
+export async function createTemplate(db: Db, name: string, html: string, pdf?: PdfRenderer, language: DocLanguage = "pl") {
+  refuseMissing(await checkTemplate(html, pdf, language));
   try {
     return await db.begin(async (tx: Tx) => {
-      const [t] = await tx`insert into invoice_templates (name) values (${name}) returning id`;
+      const [t] = await tx`insert into invoice_templates (name, language) values (${name}, ${language}) returning id`;
       await tx`insert into invoice_template_versions (template_id, version, html) values (${t.id}, 1, ${html})`;
       return getTemplate(tx, t.id);
     });
@@ -185,8 +238,11 @@ export async function createTemplate(db: Db, name: string, html: string, pdf?: P
 }
 
 export async function saveTemplate(db: Db, id: string, name: string, html: string, pdf?: PdfRenderer) {
-  if (id === BUILTIN_ID) throw fail("conflict", "The built-in template cannot be edited; copy it first", 409);
-  refuseMissing(await checkTemplate(html, pdf));
+  if (isBuiltinId(id)) throw fail("conflict", "The built-in template cannot be edited; copy it first", 409);
+  // The language is fixed at creation, so the check uses the samples the template is meant for.
+  const [lang] = await db`select language from invoice_templates where id = ${id}`;
+  if (!lang) throw fail("not_found", "Template not found", 404);
+  refuseMissing(await checkTemplate(html, pdf, lang.language));
   try {
     return await db.begin(async (tx: Tx) => {
       const [t] = await tx`select id from invoice_templates where id = ${id} for update`;
@@ -207,21 +263,24 @@ export async function setDefaultTemplate(db: Db, id: string) {
   return db.begin(async (tx: Tx) => {
     // Serializes concurrent default changes; otherwise two can race on the one-default index.
     await tx`lock table invoice_templates in share row exclusive mode`;
-    if (id !== BUILTIN_ID) {
-      const [t] = await tx`select id from invoice_templates where id = ${id} for update`;
+    let language: DocLanguage = builtinLanguage(id);
+    if (!isBuiltinId(id)) {
+      const [t] = await tx`select id, language from invoice_templates where id = ${id} for update`;
       if (!t) throw fail("not_found", "Template not found", 404);
+      language = t.language;
     }
-    await tx`update invoice_templates set is_default = false where is_default`;
-    if (id !== BUILTIN_ID) await tx`update invoice_templates set is_default = true where id = ${id}`;
+    // Each language has its own default.
+    await tx`update invoice_templates set is_default = false where is_default and language = ${language}`;
+    if (!isBuiltinId(id)) await tx`update invoice_templates set is_default = true where id = ${id}`;
     return listTemplates(tx);
   });
 }
 
-/** The template to render a draft with: its own choice, else the default, else built-in. */
-export async function resolveTemplate(tx: Tx, templateId: string | null): Promise<{ versionId: string | null; compiled: Compiled | undefined }> {
+/** The template to render a draft with: its own choice, else the default for its language, else that language's built-in. */
+export async function resolveTemplate(tx: Tx, templateId: string | null, language: DocLanguage = "pl"): Promise<{ versionId: string | null; compiled: Compiled | undefined }> {
   const [r] = templateId
     ? await tx`select v.id, v.html from invoice_template_versions v where v.template_id = ${templateId} order by v.version desc limit 1`
-    : await tx`select v.id, v.html from invoice_templates t join invoice_template_versions v on v.template_id = t.id where t.is_default order by v.version desc limit 1`;
+    : await tx`select v.id, v.html from invoice_templates t join invoice_template_versions v on v.template_id = t.id where t.is_default and t.language = ${language} order by v.version desc limit 1`;
   if (!r) return { versionId: null, compiled: undefined };
   return { versionId: r.id, compiled: compileTemplate(r.html) };
 }

@@ -21,6 +21,7 @@ export const ERROR_CODES = [
   "linked_to_invoice",
   "ai_disabled",
   "ai_unavailable",
+  "fx_unavailable",
   "ai_limit",
   "internal",
 ] as const;

@@ -189,14 +189,25 @@ export async function monthSummary(db: Db, m: string, onlyScope?: "personal" | "
   };
 }
 
-/** Unpaid remainder of issued VAT invoices, including their issued corrections. A receivable, never income. */
-export async function openReceivables(db: Db): Promise<{ count: number; remainingMinor: number }> {
-  const [r] = await db`
+export interface Receivables {
+  /** PLN invoices only, so the figure never mixes currencies. */
+  count: number;
+  remainingMinor: number;
+  /** One entry per currency with something open, PLN first. Never converted. */
+  byCurrency: { currency: string; count: number; remainingMinor: number }[];
+}
+
+/** Unpaid remainder of issued VAT invoices, including their issued corrections, per invoice currency. A receivable, never income. */
+export async function openReceivables(db: Db): Promise<Receivables> {
+  const rows = await db`
     with due as (
-      select i.id,
+      select i.id, i.currency,
         i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0)
-          - coalesce((select sum(p.amount_minor) from invoice_payments p where p.invoice_id = i.id), 0) as remaining
+          - coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as remaining
       from invoices i where i.kind = 'vat' and i.status = 'issued')
-    select count(*)::int as n, coalesce(sum(remaining), 0)::bigint as total from due where remaining > 0`;
-  return { count: r.n, remainingMinor: Number(r.total) };
+    select currency, count(*)::int as n, coalesce(sum(remaining), 0)::bigint as total from due where remaining > 0
+    group by currency order by currency <> 'PLN', currency`;
+  const byCurrency: Receivables["byCurrency"] = rows.map((r: any) => ({ currency: r.currency as string, count: r.n as number, remainingMinor: Number(r.total) }));
+  const pln = byCurrency.find((r) => r.currency === "PLN");
+  return { count: pln?.count ?? 0, remainingMinor: pln?.remainingMinor ?? 0, byCurrency };
 }

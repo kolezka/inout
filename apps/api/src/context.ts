@@ -1,6 +1,7 @@
 import type { Db } from "./db.ts";
 import type { InsightsProvider } from "../../../integrations/ai/provider.ts";
 import type { PdfRenderer } from "./modules/invoices/pdf.ts";
+import type { FxLookup } from "./modules/invoices/nbp.ts";
 
 export interface AppConfig {
   publicOrigin: string;
@@ -21,6 +22,8 @@ export interface Deps {
   config: AppConfig;
   /** HTML to PDF. Absent means PDF downloads answer 503. */
   pdf?: PdfRenderer;
+  /** NBP rate lookup for foreign-currency invoices. Absent means the owner types the rate. */
+  fx?: FxLookup;
 }
 
 export interface SessionInfo {

@@ -3,13 +3,15 @@ import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/contracts/src/index.ts";
 import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
+import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
+import { manualFx } from "./nbp.ts";
 import { addPayment, buildPreview, createDraft, deleteDraft, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
-import { BUILTIN_ID, checkTemplate, createTemplate, getTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
+import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
 
 function party(o: Record<string, unknown>) {
-  const nip = normalizeNip(str(o, "nip", { max: 20 })!);
+  const nip = normalizeNip(str(o, "nip", { max: 20 })!).toUpperCase().replace(/^PL/, "");
   if (!isValidNip(nip)) throw fail("validation_failed", "Invalid NIP checksum", 400, { field: "nip" });
   return {
     name: str(o, "name", { max: 256, min: 1 })!,
@@ -20,12 +22,48 @@ function party(o: Record<string, unknown>) {
   };
 }
 
+/** Buyer fields: tax id in any accepted spelling (PL7422265291, DE123456789, a US EIN) plus country and language. */
+function buyerInput(o: Record<string, unknown>) {
+  const country = str(o, "countryCode", { max: 2, optional: true });
+  const rawId = typeof o.taxId === "string" ? o.taxId : typeof o.nip === "string" ? o.nip : "";
+  if (rawId.length > 60) throw fail("validation_failed", "Tax id too long", 400, { field: "taxId" });
+  let id;
+  try {
+    id = parseTaxId(rawId, country ?? undefined);
+  } catch (e) {
+    if (e instanceof TaxIdError) throw fail("validation_failed", e.message, 400, { field: "taxId" });
+    throw e;
+  }
+  const language = o.language === undefined ? (id.kind === "domestic" ? "pl" : "en") : o.language;
+  if (language !== "pl" && language !== "en") throw fail("validation_failed", "language must be pl or en", 400, { field: "language" });
+  return {
+    name: str(o, "name", { max: 256, min: 1 })!,
+    kind: id.kind,
+    countryCode: id.countryCode,
+    taxId: id.taxId,
+    nip: id.kind === "domestic" ? id.taxId : null,
+    language,
+    addressLine1: str(o, "addressLine1", { max: 200, min: 1 })!,
+    addressLine2: str(o, "addressLine2", { max: 200, optional: true }) ?? "",
+    email: str(o, "email", { max: 200, optional: true }) ?? "",
+  };
+}
+
+const buyerApi = (b: any) => ({ id: b.id, name: b.name, kind: b.kind, countryCode: b.country_code, taxId: b.tax_id, nip: b.nip, language: b.language, addressLine1: b.address_line1, addressLine2: b.address_line2, email: b.email });
+
+const settled = (o: Record<string, unknown>) => (o.settledMinor === undefined ? undefined : amount(o, "settledMinor"));
+
 function ver(o: Record<string, unknown>) {
   if (typeof o.version !== "number") throw fail("validation_failed", "version is required", 400, { field: "version" });
   return o.version;
 }
 
-const templateIdParam = (v: string) => (v === BUILTIN_ID ? v : uuid(v, "id"));
+const templateIdParam = (v: string) => (isBuiltinId(v) ? v : uuid(v, "id"));
+function templateLanguage(o: Record<string, unknown>) {
+  if (o.language === undefined) return "pl" as const;
+  if (o.language !== "pl" && o.language !== "en") throw fail("validation_failed", "language must be pl or en", 400, { field: "language" });
+  return o.language;
+}
 function templateHtml(o: Record<string, unknown>): string {
   const html = o.html;
   if (typeof html !== "string" || !html.trim()) throw fail("validation_failed", "html is required", 400, { field: "html" });
@@ -79,21 +117,23 @@ export function invoiceRoutes() {
   });
 
   r.get("/buyers", async (c) => {
-    const rows = await c.get("deps").db`select id, name, nip, address_line1, address_line2, email from buyers where archived_at is null order by name`;
-    return c.json({ buyers: rows.map((b: any) => ({ id: b.id, name: b.name, nip: b.nip, addressLine1: b.address_line1, addressLine2: b.address_line2, email: b.email })) });
+    const rows = await c.get("deps").db`select * from buyers where archived_at is null order by name`;
+    return c.json({ buyers: rows.map(buyerApi) });
   });
 
   r.post("/buyers", async (c) => {
-    const p = party(obj(await c.req.json().catch(() => null)));
-    const [b] = await c.get("deps").db`insert into buyers (name, nip, address_line1, address_line2, email) values (${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${p.email}) returning id`;
-    return c.json({ id: b.id }, 201);
+    const p = buyerInput(obj(await c.req.json().catch(() => null)));
+    const [b] = await c.get("deps").db`insert into buyers (name, kind, country_code, tax_id, nip, language, address_line1, address_line2, email)
+      values (${p.name}, ${p.kind}, ${p.countryCode}, ${p.taxId}, ${p.nip}, ${p.language}, ${p.addressLine1}, ${p.addressLine2}, ${p.email}) returning *`;
+    return c.json(buyerApi(b), 201);
   });
 
   // Editing a buyer never touches issued invoices: they hold their own snapshot.
   r.put("/buyers/:id", async (c) => {
     const id = uuid(c.req.param("id"), "id");
-    const p = party(obj(await c.req.json().catch(() => null)));
-    const rows = await c.get("deps").db`update buyers set name = ${p.name}, nip = ${p.nip}, address_line1 = ${p.addressLine1}, address_line2 = ${p.addressLine2}, email = ${p.email}, updated_at = now() where id = ${id} returning id`;
+    const p = buyerInput(obj(await c.req.json().catch(() => null)));
+    const rows = await c.get("deps").db`update buyers set name = ${p.name}, kind = ${p.kind}, country_code = ${p.countryCode}, tax_id = ${p.taxId}, nip = ${p.nip}, language = ${p.language},
+      address_line1 = ${p.addressLine1}, address_line2 = ${p.addressLine2}, email = ${p.email}, updated_at = now() where id = ${id} returning id`;
     if (!rows.length) throw fail("not_found", "Buyer not found", 404);
     return c.json({ ok: true });
   });
@@ -182,7 +222,7 @@ export function invoiceRoutes() {
     const o = obj(await c.req.json().catch(() => null));
     const name = str(o, "name", { min: 1, max: 80 })!;
     const html = templateHtml(o);
-    return c.json(await createTemplate(c.get("deps").db, name, html, c.get("deps").pdf), 201);
+    return c.json(await createTemplate(c.get("deps").db, name, html, c.get("deps").pdf, templateLanguage(o)), 201);
   });
 
   r.put("/templates/:id", async (c) => {
@@ -196,7 +236,7 @@ export function invoiceRoutes() {
   // Live preview while editing: renders the posted source with sample data. Never stored.
   r.post("/templates/preview", async (c) => {
     const o = obj(await c.req.json().catch(() => null));
-    const res = await checkTemplate(templateHtml(o), c.get("deps").pdf);
+    const res = await checkTemplate(templateHtml(o), c.get("deps").pdf, templateLanguage(o));
     return c.json({ html: res.html, missing: res.missing });
   });
 
@@ -204,14 +244,16 @@ export function invoiceRoutes() {
     const deps = c.get("deps");
     if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
     const o = obj(await c.req.json().catch(() => null));
-    const res = await checkTemplate(templateHtml(o), deps.pdf);
+    const res = await checkTemplate(templateHtml(o), deps.pdf, templateLanguage(o));
     return new Response(await deps.pdf.render(res.html), { headers: { "content-type": "application/pdf", "content-disposition": 'inline; filename="wzor.pdf"', "cache-control": "no-store" } });
   });
 
   r.post("/invoices/:id/issue", async (c) => {
     const deps = c.get("deps");
     const id = uuid(c.req.param("id"), "id");
-    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true" });
+    const o = await c.req.json().catch(() => ({}));
+    const fxManual = o && typeof o === "object" && o.fx ? manualFx(o.fx) : undefined;
+    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, manualFx: fxManual });
     return c.json({ ...res, invoice: await invoiceDetail(deps.db, id) });
   });
 
@@ -222,9 +264,9 @@ export function invoiceRoutes() {
     let res;
     if (o.newTransaction) {
       const n = obj(o.newTransaction);
-      res = await addPayment(deps.db, id, { newTransaction: { amountMinor: amount(n), occurredAt: instant(n, "occurredAt")!, description: str(n, "description", { max: 500, optional: true }) ?? "" } });
+      res = await addPayment(deps.db, id, { newTransaction: { amountMinor: amount(n), occurredAt: instant(n, "occurredAt")!, description: str(n, "description", { max: 500, optional: true }) ?? "" }, settledMinor: settled(o) });
     } else {
-      res = await addPayment(deps.db, id, { transactionId: uuid(o.transactionId, "transactionId"), amountMinor: o.amountMinor === undefined ? undefined : amount(o) });
+      res = await addPayment(deps.db, id, { transactionId: uuid(o.transactionId, "transactionId"), amountMinor: o.amountMinor === undefined ? undefined : amount(o), settledMinor: settled(o) });
     }
     return c.json(res, 201);
   });

@@ -64,7 +64,7 @@ describe("saving templates", () => {
   });
 
   test("a template that drops required fields is refused and names them", async () => {
-    const html = BUILTIN_TEMPLATE.replace(/NIP: \{\{nip\}\}/g, "").replace("{{{tables.rates}}}", "");
+    const html = BUILTIN_TEMPLATE.replace(/\{\{taxIdLabel\}\}: \{\{taxId\}\}/g, "").replace("{{{tables.rates}}}", "");
     const r = await c.post(T, { name: "Bez NIP", html });
     expect(r.status).toBe(400);
     expect(r.body.error.details.missing).toEqual(expect.arrayContaining(["NIP sprzedawcy", "NIP nabywcy", "VAT dla stawki 23%"]));
@@ -72,7 +72,7 @@ describe("saving templates", () => {
 
   test("a required value hidden in a comment, the head or a script does not count", async () => {
     const hidden = "<!-- {{seller.nip}} --><script>{{buyer.nip}}</script>";
-    const html = BUILTIN_TEMPLATE.replace(/NIP: \{\{nip\}\}/g, "").replace("</head>", `<meta name="x" content="{{seller.nip}}"></head>`).replace("<body>", `<body>${hidden}`);
+    const html = BUILTIN_TEMPLATE.replace(/\{\{taxIdLabel\}\}: \{\{taxId\}\}/g, "").replace("</head>", `<meta name="x" content="{{seller.nip}}"></head>`).replace("<body>", `<body>${hidden}`);
     const r = await c.post(T, { name: "Ukryty NIP", html });
     expect(r.status).toBe(400);
     expect(r.body.error.details.missing).toEqual(expect.arrayContaining(["NIP sprzedawcy", "NIP nabywcy"]));
@@ -86,7 +86,7 @@ describe("saving templates", () => {
   });
 
   test("a required field inside an attribute that contains > does not count", async () => {
-    const html = BUILTIN_TEMPLATE.replace(/NIP: \{\{nip\}\}/g, "").replace("<body>", '<body><div title="> {{seller.nip}} {{buyer.nip}}">x</div>');
+    const html = BUILTIN_TEMPLATE.replace(/\{\{taxIdLabel\}\}: \{\{taxId\}\}/g, "").replace("<body>", '<body><div title="> {{seller.nip}} {{buyer.nip}}">x</div>');
     const r = await c.post(T, { name: "Atrybut", html });
     expect(r.status).toBe(400);
     expect(r.body.error.details.missing).toEqual(expect.arrayContaining(["NIP sprzedawcy", "NIP nabywcy"]));
@@ -122,7 +122,7 @@ describe("saving templates", () => {
     for (const n of ["Równoległy A", "Równoległy B", "Równoległy C"]) ids.push((await c.post(T, { name: n, html: custom(n) })).body.id);
     const rs = await Promise.all([...ids, ...ids].map((id) => c.post(`${T}/${id}/default`)));
     expect(rs.map((r) => r.status)).toEqual(Array(6).fill(200));
-    expect((await c.get(T)).body.templates.filter((t: any) => t.isDefault).length).toBe(1);
+    expect((await c.get(T)).body.templates.filter((t: any) => t.isDefault && t.language === "pl").length).toBe(1);
     await c.post(`${T}/builtin/default`);
   });
 
