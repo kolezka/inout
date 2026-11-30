@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-// Full KSeF TEST round trip with synthetic data. Usage: bun integrations/ksef/test-roundtrip.ts [--lab /tmp/ksef-lab]
+// Full KSeF TEST round trip with synthetic data. Usage: bun integrations/ksef/test-roundtrip.ts [--lab /tmp/ksef-lab] [--foreign]
+// --foreign sends a USD invoice for a service to a US company (rate np I, buyer KodKraju + NrID, reverse charge).
 // Secrets (private key, tokens, session AES key) stay in memory or under the lab dir; evidence has none.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { validateFa3, validateWithXsd, UPO_XSD } from "./validate.ts";
 
 const labIdx = process.argv.indexOf("--lab");
 const LAB = labIdx > 0 ? process.argv[labIdx + 1]! : "/tmp/ksef-lab";
+const FOREIGN = process.argv.includes("--foreign");
 if (!LAB.startsWith("/tmp/")) throw new Error("lab dir must be under /tmp (keeps keys out of the repo)");
 mkdirSync(join(LAB, "secret"), { recursive: true, mode: 0o700 });
 mkdirSync(join(LAB, "out"), { recursive: true });
@@ -48,17 +50,31 @@ try {
 
   const today = new Date().toISOString().slice(0, 10);
   const invoiceNumber = `SYN/${today}/${Date.now().toString(36).toUpperCase()}`;
-  const xml = buildFa3Xml({
-    seller: { nip: sellerNip, name: "Syntetyczny Sprzedawca Testowy sp. z o.o.", address: { countryCode: "PL", line1: "ul. Fikcyjna 1", line2: "00-001 Warszawa" } },
-    buyer: { nip: buyerNip, name: "Syntetyczny Nabywca Testowy S.A.", address: { countryCode: "PL", line1: "ul. Wymyslona 2", line2: "00-002 Warszawa" } },
-    invoiceNumber,
-    issueDate: today,
-    currency: "PLN",
-    systemInfo: "inout-ksef-lab",
-    lines: [{ name: "Usluga testowa (dane syntetyczne)", unit: "szt.", quantity: "2", unitNetPrice: "100.00", netAmount: "200.00", vatRate: "23" }],
-    totals: [{ vatRate: "23", net: "200.00", vat: "46.00" }],
-    grossTotal: "246.00",
-  });
+  const seller = { nip: sellerNip, name: "Syntetyczny Sprzedawca Testowy sp. z o.o.", address: { countryCode: "PL", line1: "ul. Fikcyjna 1", line2: "00-001 Warszawa" } };
+  const xml = FOREIGN
+    ? buildFa3Xml({
+        seller,
+        buyer: { id: { countryCode: "US", id: "12-3456789" }, name: "Synthetic Test Buyer Inc.", address: { countryCode: "US", line1: "100 Example Street", line2: "San Francisco, CA 94105" } },
+        invoiceNumber,
+        issueDate: today,
+        currency: "USD",
+        reverseCharge: true,
+        systemInfo: "inout-ksef-lab",
+        lines: [{ name: "Software development services (synthetic data)", unit: "h", quantity: "2", unitNetPrice: "100.00", netAmount: "200.00", vatRate: "np I" }],
+        totals: [{ vatRate: "np I", net: "200.00" }],
+        grossTotal: "200.00",
+      })
+    : buildFa3Xml({
+        seller,
+        buyer: { nip: buyerNip, name: "Syntetyczny Nabywca Testowy S.A.", address: { countryCode: "PL", line1: "ul. Wymyslona 2", line2: "00-002 Warszawa" } },
+        invoiceNumber,
+        issueDate: today,
+        currency: "PLN",
+        systemInfo: "inout-ksef-lab",
+        lines: [{ name: "Usluga testowa (dane syntetyczne)", unit: "szt.", quantity: "2", unitNetPrice: "100.00", netAmount: "200.00", vatRate: "23" }],
+        totals: [{ vatRate: "23", net: "200.00", vat: "46.00" }],
+        grossTotal: "246.00",
+      });
   writeFileSync(join(LAB, "out", "invoice.xml"), xml);
   const v = await validateFa3(xml);
   log("3b.fa3Validated", { valid: v.valid, method: v.method, errors: v.errors });
@@ -111,7 +127,7 @@ try {
     environment: "test",
     baseUrl: client.baseUrl,
     finishedAt: new Date().toISOString(),
-    syntheticData: { sellerNip, buyerNip, invoiceNumber, net: "200.00", vat: "46.00", gross: "246.00" },
+    syntheticData: FOREIGN ? { sellerNip, buyer: "US 12-3456789", currency: "USD", rate: "np I", invoiceNumber, net: "200.00", gross: "200.00" } : { sellerNip, buyerNip, invoiceNumber, net: "200.00", vat: "46.00", gross: "246.00" },
     authReferenceNumber: auth.referenceNumber,
     authMethod: (authStatus.authenticationMethodInfo as any)?.code,
     sessionReferenceNumber: session.referenceNumber,

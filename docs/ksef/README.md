@@ -116,9 +116,13 @@ fallback is not XSD validation.
 
 ## Known limitations
 
-- `buildFa3Xml` covers domestic PLN VAT invoices and their corrections (KOR: lines before with `StanPrzed`, lines
-  after, per-rate differences, reference to the original's KSeF number). No advances, margin, reverse charge, split
-  payment flag (Adnotacje are fixed to "no"), foreign buyers, or other currencies.
+- `buildFa3Xml` covers VAT invoices and their corrections (KOR: lines before with `StanPrzed`, lines after,
+  per-rate differences, reference to the original's KSeF number). Buyers: Polish NIP, EU VAT number
+  (`KodUE`+`NrVatUE`), foreign id (`KodKraju`+`NrID`) or `BrakID`. Currencies PLN and USD; a non-PLN invoice may
+  only carry rates without VAT (`np I` / `np II`, P_13_8 / P_13_9), so no `KursWalutyZ` or P_14_xW is emitted.
+  `P_18` (reverse charge) is 1 when the invoice has `np II` lines, and for `np I` while
+  `REVERSE_CHARGE_FOR_NP_I` in `apps/api/src/modules/invoices/document.ts` is true (to confirm with the
+  accountant). No advances, margin, split payment, or export of goods. See `docs/design/foreign-invoices.md`.
 - A correction is sent only after the original is accepted by KSeF (`409 ksef_original_not_accepted`), because the
   KOR must carry the original's KSeF number. Verified on TEST 2026-11-28: TEST-KOR accepted with status 200 and UPO.
 - The TEST UPO does not validate against the published `upo-v4-3.xsd`: `NazwaPodmiotuPrzyjmujacego` is
@@ -134,5 +138,5 @@ fallback is not XSD validation.
 
 ## Round trip CLI
 
-`bun integrations/ksef/test-roundtrip.ts [--lab /tmp/ksef-lab]` runs steps 1 to 7 on TEST with synthetic NIPs and
+`bun integrations/ksef/test-roundtrip.ts [--lab /tmp/ksef-lab] [--foreign]` runs steps 1 to 7 on TEST with synthetic NIPs and
 writes `<lab>/evidence.json` (no secrets). Private key and cert go to `<lab>/secret/`; the lab dir must be under `/tmp`.
