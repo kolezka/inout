@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { get, post, del, money, parseMoney, localNow, warsawToIso, currentMonth, errorText } from "../../lib/api.ts";
+  import { get, post, del, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
+  import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
   let { id, correcting = false, go }: { id: string; correcting?: boolean; go: (hash: string) => void } = $props();
@@ -9,7 +10,13 @@
   let ksef = $state<any>(null);
   let error = $state("");
   let busy = $state(false);
-  let pay = $state<null | { mode: "new" | "link"; amount: string; when: string; txId: string; candidates: any[] }>(null);
+  let pay = $state<null | { mode: "new" | "link"; amount: string; settled: string; when: string; txId: string; candidates: any[] }>(null);
+  // Shown when NBP could not be reached at issue time: the owner types the rate from the NBP table.
+  let fxForm = $state<null | { message: string; rate: string; tableNo: string; date: string }>(null);
+  const cur = $derived(inv?.currency ?? "PLN");
+  const foreign = $derived(cur !== "PLN");
+  // Invoice amounts in the invoice currency; ledger amounts (transactions) stay in PLN via pln().
+  const money = (m: number | null | undefined) => pln(m, cur);
 
   async function load() {
     error = "";
@@ -38,7 +45,29 @@
     }
   }
 
-  const issue = () => act(() => post(`/invoicing/invoices/${id}/issue`));
+  async function issue() {
+    busy = true;
+    error = "";
+    try {
+      await post(`/invoicing/invoices/${id}/issue`, {});
+      fxForm = null;
+      await load();
+    } catch (e) {
+      if (e instanceof ApiFailure && e.code === "fx_unavailable") fxForm = { message: e.message, rate: "", tableNo: "", date: "" };
+      else error = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
+  function issueManualFx(e: Event) {
+    e.preventDefault();
+    if (!fxForm) return;
+    const fx = { rate: fxForm.rate.trim().replace(",", "."), tableNo: fxForm.tableNo.trim(), date: fxForm.date };
+    act(async () => {
+      await post(`/invoicing/invoices/${id}/issue`, { fx });
+      fxForm = null;
+    });
+  }
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
   async function removePayment(pid: string) {
     const ok = await ask({ title: "Odłączyć płatność?", body: "Wpływ zostaje we wpisach, a kwota wraca do należności tej faktury.", ok: "Odłącz", danger: true });
@@ -58,7 +87,9 @@
         return;
       }
     }
-    pay = { mode, amount: (remaining / 100).toFixed(2).replace(".", ","), when: localNow(), txId: "", candidates };
+    const asText = (m: number) => (m / 100).toFixed(2).replace(".", ",");
+    // For a foreign invoice the PLN amount is what arrived on the account; the owner types it.
+    pay = { mode, amount: foreign ? "" : asText(remaining), settled: foreign ? asText(remaining) : "", when: localNow(), txId: "", candidates };
   }
 
   function submitPay(e: Event) {
@@ -70,9 +101,15 @@
       error = "Podaj kwotę, np. 12,34.";
       return;
     }
+    const settledMinor = foreign ? parseMoney(p.settled) : null;
+    if (foreign && (settledMinor == null || settledMinor <= 0)) {
+      error = `Podaj kwotę w ${cur}, np. 12,34.`;
+      return;
+    }
+    const extra = foreign ? { settledMinor } : {};
     act(async () => {
-      if (p.mode === "new") await post(`/invoicing/invoices/${id}/payments`, { newTransaction: { amountMinor, occurredAt: warsawToIso(p.when), description: `Płatność ${inv.number}` } });
-      else await post(`/invoicing/invoices/${id}/payments`, { transactionId: p.txId, amountMinor });
+      if (p.mode === "new") await post(`/invoicing/invoices/${id}/payments`, { newTransaction: { amountMinor, occurredAt: warsawToIso(p.when), description: `Płatność ${inv.number}` }, ...extra });
+      else await post(`/invoicing/invoices/${id}/payments`, { transactionId: p.txId, amountMinor, ...extra });
       pay = null;
     });
   }
@@ -180,6 +217,23 @@
         {/if}
       </div>
 
+      {#if fxForm}
+        <form class="card" onsubmit={issueManualFx} style="margin-bottom:16px" data-testid="fx-form">
+          <h2 class="card-h">Kurs NBP</h2>
+          <div class="card-b">
+            <p class="error" role="alert">{fxForm.message}</p>
+            <div class="field"><label for="fxr">Kurs {cur}/PLN</label><input id="fxr" inputmode="decimal" placeholder="3,9876" bind:value={fxForm.rate} required data-testid="fx-rate" /></div>
+            <div class="field"><label for="fxt">Numer tabeli</label><input id="fxt" placeholder="231/A/NBP/2026" bind:value={fxForm.tableNo} required data-testid="fx-table" /></div>
+            <div class="field"><label for="fxd">Data tabeli</label><input id="fxd" type="date" bind:value={fxForm.date} required data-testid="fx-date" /></div>
+            <p class="footnote sec">Kurs średni NBP z ostatniego dnia roboczego przed datą sprzedaży.</p>
+            <div class="actions">
+              <button class="btn" type="submit" disabled={busy} data-testid="fx-issue">Wystaw z tym kursem</button>
+              <button class="btn secondary" type="button" onclick={() => (fxForm = null)}>Anuluj</button>
+            </div>
+          </div>
+        </form>
+      {/if}
+
       {#if pay}
         <form class="card" onsubmit={submitPay} style="margin-bottom:16px" data-testid="pay-form">
           <h2 class="card-h">{pay.mode === "new" ? "Dodaj płatność" : "Powiąż istniejący wpływ"}</h2>
@@ -189,14 +243,15 @@
                 <label for="tx">Wpływ</label>
                 <select id="tx" bind:value={pay.txId} required data-testid="pay-tx">
                   <option value="">Wybierz…</option>
-                  {#each pay.candidates as t}<option value={t.id}>{t.description || "Wpływ"} · {money(t.amountMinor - (t.allocatedMinor ?? 0))} wolne</option>{/each}
+                  {#each pay.candidates as t}<option value={t.id}>{t.description || "Wpływ"} · {pln(t.amountMinor - (t.allocatedMinor ?? 0))} wolne</option>{/each}
                 </select>
                 {#if !pay.candidates.length}<p class="footnote sec" style="margin-top:4px">Brak wolnych wpływów w tym i w miesiącu wystawienia.</p>{/if}
               </div>
             {:else}
               <div class="field"><label for="pw">Kiedy wpłynęło</label><input id="pw" type="datetime-local" bind:value={pay.when} /></div>
             {/if}
-            <div class="field"><label for="pa">Kwota</label><input id="pa" inputmode="decimal" bind:value={pay.amount} data-testid="pay-amount" /></div>
+            <div class="field"><label for="pa">{foreign ? "Kwota w PLN" : "Kwota"}</label><input id="pa" inputmode="decimal" bind:value={pay.amount} data-testid="pay-amount" /></div>
+            {#if foreign}<div class="field"><label for="ps">Kwota w {cur}</label><input id="ps" inputmode="decimal" bind:value={pay.settled} data-testid="pay-settled" /></div>{/if}
             <p class="footnote sec">{pay.mode === "new" ? `Utworzy wpływ „Płatność ${inv.number}”. Częściowa kwota zostawi resztę jako należność.` : "Powiązanie nie zwiększa przychodów drugi raz."}</p>
             <div class="actions">
               <button class="btn" type="submit" disabled={busy} data-testid="pay-save">Zapisz płatność</button>
@@ -210,10 +265,12 @@
         <section class="card" style="margin-top:0">
           <h2 class="card-h">Dane faktury</h2>
           <dl class="desc" style="border:0;border-radius:0">
-            <div><dt>Nabywca</dt><dd>{inv.buyerName}{#if inv.buyerSnapshot?.nip}<span class="footnote sec" style="display:block">NIP {inv.buyerSnapshot.nip}</span>{/if}</dd></div>
-            <div><dt>Pozycje</dt><dd>{#each inv.lines as l}<span style="display:block">{l.name || "Bez nazwy"} · {l.quantity} {l.unit} × {l.unitNetPrice} zł · VAT {l.vatRate === "zw" ? "zw." : `${l.vatRate}%`}</span>{/each}</dd></div>
+            <div><dt>Nabywca</dt><dd>{inv.buyerName}{#if inv.buyerSnapshot?.nip}<span class="footnote sec" style="display:block">NIP {inv.buyerSnapshot.nip}</span>{:else if inv.buyerSnapshot?.taxId}<span class="footnote sec" style="display:block">{inv.buyerSnapshot.kind === "eu" ? "VAT UE" : `ID (${inv.buyerSnapshot.countryCode})`} {displayTaxId(inv.buyerSnapshot)}</span>{/if}</dd></div>
+            <div><dt>Pozycje</dt><dd>{#each inv.lines as l}<span style="display:block">{l.name || "Bez nazwy"} · {l.quantity} {l.unit} × {l.unitNetPrice} {cur === "PLN" ? "zł" : cur} · VAT {l.vatRate === "zw" ? "zw." : l.vatRate.startsWith("np") ? l.vatRate : `${l.vatRate}%`}</span>{/each}</dd></div>
             <div><dt>Netto / VAT</dt><dd class="num">{money(inv.totals?.netMinor)} / {money(inv.totals?.vatMinor)}</dd></div>
             <div><dt>Brutto</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
+            {#if foreign || inv.language === "en"}<div><dt>Waluta / język</dt><dd>{cur} · {inv.language === "en" ? "angielski" : "polski"}</dd></div>{/if}
+            {#if inv.fx}<div><dt>Kurs NBP</dt><dd class="num" data-testid="invoice-fx">{inv.fx.rate} PLN · tabela {inv.fx.tableNo} z {inv.fx.date}</dd></div>{/if}
             <div><dt>Wystawiona</dt><dd class="num">{inv.issueDate}</dd></div>
             <div><dt>Termin płatności</dt><dd class="num">{inv.dueDate}</dd></div>
           </dl>
@@ -226,7 +283,7 @@
               <div data-testid="payments">
                 {#each inv.payments as p}
                   <div class="row">
-                    <span class="grow num">{money(p.amountMinor)}{#if p.occurredAt}<span class="footnote sec" style="display:block">{shortDate(p.occurredAt.slice(0, 10))}</span>{/if}</span>
+                    <span class="grow num">{#if foreign}{money(p.settledMinor)} · {pln(p.amountMinor)}{:else}{money(p.amountMinor)}{/if}{#if p.occurredAt}<span class="footnote sec" style="display:block">{shortDate(p.occurredAt.slice(0, 10))}</span>{/if}</span>
                     <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removePayment(p.id)}>Odłącz</button>
                   </div>
                 {:else}

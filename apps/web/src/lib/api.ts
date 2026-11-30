@@ -33,10 +33,23 @@ export const put = <T = any>(p: string, b: unknown) => api<T>("PUT", p, b);
 export const del = <T = any>(p: string) => api<T>("DELETE", p);
 
 const fmt = new Intl.NumberFormat("pl-PL", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-/** Display only. Amounts are always integers in grosze; this never feeds back into arithmetic. */
-export function money(minor: number | null | undefined): string {
+/** Display only. Amounts are always integers in minor units; this never feeds back into arithmetic. */
+export function money(minor: number | null | undefined, currency = "PLN"): string {
   if (minor == null) return "—";
-  return `${fmt.format(minor / 100)} zł`;
+  return `${fmt.format(minor / 100)} ${currency === "PLN" ? "zł" : currency}`;
+}
+
+/** Per-currency totals, one amount per currency and never summed across currencies: "12 400,00 zł · 3 000,00 USD". */
+export function moneyByCurrency(rows: { currency: string; remainingMinor: number }[] | null | undefined): string {
+  const shown = (rows ?? []).filter((r) => r.remainingMinor !== 0);
+  return shown.length ? shown.map((r) => money(r.remainingMinor, r.currency)).join(" · ") : money(0);
+}
+
+/** Sums remainingMinor per currency, PLN first. */
+export function sumByCurrency(items: { currency?: string; remainingMinor?: number | null }[]): { currency: string; remainingMinor: number }[] {
+  const m = new Map<string, number>();
+  for (const i of items) m.set(i.currency ?? "PLN", (m.get(i.currency ?? "PLN") ?? 0) + (i.remainingMinor ?? 0));
+  return [...m].map(([currency, remainingMinor]) => ({ currency, remainingMinor })).sort((a, b) => (a.currency === "PLN" ? -1 : b.currency === "PLN" ? 1 : a.currency.localeCompare(b.currency)));
 }
 
 /** Parses "12,34" / "12.34" / "1 234,5" into grosze. Rejects more than 2 decimals. */
@@ -102,5 +115,6 @@ const MESSAGES: Record<string, string> = {
   over_allocation: "Kwota przekracza pozostałą należność lub wolną część płatności.",
   invoice_frozen: "Wystawionej faktury nie można zmienić. Użyj korekty.",
   seller_not_configured: "Uzupełnij dane sprzedawcy w Ustawieniach.",
+  fx_unavailable: "Nie udało się pobrać kursu NBP. Wpisz kurs ręcznie i spróbuj ponownie.",
   ksef_original_not_accepted: "Najpierw wyślij do KSeF fakturę korygowaną i poczekaj na jej przyjęcie.",
 };

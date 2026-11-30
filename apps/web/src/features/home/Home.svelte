@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, money, errorText } from "../../lib/api.ts";
+  import { get, money, moneyByCurrency, errorText } from "../../lib/api.ts";
   import { tileFor } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
   import MonthPicker from "../../lib/MonthPicker.svelte";
@@ -104,10 +104,10 @@
             <div class="v num" data-testid="net" class:pos={summary.netCashFlowMinor > 0} class:neg-red={summary.netCashFlowMinor < 0}>{summary.netCashFlowMinor > 0 ? "+" : ""}{money(summary.netCashFlowMinor)}</div>
             <div class="f">{summary.count} {summary.count === 1 ? "wpis" : "wpisów"} · strefa Europe/Warsaw</div>
           </div>
-          {#if summary.openReceivables?.count > 0}
+          {#if summary.openReceivables?.count > 0 || summary.openReceivables?.byCurrency?.some((r: any) => r.count > 0)}
             <button class="stat" data-testid="receivables" onclick={() => go("invoices?f=open")}>
               <span class="l" style="display:block">Należności z faktur</span>
-              <span class="v num" style="display:block">{money(summary.openReceivables.remainingMinor)}</span>
+              <span class="v num" style="display:block">{moneyByCurrency(summary.openReceivables.byCurrency ?? [{ currency: "PLN", remainingMinor: summary.openReceivables.remainingMinor }])}</span>
               <span class="f" style="display:block">Nie liczą się jako wpływ, dopóki nie wpłyną · <span class="link">Faktury ›</span></span>
             </button>
           {/if}

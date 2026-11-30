@@ -7,7 +7,8 @@
   let error = $state("");
   let busy = $state(false);
   // Editor state; undefined = list view.
-  let editing = $state<{ id: string | null; name: string; html: string; builtin: boolean; version: number } | undefined>(undefined);
+  let editing = $state<{ id: string | null; name: string; html: string; builtin: boolean; version: number; language: string } | undefined>(undefined);
+  const LANG: Record<string, string> = { pl: "polski", en: "angielski" };
   let previewHtml = $state("");
   let missing = $state<string[]>([]);
   let syntax = $state("");
@@ -29,19 +30,20 @@
     saved = "";
     const full = await get(`/invoicing/templates/${t.id}`);
     editing = copy
-      ? { id: null, name: `${full.builtin ? "Mój szablon" : full.name} (kopia)`, html: full.html, builtin: false, version: 0 }
-      : { id: full.id, name: full.name, html: full.html, builtin: full.builtin, version: full.version };
+      ? { id: null, name: `${full.builtin ? "Mój szablon" : full.name} (kopia)`, html: full.html, builtin: false, version: 0, language: full.language ?? "pl" }
+      : { id: full.id, name: full.name, html: full.html, builtin: full.builtin, version: full.version, language: full.language ?? "pl" };
   }
 
   // Live preview: debounce the source and ask the server to render it with sample data.
   let timer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const src = editing?.html;
+    const language = editing?.language ?? "pl";
     if (src === undefined) return;
     clearTimeout(timer);
     timer = setTimeout(async () => {
       try {
-        const r = await post("/invoicing/templates/preview", { html: src });
+        const r = await post("/invoicing/templates/preview", { html: src, language });
         previewHtml = r.html;
         missing = r.missing;
         syntax = "";
@@ -58,8 +60,8 @@
     saved = "";
     try {
       const body = { name: editing.name, html: editing.html };
-      const r = editing.id ? await put(`/invoicing/templates/${editing.id}`, body) : await post("/invoicing/templates", body);
-      editing = { id: r.id, name: r.name, html: r.html, builtin: false, version: r.version };
+      const r = editing.id ? await put(`/invoicing/templates/${editing.id}`, body) : await post("/invoicing/templates", { ...body, language: editing.language });
+      editing = { id: r.id, name: r.name, html: r.html, builtin: false, version: r.version, language: r.language ?? editing.language };
       saved = `Zapisano wersję ${r.version}.`;
       await load();
     } catch (e) {
@@ -83,7 +85,7 @@
   async function previewPdf() {
     if (!editing) return;
     try {
-      const res = await fetch("/api/v1/invoicing/templates/preview.pdf", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ html: editing.html }) });
+      const res = await fetch("/api/v1/invoicing/templates/preview.pdf", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ html: editing.html, language: editing.language }) });
       if (!res.ok) throw new Error((await res.json().catch(() => null))?.error?.message ?? `HTTP ${res.status}`);
       window.open(URL.createObjectURL(await res.blob()), "_blank", "noopener");
     } catch (e) {
@@ -111,8 +113,16 @@
     <h1 class="large-title">Szablon faktury</h1>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#if saved}<p class="notice" role="status">{saved}</p>{/if}
-    {#if editing.builtin}<p class="notice">Szablonu wbudowanego nie można zmienić. <button class="textbtn" onclick={() => open({ id: "builtin" }, true)}>Utwórz kopię</button></p>{/if}
+    {#if editing.builtin}<p class="notice">Szablonu wbudowanego nie można zmienić. <button class="textbtn" onclick={() => open({ id: editing!.id }, true)}>Utwórz kopię</button></p>{/if}
     <div class="field" style="margin-top:16px"><label for="tn">Nazwa</label><input id="tn" maxlength="80" bind:value={editing.name} disabled={editing.builtin} data-testid="template-name" /></div>
+    <div class="field">
+      <label for="tl">Język</label>
+      <select id="tl" bind:value={editing.language} disabled={editing.builtin || !!editing.id} data-testid="template-language">
+        <option value="pl">polski</option>
+        <option value="en">angielski</option>
+      </select>
+      {#if !editing.builtin && !editing.id}<p class="footnote sec" style="margin-top:4px">Języka nie można zmienić po zapisaniu. Szablon jest używany dla faktur w tym języku.</p>{/if}
+    </div>
     <div class="tpl-split">
       <div>
         <label for="tsrc" class="footnote sec">HTML i CSS. Wartości wstawiasz jako {"{{pole}}"}, pętle jako {"{{#lines}}…{{/lines}}"}. Skrypty i zewnętrzne pliki nie działają; obrazy i czcionki tylko jako data: URI.</label>
@@ -145,7 +155,7 @@
           <div class="row">
             <span class="grow">
               <span class="ellip" style="display:block">{t.name}</span>
-              <span class="footnote sec">{t.builtin ? "wbudowany, tylko do odczytu" : `wersja ${t.version}`}</span>
+              <span class="footnote sec" data-testid="template-language-label">{LANG[t.language] ?? "polski"} · {t.builtin ? "wbudowany, tylko do odczytu" : `wersja ${t.version}`}</span>
             </span>
             {#if t.isDefault}<span class="badge b-green">Domyślny</span>{:else}<button class="textbtn" disabled={busy} onclick={() => makeDefault(t)}>Ustaw jako domyślny</button>{/if}
             <button class="textbtn" onclick={() => open(t)} data-testid="edit-template">{t.builtin ? "Pokaż" : "Edytuj"}</button>
@@ -153,7 +163,7 @@
           </div>
         {/each}
       </div>
-      <div class="group-f">Domyślny szablon jest używany przy wystawianiu. Wystawiona faktura zachowuje wygląd z dnia wystawienia, nawet gdy szablon się zmieni.</div>
+      <div class="group-f">Każdy język ma własny domyślny szablon, używany przy wystawianiu faktur w tym języku. Wystawiona faktura zachowuje wygląd z dnia wystawienia, nawet gdy szablon się zmieni.</div>
     </section>
   </div>
 {/if}
