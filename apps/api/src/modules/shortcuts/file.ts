@@ -100,7 +100,7 @@ export function buildShortcut(origin: string): Plist {
   return {
     WFWorkflowMinimumClientVersion: 900,
     WFWorkflowMinimumClientVersionString: "900",
-    WFWorkflowClientVersion: "2607.0.2",
+    WFWorkflowClientVersion: "4528.0.4.3",
     WFWorkflowHasShortcutInputVariables: true,
     WFWorkflowIcon: { WFWorkflowIconStartColor: 4282601983, WFWorkflowIconGlyphNumber: 59511 },
     WFWorkflowTypes: [],
@@ -113,5 +113,15 @@ export function buildShortcut(origin: string): Plist {
       { ActionIndex: 1, Category: "Parameter", ParameterKey: "WFTextActionText", DefaultValue: "dev_WKLEJ_TOKEN", Text: "Token urządzenia z InOut (Ustawienia → Skróty iOS)" },
     ],
     WFWorkflowActions: actions,
+    // iOS 27+ keeps automations inside the shortcut: importing adds "when I tap a payment card", switched off.
+    // Older iOS ignores this and the owner adds the Wallet automation by hand. The merchant types are the
+    // ones CashJot ships (every category except Transport, so transit gantry taps do not fire).
+    WFWorkflowTriggers: [
+      {
+        WFTriggerIdentifier: "WFWalletTransactionTrigger",
+        WFTriggerUUID: "6E7A3B1C-0D5F-4C1E-9A11-3C2B7F00A010",
+        WFTriggerSerializedParameters: { WFWalletMerchantTypes: [1, 2, 3, 4, 5, 6].map((merchantType) => ({ merchantType })) },
+      },
+    ],
   };
 }

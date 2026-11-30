@@ -194,6 +194,7 @@ describe("shortcut file download", () => {
     expect(body).toContain(`<string>${ctx.config.publicOrigin}</string>`);
     expect(body).toContain("/api/v1/shortcuts/transactions");
     expect(body).toContain("WFWorkflowImportQuestions");
+    expect(body).toContain("WFWalletTransactionTrigger");
     expect(body).not.toMatch(/dev_[A-Za-z0-9_-]{20,}/);
   });
 

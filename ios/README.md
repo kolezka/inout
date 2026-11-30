@@ -14,7 +14,9 @@ In InOut: **Ustawienia → Skróty iOS → Dodaj urządzenie**. Copy the `dev_�
 shortcuts sign --mode anyone --input InOut.shortcut --output InOut-signed.shortcut
 ```
 
-AirDrop `InOut-signed.shortcut` to the iPhone and tap **Dodaj skrót**. The import asks for the `dev_…` token. To get a link for other devices, share the imported shortcut via iCloud and set `IOS_SHORTCUT_URL` (section 5).
+AirDrop `InOut-signed.shortcut` to the iPhone and tap **Dodaj skrót**. The import asks for the host and the `dev_…` token.
+
+On iOS 27 and later the file also carries the Wallet automation ("when I tap a payment card", every category except Transport). iOS adds it switched off: **Skróty → Automatyzacja**, turn it on. On iOS 26 and earlier add it by hand (section 2, step 2). To get a link for other devices, share the imported shortcut via iCloud and set `IOS_SHORTCUT_URL` (section 5).
 
 The shortcut sends the Wallet **Amount** as text (for example `23,50 zł`); the server parses it. Without an `eventId` the server builds one from amount, merchant, card and the second of the payment, so a retry is one entry and two identical purchases in the same second would merge into one.
 
