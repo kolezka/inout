@@ -26,9 +26,9 @@ export class Page {
       }
     });
   }
-  send(method: string, params: Record<string, unknown> = {}): Promise<any> {
+  send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<any> {
     const id = ++this.id;
-    this.ws.send(JSON.stringify({ id, method, params }));
+    this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     return new Promise((res, rej) => this.pending.set(id, { res, rej }));
   }
   async eval<T = any>(expr: string): Promise<T> {

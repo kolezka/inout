@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { loggedIn, setup, type Client, type TestCtx } from "../helpers.ts";
+import { Client, loggedIn, setup, type TestCtx } from "../helpers.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { BUILTIN_TEMPLATE } from "../../apps/api/src/modules/invoices/document.ts";
 import { chromiumPdf, type PdfRenderer } from "../../apps/api/src/modules/invoices/pdf.ts";
@@ -138,6 +138,20 @@ describe("saving templates", () => {
     const t = (await c.get(T)).body.templates.find((x: any) => x.name === "Firmowy");
     expect((await c.put(`${T}/${t.id}`, { name: "Firmowy", html: custom("WERSJA-1") })).body.version).toBe(1);
     expect((await c.put(`${T}/${t.id}`, { name: "Firmowy", html: custom("WERSJA-2") })).body.version).toBe(2);
+  });
+
+  test("the editor's preview frame gets the sample as its own document, with the CSP that allows inline styles", async () => {
+    const r = await c.post(`${T}/preview`, { html: custom("RAMKA") });
+    expect(r.status).toBe(200);
+    const frame = await c.get(`${T}/preview/${r.body.frameToken}`);
+    expect(frame.status).toBe(200);
+    expect(frame.headers.get("content-type")).toContain("text/html");
+    // A srcdoc frame inherited the app's `style-src 'self'` and lost the template's <style>.
+    expect(frame.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'");
+    expect(frame.body).toContain("RAMKA");
+    expect(frame.body).toContain("Nabywca Testowy sp. z o.o.");
+    expect((await c.get(`${T}/preview/${r.body.frameToken}`)).status).toBe(404);
+    expect((await new Client(ctx).get(`${T}/preview/${(await c.post(`${T}/preview`, { html: custom("X") })).body.frameToken}`)).status).toBe(401);
   });
 
   test("preview renders sample data and reports missing fields without saving", async () => {

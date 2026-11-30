@@ -9,7 +9,7 @@
   // Editor state; undefined = list view.
   let editing = $state<{ id: string | null; name: string; html: string; builtin: boolean; version: number; language: string } | undefined>(undefined);
   const LANG: Record<string, string> = { pl: "polski", en: "angielski" };
-  let previewHtml = $state("");
+  let previewToken = $state("");
   let missing = $state<string[]>([]);
   let syntax = $state("");
   let saved = $state("");
@@ -44,9 +44,11 @@
     timer = setTimeout(async () => {
       try {
         const r = await post("/invoicing/templates/preview", { html: src, language });
-        previewHtml = r.html;
         missing = r.missing;
         syntax = "";
+        // The frame loads the rendered sample from the server, so it gets the document CSP that allows
+        // the template's inline styles. srcdoc would inherit the app's CSP and drop them.
+        previewToken = r.frameToken;
       } catch (e) {
         syntax = e instanceof ApiFailure && e.code === "validation_failed" ? e.message : errorText(e);
       }
@@ -136,7 +138,8 @@
       </div>
       <div>
         <div class="split" style="align-items:center;margin-bottom:8px"><span class="footnote sec">Podgląd na przykładowej fakturze</span><button class="btn secondary" onclick={previewPdf}>Podgląd PDF</button></div>
-        <iframe class="tpl-preview" title="Podgląd szablonu" sandbox="" srcdoc={previewHtml} data-testid="template-preview"></iframe>
+        <!-- A fresh frame per render, so changing the source adds no browser history entries. -->
+        {#key previewToken}<iframe class="tpl-preview" name="tpl-preview" title="Podgląd szablonu" sandbox="" src={previewToken ? `/api/v1/invoicing/templates/preview/${previewToken}` : "about:blank"} data-testid="template-preview"></iframe>{/key}
       </div>
     </div>
   </div>

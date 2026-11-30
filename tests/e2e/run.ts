@@ -47,6 +47,28 @@ async function layoutCheck(page: Page, width: number) {
   if (r.small.length) throw new Error(`touch targets under 32px: ${r.small.join(", ")}`);
 }
 
+// Reads the preview frame. Chromium runs sandboxed frames in their own process, so it is a separate target.
+async function previewFrameStyle(page: Page, marker: string, timeoutMs = 8000): Promise<{ maxWidth: string }> {
+  const end = Date.now() + timeoutMs;
+  let last = "no preview frame";
+  while (Date.now() < end) {
+    const { targetInfos } = await page.send("Target.getTargets");
+    for (const t of targetInfos.filter((t: any) => t.type === "iframe" && t.url.includes("/templates/preview/"))) {
+      const { sessionId } = await page.send("Target.attachToTarget", { targetId: t.targetId, flatten: true });
+      try {
+        const r = await page.send("Runtime.evaluate", { returnByValue: true, expression: `({ text: document.body?.textContent ?? "", maxWidth: document.body ? getComputedStyle(document.body).maxWidth : "" })` }, sessionId);
+        const v = r.result?.value;
+        if (v?.text.includes(marker)) return { maxWidth: v.maxWidth };
+        last = `frame ${t.url} without marker: ${String(v?.text).replace(/\s+/g, " ").slice(0, 200)}`;
+      } finally {
+        await page.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+      }
+    }
+    await Bun.sleep(150);
+  }
+  throw new Error(`preview frame: ${last}`);
+}
+
 // Stand-in for looking at screenshots: text contrast (WCAG AA 4.5:1), clipped text and overlapping siblings.
 async function visualCheck(page: Page, where: string) {
   const r = await page.eval<{ contrast: string[]; clipped: string[]; overlap: string[]; unknown: string[] }>(`(() => {
@@ -325,7 +347,10 @@ try {
     await page.waitFor("document.querySelector('[data-testid=template-missing]')?.textContent.includes('NIP nabywcy')");
     if (!(await page.eval<boolean>("document.querySelector('[data-testid=save-template]').disabled"))) throw new Error("save enabled while required fields are missing");
     await page.eval(`(() => { const t = document.querySelector('[data-testid=template-source]'); const v = t.value.replace('<body>', '<body><p>Szablon E2E Zażółć</p>').replace('<div class="parties">', '<div class="parties">{{#buyer}}<section><h2>Nabywca</h2><p>{{name}} NIP: {{nip}} {{addressLine1}}</p></section>{{/buyer}}'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, v); t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    await page.waitFor("!!document.querySelector('[data-testid=template-ok]') && document.querySelector('[data-testid=template-preview]')?.srcdoc.includes('Szablon E2E')");
+    await page.waitFor("!!document.querySelector('[data-testid=template-ok]')");
+    // The template's <style> must apply in the frame (it did not when the frame was a srcdoc under the app's CSP).
+    const framed = await previewFrameStyle(page, "Szablon E2E");
+    if (framed.maxWidth !== "800px") throw new Error(`template CSS not applied in preview frame: body max-width ${framed.maxWidth}`);
     await page.fill("[data-testid=template-name]", "Szablon E2E");
     await page.click("[data-testid=save-template]");
     await page.waitFor("document.body.textContent.includes('Zapisano wersję 1.')");

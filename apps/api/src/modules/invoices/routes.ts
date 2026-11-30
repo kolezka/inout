@@ -9,6 +9,10 @@ import { addPayment, buildPreview, createDraft, deleteDraft, invoiceDetail, issu
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
+import { storePreview, takePreview } from "./preview-store.ts";
+
+// Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
+const DOCUMENT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'";
 
 function party(o: Record<string, unknown>) {
   const nip = normalizeNip(str(o, "nip", { max: 20 })!).toUpperCase().replace(/^PL/, "");
@@ -183,7 +187,7 @@ export function invoiceRoutes() {
 
   r.get("/invoices/:id/preview", async (c) => {
     const html = await buildPreview(c.get("deps").db, uuid(c.req.param("id"), "id"));
-    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'" } });
+    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": DOCUMENT_CSP } });
   });
 
   r.get("/invoices/:id/document", async (c) => {
@@ -196,7 +200,7 @@ export function invoiceRoutes() {
         "content-type": "text/html; charset=utf-8",
         "content-disposition": `attachment; filename="${file}"`,
         "x-document-sha256": inv.document_sha256,
-        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'",
+        "content-security-policy": DOCUMENT_CSP,
       },
     });
   });
@@ -237,7 +241,15 @@ export function invoiceRoutes() {
   r.post("/templates/preview", async (c) => {
     const o = obj(await c.req.json().catch(() => null));
     const res = await checkTemplate(templateHtml(o), c.get("deps").pdf, templateLanguage(o));
-    return c.json({ html: res.html, missing: res.missing });
+    return c.json({ html: res.html, missing: res.missing, frameToken: storePreview(res.html) });
+  });
+
+  // The editor's frame loads the last rendered sample by token. A srcdoc frame would inherit the app's CSP,
+  // which blocks the template's <style>; a response of its own carries the document CSP instead.
+  r.get("/templates/preview/:token", (c) => {
+    const html = takePreview(c.req.param("token"));
+    if (html === undefined) throw fail("not_found", "Preview expired", 404);
+    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": DOCUMENT_CSP, "cache-control": "no-store" } });
   });
 
   r.post("/templates/preview.pdf", async (c) => {
