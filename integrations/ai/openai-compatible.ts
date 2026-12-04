@@ -3,9 +3,9 @@
 import type { InsightsProvider, InsightsRequest, InsightsResponse } from "./provider.ts";
 
 const SYSTEM = `Jesteś asystentem budżetu domowego. Dostajesz wyłącznie zagregowane metryki (kwoty w groszach, kody kategorii).
-Wyjaśnij po polsku, krótko i rzeczowo, co się zmieniło między miesiącami. Każda obserwacja musi wskazywać metricId z listy.
+Wyjaśnij po polsku, krótko i rzeczowo, co się zmieniło między okresem period a okresem previousPeriod. Każda obserwacja musi wskazywać metricId z listy.
 Nie podawaj własnych liczb ani wyliczeń: kwoty pokaże aplikacja. Gdy deltaPercent jest null, poprzednia wartość wynosiła zero.
-Gdy hasPreviousData jest false, nie porównuj z poprzednim miesiącem. Nie zgaduj przyczyn spoza danych.`;
+Gdy hasPreviousData jest false, nie porównuj z poprzednim okresem. Nie zgaduj przyczyn spoza danych.`;
 
 const SCHEMA = {
   name: "budget_explanation",
