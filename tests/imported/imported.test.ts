@@ -329,3 +329,36 @@ describe("np lines", () => {
     expect(bad.status).toBe(400);
   });
 });
+
+describe("concurrent accept", () => {
+  test("a number taken by a concurrent transaction after the precheck returns 409, not 500", async () => {
+    const b = await c.post("/api/v1/invoicing/buyers", { name: "Wyścig", nip: "9512370578", addressLine1: "ul. Szybka 1" });
+    const d = await c.post("/api/v1/invoicing/invoices", {
+      buyerId: b.body.id, issueDate: "2025-11-01", saleDate: "2025-11-01", dueDate: "2025-11-15",
+      lines: [{ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }],
+    });
+    expect(d.status).toBe(201);
+    const inv = await uploaded();
+    const taken = `RACE/${inv.id.slice(0, 8)}`;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    // An uncommitted row holds the number: the precheck cannot see it, the insert waits on the unique index.
+    const other = ctx.db.begin(async (tx) => {
+      await tx`update invoices set number = ${taken} where id = ${d.body.id}`;
+      locked();
+      await held;
+    });
+    await isLocked;
+    const pending = c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { number: taken }));
+    await Bun.sleep(200);
+    release();
+    await other;
+    const r = await pending;
+    expect(r.status).toBe(409);
+    expect(r.body.error.details.field).toBe("number");
+    expect(r.body.error.message).toBe(`An invoice numbered ${taken} already exists`);
+    expect((await c.get(`${BASE}/${inv.id}`)).body.invoice).toMatchObject({ status: "review", invoiceId: null });
+  });
+});

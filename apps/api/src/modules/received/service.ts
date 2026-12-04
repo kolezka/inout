@@ -535,6 +535,8 @@ export function parseIssuedReview(body: unknown): IssuedReviewInput {
 
 /** Find the buyer by tax id, or add one. An existing buyer is never changed by an import. */
 async function buyerFor(tx: Db, t: TaxId, name: string, address: string | null): Promise<string> {
+  // Two accepts for the same new buyer would otherwise both miss the lookup and insert twice.
+  await tx`select pg_advisory_xact_lock(hashtext(${"buyer:" + t.kind + t.countryCode + t.taxId}))`;
   const [found] =
     t.kind === "domestic"
       ? await tx`select id from buyers where archived_at is null and nip = ${t.taxId} order by created_at limit 1`

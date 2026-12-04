@@ -585,6 +585,11 @@ export function importedTotals(d: Pick<ImportedInvoiceInput, "lines" | "netMinor
   return { lines: computed, byRate, netMinor: d.netMinor, vatMinor: d.vatMinor, grossMinor: d.grossMinor };
 }
 
+const numberTaken = (number: string, invoiceId?: string) =>
+  fail("conflict", `An invoice numbered ${number} already exists`, 409, { field: "number", ...(invoiceId ? { invoiceId } : {}) });
+/** A concurrent insert of the same number got past the precheck. */
+export const isNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" && e?.constraint === "invoices_number_unique";
+
 /**
  * Record a sales invoice issued outside the app as an issued receivable. No series, no number of ours,
  * no document: the original file is the document. Runs inside the caller's transaction.
@@ -594,7 +599,7 @@ export async function createImportedInvoice(tx: Db, env: Env3, d: ImportedInvoic
   if (!seller) throw fail("validation_failed", "Set up the seller profile before adding issued invoices", 400);
   const [buyer] = await tx`select * from buyers where id = ${d.buyerId}`;
   const [dup] = await tx`select id from invoices where environment = ${env} and number = ${d.number}`;
-  if (dup) throw fail("conflict", `An invoice numbered ${d.number} already exists`, 409, { field: "number", invoiceId: dup.id });
+  if (dup) throw numberTaken(d.number, dup.id);
   const totals = importedTotals(d);
   // Lines of an issued invoice are frozen by a trigger, so the row starts as a draft within this transaction.
   const [inv] = await tx`
@@ -602,7 +607,9 @@ export async function createImportedInvoice(tx: Db, env: Env3, d: ImportedInvoic
       seller_snapshot, buyer_snapshot, totals_snapshot, amount_due_minor, document_html, document_sha256)
     values ('vat', 'draft', 'imported', ${env}, null, ${d.number}, ${d.buyerId}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.currency}, ${buyer.language},
       ${sellerSnap(seller)}, ${{ ...buyerSnap(buyer), name: d.buyerName, addressLine1: d.buyerAddress ?? "", addressLine2: null }}, ${totals}, ${d.grossMinor}, null, ${d.fileSha256})
-    returning id`;
+    returning id`.catch((e: any) => {
+    throw isNumberConflict(e) ? numberTaken(d.number) : e;
+  });
   await writeLines(tx, inv.id, totals.lines);
   await tx`update invoices set status = 'issued', issued_at = now(), updated_at = now() where id = ${inv.id}`;
   return inv.id as string;
