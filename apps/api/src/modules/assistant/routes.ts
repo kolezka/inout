@@ -9,21 +9,21 @@ import type { ChatTurn } from "../../../../../integrations/ai/provider.ts";
 import { periodQuery } from "../ledger/period-query.ts";
 import { buildContext, providerView, reserveAiSlot } from "../insights/routes.ts";
 import { redactQuestion, renderAnswer } from "./answer.ts";
+import { effective } from "../settings/service.ts";
 
-export const RETENTION_DAYS = 30;
 /** Questions per conversation; keeps the history sent to the provider bounded. */
 export const MAX_QUESTIONS = 20;
 const HISTORY_TURNS = 8;
 
 const day = (d: unknown) => (d instanceof Date ? d.toISOString().slice(0, 10) : String(d));
 
-async function purge(db: Db) {
-  await db`delete from ai_conversations where updated_at < now() - make_interval(days => ${RETENTION_DAYS})`;
+async function purge(db: Db, days: number) {
+  await db`delete from ai_conversations where updated_at < now() - make_interval(days => ${days})`;
 }
 
-async function findConversation(db: Db, id: string) {
+async function findConversation(db: Db, id: string, days: number) {
   const [row] = await db`select id, title, period_from, period_to, created_at, updated_at from ai_conversations
-    where id = ${id} and updated_at >= now() - make_interval(days => ${RETENTION_DAYS})`;
+    where id = ${id} and updated_at >= now() - make_interval(days => ${days})`;
   if (!row) throw fail("not_found", "Conversation not found", 404);
   return { id: row.id as string, title: row.title as string, from: day(row.period_from), to: day(row.period_to), createdAt: row.created_at, updatedAt: row.updated_at };
 }
@@ -42,13 +42,14 @@ export function assistantRoutes() {
   r.get("/conversations", async (c) => {
     const deps = c.get("deps");
     const db = deps.db;
-    await purge(db);
+    const eff = await effective(deps);
+    await purge(db, eff.assistantRetentionDays);
     const rows = await db`select c.id, c.title, c.period_from, c.period_to, c.created_at, c.updated_at,
         (select count(*)::int from ai_messages m where m.conversation_id = c.id) as message_count
       from ai_conversations c order by c.updated_at desc limit 50`;
     return c.json({
-      retentionDays: RETENTION_DAYS,
-      ai: { enabled: !!deps.config.ai },
+      retentionDays: eff.assistantRetentionDays,
+      ai: { enabled: !!eff.ai },
       conversations: rows.map((x: any) => ({ id: x.id, title: x.title, from: day(x.period_from), to: day(x.period_to), createdAt: x.created_at, updatedAt: x.updated_at, messageCount: x.message_count })),
     });
   });
@@ -59,19 +60,21 @@ export function assistantRoutes() {
     const s = (v: unknown) => (typeof v === "string" ? v : v === undefined ? undefined : "");
     if (o.from === undefined && o.to === undefined) throw fail("validation_failed", "from and to are required", 400, { field: "from" });
     const period = periodQuery({ from: s(o.from), to: s(o.to) }, deps.config.now?.() ?? new Date());
-    await purge(deps.db);
+    const eff = await effective(deps);
+    await purge(deps.db, eff.assistantRetentionDays);
     const [row] = await deps.db`insert into ai_conversations (title, period_from, period_to) values ('Nowa rozmowa', ${period.from}, ${period.to}) returning id`;
-    return c.json({ conversation: await findConversation(deps.db, row.id) }, 201);
+    return c.json({ conversation: await findConversation(deps.db, row.id, eff.assistantRetentionDays) }, 201);
   });
 
   r.get("/conversations/:id", async (c) => {
     const deps = c.get("deps");
-    const conv = await findConversation(deps.db, uuid(c.req.param("id"), "id"));
+    const eff = await effective(deps);
+    const conv = await findConversation(deps.db, uuid(c.req.param("id"), "id"), eff.assistantRetentionDays);
     const [ctx, messages] = await Promise.all([
       buildContext(deps.db, { from: conv.from, to: conv.to }),
       deps.db`select id, role, status, body, created_at from ai_messages where conversation_id = ${conv.id} order by id`,
     ]);
-    return c.json({ conversation: conv, context: ctx, ai: { enabled: !!deps.config.ai }, messages: messages.map(publicMessage) });
+    return c.json({ conversation: conv, context: ctx, ai: { enabled: !!eff.ai }, messages: messages.map(publicMessage) });
   });
 
   r.delete("/conversations/:id", async (c) => {
@@ -83,9 +86,10 @@ export function assistantRoutes() {
 
   r.post("/conversations/:id/messages", async (c) => {
     const deps = c.get("deps");
-    const conv = await findConversation(deps.db, uuid(c.req.param("id"), "id"));
+    const eff = await effective(deps);
+    const conv = await findConversation(deps.db, uuid(c.req.param("id"), "id"), eff.assistantRetentionDays);
     const question = str(obj(await c.req.json().catch(() => null)), "text", { max: 500, min: 1 })!;
-    const ai = deps.config.ai;
+    const ai = eff.ai;
     if (!ai) return c.json({ status: "disabled", messages: [] });
 
     const history = await deps.db`select role, status, body from ai_messages where conversation_id = ${conv.id} order by id`;

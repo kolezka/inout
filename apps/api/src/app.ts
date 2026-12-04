@@ -12,6 +12,7 @@ import { ledgerRoutes } from "./modules/ledger/routes.ts";
 import { deviceRoutes, shortcutIngestRoutes } from "./modules/shortcuts/routes.ts";
 import { invoiceRoutes } from "./modules/invoices/routes.ts";
 import { insightsRoutes } from "./modules/insights/routes.ts";
+import { settingsRoutes } from "./modules/settings/routes.ts";
 import { assistantRoutes } from "./modules/assistant/routes.ts";
 import { log } from "./log.ts";
 
@@ -83,6 +84,7 @@ export function createApp(deps: Deps) {
   api.route("/invoicing", invoiceRoutes());
   api.route("/insights", insightsRoutes());
   api.route("/assistant", assistantRoutes());
+  api.route("/settings", settingsRoutes());
   api.route("/", ledgerRoutes());
   app.route("/api/v1", api);
 

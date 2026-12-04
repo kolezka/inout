@@ -8,6 +8,7 @@ import { fail, obj } from "../../../../../packages/contracts/src/index.ts";
 import { previousPeriod, type Period } from "../../../../../packages/domain/src/period.ts";
 import { periodQuery } from "../ledger/period-query.ts";
 import { periodSummary } from "../ledger/service.ts";
+import { effective } from "../settings/service.ts";
 import type { InsightsMetric, InsightsRequest, InsightsResponse } from "../../../../../integrations/ai/provider.ts";
 
 export function deltaPercent(current: number, previous: number): number | null {
@@ -95,7 +96,8 @@ export function insightsRoutes() {
   r.get("/context", async (c) => {
     const deps = c.get("deps");
     const ctx = await buildContext(deps.db, periodQuery(c.req.query(), deps.config.now?.() ?? new Date()));
-    return c.json({ ...ctx, ai: { enabled: !!deps.config.ai, provider: deps.config.ai?.provider.name ?? null } });
+    const { ai } = await effective(deps);
+    return c.json({ ...ctx, ai: { enabled: !!ai, provider: ai?.provider.name ?? null } });
   });
 
   r.post("/explain", async (c) => {
@@ -105,7 +107,7 @@ export function insightsRoutes() {
     if (o.month === undefined && o.from === undefined && o.to === undefined) throw fail("validation_failed", "month or from and to is required", 400, { field: "month" });
     const period = periodQuery({ month: str(o.month), from: str(o.from), to: str(o.to) }, deps.config.now?.() ?? new Date());
     const ctx = await buildContext(deps.db, period);
-    const ai = deps.config.ai;
+    const { ai } = await effective(deps);
     if (!ai) return c.json({ status: "disabled", context: ctx, explanation: null });
     if (!ctx.hasPreviousData && ctx.metrics.every((m) => m.currentMinor === 0)) {
       return c.json({ status: "no_data", context: ctx, explanation: null });

@@ -14,6 +14,10 @@ export interface AppConfig {
   ksefEnvironment: "test" | "demo" | "prod";
   /** iCloud share link of the InOut shortcut, shown in Settings. */
   iosShortcutUrl?: string | null;
+  /** Where the server-configured AI connects, for display only. The key never leaves config. */
+  aiServer?: { baseUrl: string; model: string } | null;
+  /** AES key from INOUT_SECRET_KEY. Without it the owner cannot store an AI key in the database. */
+  secretKey?: Buffer | null;
   now?: () => Date;
 }
 
@@ -24,6 +28,8 @@ export interface Deps {
   pdf?: PdfRenderer;
   /** NBP rate lookup for foreign-currency invoices. Absent means the owner types the rate. */
   fx?: FxLookup;
+  /** Builds the provider for an AI connection set in Settings. Tests swap it for a fake. */
+  aiFactory?: (o: { baseUrl: string; apiKey: string; model: string }) => InsightsProvider;
 }
 
 export interface SessionInfo {

@@ -1,8 +1,11 @@
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import type { AppConfig } from "./context.ts";
 import { openAiCompatibleProvider } from "../../../integrations/ai/openai-compatible.ts";
 
 export class ConfigError extends Error {}
+
+export const IOS_SHORTCUT_RE = /^https:\/\/www\.icloud\.com\/shortcuts\/[0-9a-f]{32}$/i;
 
 /** Validates the environment at startup and fails loudly with the variable name, never its value. */
 export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig & { databaseUrl: string; port: number } {
@@ -37,6 +40,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (ksef === "prod" && env.KSEF_ALLOW_PRODUCTION !== "true") throw new ConfigError("KSEF_ENV=prod requires KSEF_ALLOW_PRODUCTION=true");
 
   let ai: AppConfig["ai"] = null;
+  let aiServer: AppConfig["aiServer"] = null;
   if (env.AI_PROVIDER) {
     if (env.AI_PROVIDER !== "openai-compatible") throw new ConfigError("AI_PROVIDER must be openai-compatible or empty");
     ai = {
@@ -44,9 +48,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       monthlyLimit: Number(env.AI_MONTHLY_REQUEST_LIMIT ?? 50),
       timeoutMs: Number(env.AI_TIMEOUT_MS ?? 15000),
     };
+    aiServer = { baseUrl: need("AI_BASE_URL"), model: need("AI_MODEL") };
   }
+  const rawSecret = env.INOUT_SECRET_KEY ?? "";
+  if (rawSecret && rawSecret.length < 32) throw new ConfigError("INOUT_SECRET_KEY must be at least 32 characters");
+  const secretKey = rawSecret ? createHash("sha256").update(rawSecret).digest() : null;
   const iosShortcutUrl = env.IOS_SHORTCUT_URL?.trim() || null;
-  if (iosShortcutUrl && !/^https:\/\/www\.icloud\.com\/shortcuts\/[0-9a-f]{32}$/i.test(iosShortcutUrl)) {
+  if (iosShortcutUrl && !IOS_SHORTCUT_RE.test(iosShortcutUrl)) {
     throw new ConfigError("IOS_SHORTCUT_URL must be an https://www.icloud.com/shortcuts/<id> link");
   }
   return {
@@ -59,5 +67,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ai,
     ksefEnvironment: ksef,
     iosShortcutUrl,
+    aiServer,
+    secretKey,
   };
 }
