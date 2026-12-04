@@ -25,7 +25,7 @@
   let route = $state(parseHash(location.hash));
   const RANGED: Tab[] = ["home", "entries", "invoices", "insights"];
   // The invoice list uses the range; an open invoice, the editor and a correction do not.
-  const ranged = $derived(RANGED.includes(route.tab) && !(route.tab === "invoices" && route.parts.length));
+  const ranged = $derived(RANGED.includes(route.tab) && !(route.tab === "invoices" && route.parts.length && route.parts.join("/") !== "received"));
   // One date range for Pulpit, Wpisy, Faktury and Analiza; one scope for Pulpit and Wpisy.
   let range = $state<Period>(thisMonth());
   let scope = $state<"" | "personal" | "business">("");

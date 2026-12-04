@@ -30,6 +30,8 @@ export interface Deps {
   fx?: FxLookup;
   /** Builds the provider for an AI connection set in Settings. Tests swap it for a fake. */
   aiFactory?: (o: { baseUrl: string; apiKey: string; model: string }) => InsightsProvider;
+  /** Text layer of a PDF for received-invoice extraction. Defaults to poppler's pdftotext. */
+  pdfText?: (bytes: Uint8Array) => Promise<string>;
 }
 
 export interface SessionInfo {

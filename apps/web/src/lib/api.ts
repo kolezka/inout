@@ -27,6 +27,23 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   return data as T;
 }
 
+/** Sends a file as the raw request body; the name travels URI-encoded in X-File-Name. */
+export async function upload<T = any>(path: string, file: File): Promise<T> {
+  const res = await fetch(`/api/v1${path}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": file.type || "application/octet-stream", "x-file-name": encodeURIComponent(file.name) },
+    body: file,
+  });
+  const data = (res.headers.get("content-type") ?? "").includes("json") ? await res.json() : null;
+  if (!res.ok) {
+    if (res.status === 401) onUnauthorized();
+    const e = (data as any)?.error;
+    throw new ApiFailure(res.status, e?.code ?? "http_error", e?.message ?? `HTTP ${res.status}`, e?.details);
+  }
+  return data as T;
+}
+
 export const get = <T = any>(p: string) => api<T>("GET", p);
 export const post = <T = any>(p: string, b: unknown = {}) => api<T>("POST", p, b);
 export const put = <T = any>(p: string, b: unknown) => api<T>("PUT", p, b);
