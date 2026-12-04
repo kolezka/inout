@@ -279,4 +279,21 @@ describe("guards on imported invoices", () => {
     const k = await c.post(`/api/v1/invoicing/invoices/${d.body.id}/ksef`);
     expect(k.status).toBe(202);
   });
+
+  test("an imported number in the app's series is skipped when the app issues", async () => {
+    const [ctr] = await ctx.db`select c.last_value from numbering_counters c join numbering_series s on s.id = c.series_id where s.code = 'FV-TEST' and c.period = '2026'`;
+    const next = Number(ctr?.last_value ?? 0) + 1;
+    await accepted({ number: `TEST-FV/${next}/2026`, issueDate: "2026-11-20", saleDate: "2026-11-20", dueDate: "2026-11-30" });
+    const b = await c.post("/api/v1/invoicing/buyers", { name: "Nabywca Numeracji", nip: "9512370578", addressLine1: "ul. Krótka 3" });
+    const d = await c.post("/api/v1/invoicing/invoices", {
+      buyerId: b.body.id,
+      issueDate: "2026-12-02",
+      saleDate: "2026-12-02",
+      dueDate: "2026-12-16",
+      lines: [{ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }],
+    });
+    const i = await c.post(`/api/v1/invoicing/invoices/${d.body.id}/issue`, {});
+    expect(i.status).toBe(200);
+    expect(i.body.number).toBe(`TEST-FV/${next + 1}/2026`);
+  });
 });

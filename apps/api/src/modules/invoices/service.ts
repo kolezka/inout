@@ -324,11 +324,18 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
     // Row-locked counter: concurrent issuers serialize here; the unique index is the safety net.
     const [series] = await tx`select prefix, reset from numbering_series where id = ${inv.series_id}`;
     const period = numberingPeriod(series, issueDate);
-    const [ctr] = await tx`
-      insert into numbering_counters (series_id, period, last_value) values (${inv.series_id}, ${period}, 1)
-      on conflict (series_id, period) do update set last_value = numbering_counters.last_value + 1
-      returning last_value`;
-    const number = formatInvoiceNumber(series, issueDate, ctr.last_value);
+    let number = "";
+    // Imported invoices may already hold the next numbers of this series; skip past them.
+    for (let attempt = 0; ; attempt++) {
+      if (attempt >= 1000) throw fail("conflict", "No free invoice number found in this series", 409);
+      const [ctr] = await tx`
+        insert into numbering_counters (series_id, period, last_value) values (${inv.series_id}, ${period}, 1)
+        on conflict (series_id, period) do update set last_value = numbering_counters.last_value + 1
+        returning last_value`;
+      number = formatInvoiceNumber(series, issueDate, ctr.last_value);
+      const [taken] = await tx`select 1 from invoices where environment = ${inv.environment} and number = ${number}`;
+      if (!taken) break;
+    }
 
     const sellerSnapshot = sellerSnap(seller);
     const buyerSnapshot = buyerSnap(buyer);
