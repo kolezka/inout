@@ -180,8 +180,14 @@ describe("accept", () => {
   test("an existing buyer with that NIP is reused and not changed; an unknown one is created", async () => {
     const b = await c.post("/api/v1/invoicing/buyers", { name: "Stała Nazwa", nip: "5260250274", addressLine1: "ul. Stara 5" });
     expect(b.status).toBe(201);
-    const reused = await accepted({ buyerTaxId: "526-025-02-74", buyerName: "Nazwa z dokumentu" });
-    expect((await c.get(`/api/v1/invoicing/invoices/${reused.invoiceId}`)).body.buyerId).toBe(b.body.id);
+    const reused = await accepted({ buyerTaxId: "526-025-02-74", buyerName: "Nazwa z dokumentu", buyerAddress: "ul. Nowa 9" });
+    const detail = (await c.get(`/api/v1/invoicing/invoices/${reused.invoiceId}`)).body;
+    expect(detail.buyerId).toBe(b.body.id);
+    expect(detail.buyerName).toBe("Nazwa z dokumentu");
+    const [snap] = await ctx.db`select buyer_snapshot from invoices where id = ${reused.invoiceId}`;
+    expect(snap.buyer_snapshot).toMatchObject({ name: "Nazwa z dokumentu", addressLine1: "ul. Nowa 9", nip: "5260250274" });
+    const listed = (await c.get("/api/v1/invoicing/invoices")).body.invoices.find((x: any) => x.id === reused.invoiceId);
+    expect(listed.buyerName).toBe("Nazwa z dokumentu");
     const buyers = (await c.get("/api/v1/invoicing/buyers")).body.buyers;
     expect(buyers.find((x: any) => x.id === b.body.id)).toMatchObject({ name: "Stała Nazwa", addressLine1: "ul. Stara 5" });
 

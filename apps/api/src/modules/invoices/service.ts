@@ -457,7 +457,7 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
-    select i.*, b.name as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, u.id as source_upload_id
+    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     where i.id = ${id}`;
@@ -508,7 +508,7 @@ export async function invoiceDetail(db: Db, id: string) {
 
 export async function listInvoices(db: Db) {
   const rows = await db`
-    select i.id, i.kind, i.status, i.origin, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, i.currency, b.name as buyer_name,
+    select i.id, i.kind, i.status, i.origin, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, i.currency, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name,
       (select u.id from received_invoices u where u.invoice_id = i.id) as source_upload_id,
       coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
       i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0) as due,
@@ -552,6 +552,9 @@ export interface ImportedInvoiceInput {
   lines: { name: string; netMinor: number | null; vatRate: string | null; grossMinor: number | null }[];
   /** SHA-256 of the uploaded original: the document this receivable stands for. */
   fileSha256: string;
+  /** Buyer name and address as the document states them; the buyer row may hold other details. */
+  buyerName: string;
+  buyerAddress: string | null;
 }
 
 const IMPORT_RATES: readonly string[] = ["23", "8", "5", "0", "zw"];
@@ -598,7 +601,7 @@ export async function createImportedInvoice(tx: Db, env: Env3, d: ImportedInvoic
     insert into invoices (kind, status, origin, environment, series_id, number, buyer_id, issue_date, sale_date, due_date, currency, language,
       seller_snapshot, buyer_snapshot, totals_snapshot, amount_due_minor, document_html, document_sha256)
     values ('vat', 'draft', 'imported', ${env}, null, ${d.number}, ${d.buyerId}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.currency}, ${buyer.language},
-      ${sellerSnap(seller)}, ${buyerSnap(buyer)}, ${totals}, ${d.grossMinor}, null, ${d.fileSha256})
+      ${sellerSnap(seller)}, ${{ ...buyerSnap(buyer), name: d.buyerName, addressLine1: d.buyerAddress ?? "", addressLine2: null }}, ${totals}, ${d.grossMinor}, null, ${d.fileSha256})
     returning id`;
   await writeLines(tx, inv.id, totals.lines);
   await tx`update invoices set status = 'issued', issued_at = now(), updated_at = now() where id = ${inv.id}`;

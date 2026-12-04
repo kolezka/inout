@@ -582,6 +582,8 @@ export async function saveIssuedReview(deps: Deps, id: string, d: IssuedReviewIn
         grossMinor: d.grossMinor!,
         lines: d.lines,
         fileSha256: cur.file_sha256,
+        buyerName: d.buyerName!,
+        buyerAddress: d.buyerAddress,
       });
     }
     await tx`update received_invoices set
