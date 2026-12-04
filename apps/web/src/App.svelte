@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { get, post, setUnauthorizedHandler, currentMonth } from "./lib/api.ts";
+  import { get, post, setUnauthorizedHandler } from "./lib/api.ts";
+  import { thisMonth, type Period } from "./lib/range.ts";
+  import DateRangePicker from "./lib/DateRangePicker.svelte";
   import { parseHash, type Tab } from "./lib/route.ts";
   import ConfirmDialog from "./lib/ConfirmDialog.svelte";
   import Login from "./Login.svelte";
@@ -20,8 +22,11 @@
 
   let state = $state<"loading" | "anon" | "in">("loading");
   let route = $state(parseHash(location.hash));
-  // One month and scope for Pulpit, Wpisy and Analiza.
-  let month = $state(currentMonth());
+  const RANGED: Tab[] = ["home", "entries", "invoices", "insights"];
+  // The invoice list uses the range; an open invoice, the editor and a correction do not.
+  const ranged = $derived(RANGED.includes(route.tab) && !(route.tab === "invoices" && route.parts.length));
+  // One date range for Pulpit, Wpisy, Faktury and Analiza; one scope for Pulpit and Wpisy.
+  let range = $state<Period>(thisMonth());
   let scope = $state<"" | "personal" | "business">("");
 
   /** Pushes a history entry, so the browser back button returns to the previous screen. */
@@ -67,15 +72,16 @@
       {/each}
     </nav>
     <div>
-      <header class="topbar">
+      <header class="topbar" class:has-range={ranged}>
         <div class="crumb">{TABS.find((t) => t.id === route.tab)?.label}</div>
+        {#if ranged}<span class="drp-hint" aria-hidden="true">Okres</span><DateRangePicker bind:range />{/if}
         <button class="textbtn" onclick={logout}>Wyloguj</button>
       </header>
       <main>
-        {#if route.tab === "home"}<Home bind:month bind:scope {go} />
-        {:else if route.tab === "entries"}<Entries bind:month bind:scope {go} filter={route.query.f ?? ""} />
-        {:else if route.tab === "invoices"}<Invoices parts={route.parts} filter={route.query.f ?? ""} {go} />
-        {:else if route.tab === "insights"}<Insights bind:month />
+        {#if route.tab === "home"}<Home {range} bind:scope {go} />
+        {:else if route.tab === "entries"}<Entries {range} bind:scope {go} filter={route.query.f ?? ""} />
+        {:else if route.tab === "invoices"}<Invoices {range} parts={route.parts} filter={route.query.f ?? ""} {go} />
+        {:else if route.tab === "insights"}<Insights {range} />
         {:else}<Settings parts={route.parts} {go} onLogout={logout} />{/if}
       </main>
     </div>

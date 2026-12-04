@@ -369,3 +369,72 @@ main:has(.fab) { padding-bottom: calc(env(safe-area-inset-bottom) + 136px); }
   .step::after { display: none; }
   .picker span { min-width: 104px; }
 }
+
+/* Date range picker: trigger keeps prev/next stepping, popover has presets + two-month range calendar. */
+.drp { position: relative; }
+.drp-btn { display: inline-flex !important; align-items: center; gap: 8px; width: auto !important; padding: 0 12px !important; color: var(--t1) !important; font-size: 14px !important; border-left: 1px solid var(--split) !important; border-right: 1px solid var(--split) !important; border-radius: 0 !important; }
+.drp-btn svg { color: var(--primary-ink); }
+.drp-tag { font-size: 12px; line-height: 20px; padding: 0 8px; border-radius: 10px; background: var(--primary-bg); color: var(--primary-ink); font-weight: 600; }
+.picker button:disabled { color: var(--dis-t); cursor: not-allowed; }
+.drp-pop { position: absolute; top: calc(100% + 8px); left: 0; z-index: 20; display: flex; background: var(--card); border: 1px solid var(--split); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+.drp-presets { display: flex; flex-direction: column; gap: 2px; padding: 8px; width: 176px; border-right: 1px solid var(--split); background: var(--fill2); }
+.drp-presets button { text-align: left; min-height: 32px; padding: 0 12px; border: 0; border-radius: 6px; background: none; color: var(--t1); cursor: pointer; white-space: nowrap; }
+.drp-presets button:hover { background: var(--fill); }
+.drp-presets button.on { background: var(--primary-bg); color: var(--primary-ink); font-weight: 600; }
+.drp-main { padding: 12px 16px 16px; }
+.drp-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.drp-nav button { width: 32px; height: 32px; border: 0; border-radius: 6px; background: none; color: var(--t2); cursor: pointer; font-size: 16px; }
+.drp-nav button:hover:not(:disabled) { background: var(--fill); }
+.drp-nav button:disabled { color: var(--dis-t); cursor: not-allowed; }
+.cals { display: flex; gap: 24px; }
+.cal-h { text-align: center; font-weight: 600; line-height: 32px; }
+.cal-g { display: grid; grid-template-columns: repeat(7, 36px); row-gap: 2px; }
+.dow { text-align: center; font-size: 12px; line-height: 28px; color: var(--t2); }
+.day { height: 36px; border: 0; background: none; color: var(--t1); cursor: pointer; font-variant-numeric: tabular-nums; border-radius: 6px; position: relative; }
+.day:hover { background: var(--fill); }
+.day.in { background: var(--primary-bg); border-radius: 0; color: var(--primary-ink); }
+.day.in:nth-child(7n + 1) { border-radius: 6px 0 0 6px; }
+.day.in:nth-child(7n) { border-radius: 0 6px 6px 0; }
+.day.start, .day.end { background: var(--primary-fill) !important; color: var(--on-primary) !important; font-weight: 600; }
+.day.start { border-radius: 6px 0 0 6px !important; }
+.day.end { border-radius: 0 6px 6px 0 !important; }
+.day.start.end { border-radius: 6px !important; }
+.day.today:not(.end)::after { content: ""; position: absolute; left: 50%; bottom: 4px; width: 4px; height: 4px; margin-left: -2px; border-radius: 2px; background: currentColor; }
+.drp-f { display: flex; align-items: flex-end; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--split); }
+.drp-f .fl { display: flex; flex-direction: column; gap: 4px; }
+.drp-f input { min-height: 32px; padding: 4px 8px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); color: var(--t1); width: 140px; }
+.drp-f .btn { margin: 0; }
+@media (max-width: 899px) {
+  .drp { flex-basis: 100%; order: 5; min-width: 0; max-width: 100%; }
+  .drp-pop, .drp-presets, .drp-main { min-width: 0; max-width: 100%; }
+  .drp-trigger { display: flex; width: 100%; }
+  .drp-btn { flex: 1; justify-content: center; }
+  .drp-pop { position: static; flex-direction: column; margin-top: 8px; }
+  .drp-presets { flex-direction: row; overflow-x: auto; width: auto; border-right: 0; border-bottom: 1px solid var(--split); }
+  .drp-presets button { flex: none; border: 1px solid var(--bd); border-radius: 16px; }
+  .cal-g { grid-template-columns: repeat(7, 1fr); }
+  .drp-f { flex-wrap: wrap; }
+  .drp-f .fl { flex: 1; } .drp-f input { width: 100%; }
+  .drp-f .grow { flex-basis: 100%; height: 0; }
+  .drp-f .btn { flex: 1; }
+}
+
+
+/* Global date range lives in the top bar: one range shared by Pulpit, Wpisy, Faktury, Analiza. */
+.drp-pop[hidden] { display: none !important; }
+.topbar { position: relative; z-index: 30; gap: 16px; }
+.topbar .drp { margin-left: auto; }
+.topbar .drp-hint { font-size: 12px; color: var(--t2); margin-right: -8px; }
+@media (min-width: 900px) { .topbar .drp-pop { left: auto; right: 0; } }
+@media (max-width: 899px) {
+  .topbar.has-range { display: flex; height: auto; padding: 8px 16px; background: var(--card); border-bottom: 1px solid var(--split); }
+  .topbar.has-range .crumb, .topbar.has-range > .textbtn, .topbar.has-range .drp-hint { display: none; }
+  .topbar.has-range .drp { margin: 0; flex: 1; order: 0; }
+}
+.drp .error { margin-top: 8px; }
+.range-note { padding: 8px 16px; border-bottom: 1px solid var(--split); }
+.drp-btn span { min-width: 0; padding: 0; }
+.topbar .drp-hint { margin-left: auto; }
+.topbar .drp-hint + .drp { margin-left: 0; }
+@media (min-width: 900px) { .drp-f .grow { flex: 1; } }
+@media (max-width: 899px) { .drp-f .fl { flex: 1 1 40%; } }
