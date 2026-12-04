@@ -78,6 +78,7 @@ export async function enqueueKsef(db: Db, invoiceId: string) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
+    if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
     const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);

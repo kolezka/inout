@@ -5,7 +5,7 @@ import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/c
 import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
-import { addPayment, buildPreview, createDraft, deleteDraft, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, createDraft, deleteDraft, importedNoDocument, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -192,8 +192,9 @@ export function invoiceRoutes() {
 
   r.get("/invoices/:id/document", async (c) => {
     const id = uuid(c.req.param("id"), "id");
-    const [inv] = await c.get("deps").db`select number, document_html, document_sha256 from invoices where id = ${id} and status = 'issued'`;
+    const [inv] = await c.get("deps").db`select number, origin, document_html, document_sha256 from invoices where id = ${id} and status = 'issued'`;
     if (!inv) throw fail("not_found", "Issued document not found", 404);
+    if (inv.origin === "imported") throw importedNoDocument();
     const file = `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.html`;
     return new Response(inv.document_html, {
       headers: {
@@ -209,8 +210,9 @@ export function invoiceRoutes() {
     const deps = c.get("deps");
     const id = uuid(c.req.param("id"), "id");
     if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
-    const [inv] = await deps.db`select number, status from invoices where id = ${id}`;
+    const [inv] = await deps.db`select number, status, origin from invoices where id = ${id}`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
+    if (inv.origin === "imported") throw importedNoDocument();
     // Issued: rendered from the stored, hashed document, so the PDF always matches it.
     const html = await buildPreview(deps.db, id);
     const pdf = await deps.pdf.render(html);

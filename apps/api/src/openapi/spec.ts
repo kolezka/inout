@@ -6,10 +6,11 @@ import { health } from "./paths/health.ts";
 import { insights } from "./paths/insights.ts";
 import { invoices } from "./paths/invoices.ts";
 import { ledger } from "./paths/ledger.ts";
+import { issued } from "./paths/issued.ts";
 import { received } from "./paths/received.ts";
 import { settings } from "./paths/settings.ts";
 
-export const MODULES: ModuleSpec[] = [auth, ledger, devices, invoices, received, insights, assistant, settings, health];
+export const MODULES: ModuleSpec[] = [auth, ledger, devices, invoices, received, issued, insights, assistant, settings, health];
 
 function merge<T>(target: Record<string, T>, source: Record<string, T>, what: string) {
   for (const [k, v] of Object.entries(source)) {

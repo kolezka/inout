@@ -39,7 +39,7 @@ export interface InsightsProvider {
   name: string;
   explain(req: InsightsRequest, signal: AbortSignal): Promise<InsightsResponse>;
   chat(req: ChatRequest, signal: AbortSignal): Promise<ChatResponse>;
-  /** Read the fields of one received invoice. Absent on providers that cannot do it. */
+  /** Read the fields of one received or issued invoice. Absent on providers that cannot do it. */
   extract?(req: ExtractRequest, signal: AbortSignal): Promise<RawExtraction>;
 }
 
@@ -47,7 +47,10 @@ export interface InsightsProvider {
  * One uploaded document and nothing else: its text layer, or the image itself for a photo or scan.
  * No ledger data, categories or earlier invoices are sent with it.
  */
-export type ExtractRequest = { kind: "text"; text: string } | { kind: "image"; mime: string; base64: string };
+export type ExtractRequest = ({ kind: "text"; text: string } | { kind: "image"; mime: string; base64: string }) & {
+  /** Omitted for a received (cost) invoice; "issued" for a sales invoice the owner made elsewhere. */
+  direction?: "received" | "issued";
+};
 
 /** One earlier turn. Assistant turns are the provider's own answer templates, never rendered numbers. */
 export interface ChatTurn {
