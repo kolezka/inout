@@ -52,12 +52,15 @@ export async function freshDb(): Promise<{ db: Db; url: string; drop: () => Prom
 /** Fixed NBP answer for tests, so they never touch the network. */
 export const TEST_FX: FxLookup = async (_currency, beforeDate) => ({ rate: "3.9876", tableNo: "231/A/NBP/2026", date: beforeDate === "2026-12-01" ? "2026-11-30" : "2026-11-27" });
 
-export async function setup(overrides: Partial<AppConfig> = {}, extra: { pdf?: PdfRenderer; fx?: FxLookup; aiFactory?: Deps["aiFactory"] } = {}): Promise<TestCtx> {
+export async function setup(
+  overrides: Partial<AppConfig> = {},
+  extra: { pdf?: PdfRenderer; fx?: FxLookup; aiFactory?: Deps["aiFactory"]; pdfText?: Deps["pdfText"] } = {},
+): Promise<TestCtx> {
   const { db, url, drop } = await freshDb();
   await migrate(db);
   await db`insert into owner (id, username, password_hash) values (1, ${OWNER.username}, ${await hashPassword(OWNER.password)})`;
   const config: AppConfig = { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, ...overrides };
-  const app = createApp({ db, config, pdf: extra.pdf, fx: extra.fx ?? TEST_FX, aiFactory: extra.aiFactory });
+  const app = createApp({ db, config, pdf: extra.pdf, fx: extra.fx ?? TEST_FX, aiFactory: extra.aiFactory, pdfText: extra.pdfText });
   return { db, url, app, config, close: drop };
 }
 

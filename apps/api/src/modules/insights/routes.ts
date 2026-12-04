@@ -77,7 +77,7 @@ export function sanitizeResponse(req: InsightsRequest, res: InsightsResponse): I
 export async function reserveAiSlot(
   db: Db,
   ai: { provider: { name: string }; monthlyLimit: number },
-  r: { kind: "explain" | "chat"; period: Period; hash: string; conversationId: string | null },
+  r: { kind: "explain" | "chat" | "extract"; period: Period; hash: string; conversationId: string | null },
 ): Promise<{ id: string | number; limited: boolean }> {
   return db.begin(async (tx) => {
     await tx`select pg_advisory_xact_lock(hashtext('ai_requests'))`;
