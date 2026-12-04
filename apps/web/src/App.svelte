@@ -11,6 +11,7 @@
   import Invoices from "./features/invoices/Invoices.svelte";
   import Insights from "./features/insights/Insights.svelte";
   import Settings from "./features/shortcuts/Settings.svelte";
+  import Assistant from "./features/assistant/Assistant.svelte";
 
   const TABS: { id: Tab; label: string; icon: string }[] = [
     { id: "home", label: "Pulpit", icon: "M12 3l9 8h-2.5v9h-5v-6h-3v6h-5v-9H3z" },
@@ -73,7 +74,7 @@
     </nav>
     <div>
       <header class="topbar" class:has-range={ranged}>
-        <div class="crumb">{TABS.find((t) => t.id === route.tab)?.label}</div>
+        <div class="crumb">{route.tab === "assistant" ? "Asystent AI" : TABS.find((t) => t.id === route.tab)?.label}</div>
         {#if ranged}<span class="drp-hint" aria-hidden="true">Okres</span><DateRangePicker bind:range />{/if}
         <button class="textbtn" onclick={logout}>Wyloguj</button>
       </header>
@@ -82,6 +83,7 @@
         {:else if route.tab === "entries"}<Entries {range} bind:scope {go} filter={route.query.f ?? ""} />
         {:else if route.tab === "invoices"}<Invoices {range} parts={route.parts} filter={route.query.f ?? ""} {go} />
         {:else if route.tab === "insights"}<Insights {range} />
+        {:else if route.tab === "assistant"}<Assistant {range} parts={route.parts} />
         {:else}<Settings parts={route.parts} {go} onLogout={logout} />{/if}
       </main>
     </div>

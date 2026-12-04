@@ -1,6 +1,7 @@
 // Hash routes, so back, refresh and links reach every screen: #invoices/<id>, #entries?f=uncategorized.
-export type Tab = "home" | "entries" | "invoices" | "insights" | "settings";
-const TABS: Tab[] = ["home", "entries", "invoices", "insights", "settings"];
+// "assistant" is the full AI chat view; it has no nav button and opens from the Pulpit and Analiza panels.
+export type Tab = "home" | "entries" | "invoices" | "insights" | "settings" | "assistant";
+const TABS: Tab[] = ["home", "entries", "invoices", "insights", "settings", "assistant"];
 // Links saved before the inbox layout.
 const LEGACY: Record<string, Tab> = { month: "home" };
 
