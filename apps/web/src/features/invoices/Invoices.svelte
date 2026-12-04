@@ -5,6 +5,7 @@
   import Chevron from "../../lib/Chevron.svelte";
   import InvoiceEditor from "./InvoiceEditor.svelte";
   import InvoiceDetail from "./InvoiceDetail.svelte";
+  import { rangeLabel, type Period } from "../../lib/range.ts";
 
   type Filter = "open" | "overdue" | "all" | "drafts";
   const FILTERS: { id: Filter; label: string }[] = [
@@ -13,7 +14,7 @@
     { id: "all", label: "Wszystkie" },
     { id: "drafts", label: "Szkice" },
   ];
-  let { parts = [], filter: f = "", go }: { parts?: string[]; filter?: string; go: (hash: string) => void } = $props();
+  let { range, parts = [], filter: f = "", go }: { range: Period; parts?: string[]; filter?: string; go: (hash: string) => void } = $props();
 
   let list = $state<any[]>([]);
   let receivables = $state<{ count: number; remainingMinor: number; byCurrency?: { currency: string; count: number; remainingMinor: number }[] } | null>(null);
@@ -45,7 +46,10 @@
   });
 
   const isOpen = (i: any) => i.status === "issued" && (i.remainingMinor ?? 0) > 0;
-  const shown = $derived(filter === "open" ? list.filter(isOpen) : filter === "overdue" ? list.filter(isOverdue) : filter === "drafts" ? list.filter((i) => i.status === "draft") : list);
+  // The header range filters by issue date. A draft without one stays visible. The tiles above count every invoice.
+  const inRange = (i: any) => !i.issueDate || (i.issueDate >= range.from && i.issueDate <= range.to);
+  const ranged = $derived(list.filter(inRange));
+  const shown = $derived(filter === "open" ? ranged.filter(isOpen) : filter === "overdue" ? ranged.filter(isOverdue) : filter === "drafts" ? ranged.filter((i) => i.status === "draft") : ranged);
   const SETTLE: Record<string, [string, string]> = { unpaid: ["Nieopłacona", "b-orange"], partially_paid: ["Częściowo", "b-blue"], paid: ["Opłacona", "b-green"], nothing_due: ["Brak należności", "b-gray"] };
   const KSEF: Record<string, [string, string]> = { not_sent: ["", ""], queued: ["KSeF: w kolejce", "b-blue"], submitted: ["KSeF: wysłana", "b-blue"], accepted: ["KSeF ✓", "b-green"], rejected: ["KSeF: odrzucona", "b-red"], needs_reconciliation: ["KSeF: wymaga uwagi", "b-orange"] };
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
@@ -55,7 +59,8 @@
   const overdueByCurrency = $derived(sumByCurrency(list.filter(isOverdue)));
   const overdueAny = $derived(overdueByCurrency.some((r) => r.remainingMinor > 0));
   const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", overdue: "Nic po terminie.", all: "Brak faktur.", drafts: "Brak szkiców." };
-  const countOf = (id: Filter) => (id === "open" ? counts.open : id === "overdue" ? counts.overdue : id === "drafts" ? counts.drafts : list.length);
+  const rangedCounts = $derived({ open: ranged.filter(isOpen).length, overdue: ranged.filter(isOverdue).length, drafts: ranged.filter((i) => i.status === "draft").length, all: ranged.length });
+  const countOf = (id: Filter) => rangedCounts[id];
 
   // Search, filters, sort and paging run on the client: the list endpoint returns every invoice.
   type Sort = "newest" | "oldest" | "due" | "amount";
@@ -112,7 +117,7 @@
   }
   // Any change to what is listed starts again from the first page.
   $effect(() => {
-    void [q, buyer, currency, ksef, sort, pageSize, filter];
+    void [q, buyer, currency, ksef, sort, pageSize, filter, range];
     page = 1;
   });
 </script>
@@ -164,6 +169,9 @@
           <select bind:value={sort} data-testid="invoice-sort">{#each SORTS as o}<option value={o.id}>{o.label}</option>{/each}</select>
         </label>
       </div>
+      {#if ranged.length < list.length}
+        <p class="footnote sec range-note" data-testid="invoice-range-note">{ranged.length} z {list.length} faktur w okresie {rangeLabel(range)}</p>
+      {/if}
       {#if active.length}
         <div class="active-f">
           <span class="footnote sec">{filtered.length} z {shown.length} faktur</span>
@@ -191,7 +199,7 @@
             <Chevron />
           </button>
         {:else}
-          <div class="row sec">{shown.length && active.length ? "Brak faktur dla tych filtrów." : EMPTY[filter]}</div>
+          <div class="row sec">{shown.length && active.length ? "Brak faktur dla tych filtrów." : !shown.length && list.length > ranged.length ? "Brak faktur w tym okresie." : EMPTY[filter]}</div>
         {/each}
       </div>
       {#if filtered.length > PAGE_SIZES[0]}

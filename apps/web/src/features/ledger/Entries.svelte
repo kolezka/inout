@@ -1,16 +1,17 @@
 <script lang="ts">
   import { get, errorText } from "../../lib/api.ts";
-  import MonthPicker from "../../lib/MonthPicker.svelte";
+  import { periodMonth, periodQuery, type Period } from "../../lib/range.ts";
   import ScopeSwitch from "../../lib/ScopeSwitch.svelte";
   import EntryList from "./EntryList.svelte";
   import TransactionSheet from "./TransactionSheet.svelte";
 
   type Scope = "" | "personal" | "business";
   type Filter = "" | "expense" | "income" | "uncategorized" | "shortcut";
-  let { month = $bindable(), scope = $bindable(), go, filter = "" }: { month: string; scope: Scope; go: (hash: string) => void; filter?: string } = $props();
+  let { range, scope = $bindable(), go, filter = "" }: { range: Period; scope: Scope; go: (hash: string) => void; filter?: string } = $props();
 
   const PAGE = 50;
   let txns = $state<any[]>([]);
+  let truncated = $state(false);
   let categories = $state<any[]>([]);
   let error = $state("");
   let query = $state("");
@@ -21,15 +22,16 @@
   async function load() {
     error = "";
     try {
-      const [t, c] = await Promise.all([get(`/transactions?month=${month}${scope ? `&scope=${scope}` : ""}`), get("/categories?includeArchived=1")]);
+      const [t, c] = await Promise.all([get(`/transactions?${periodQuery(range)}${scope ? `&scope=${scope}` : ""}`), get("/categories?includeArchived=1")]);
       txns = t.transactions;
+      truncated = !!t.truncated;
       categories = c.categories;
     } catch (e) {
       error = errorText(e);
     }
   }
   $effect(() => {
-    month;
+    range;
     scope;
     limit = PAGE;
     load();
@@ -48,19 +50,19 @@
     txns.filter(FILTERS.find((x) => x.id === f)!.test).filter((t) => !needle || `${t.description ?? ""} ${t.merchant ?? ""}`.toLocaleLowerCase("pl").includes(needle)),
   );
   const setFilter = (id: Filter) => go(id ? `entries?f=${id}` : "entries");
-  const EMPTY: Record<Filter, string> = {
-    "": "Brak wpisów w tym miesiącu.",
-    expense: "Brak wydatków w tym miesiącu.",
-    income: "Brak wpływów w tym miesiącu.",
+  const inThis = $derived(periodMonth(range) ? "w tym miesiącu" : "w tym okresie");
+  const EMPTY: Record<Filter, string> = $derived({
+    "": `Brak wpisów ${inThis}.`,
+    expense: `Brak wydatków ${inThis}.`,
+    income: `Brak wpływów ${inThis}.`,
     uncategorized: "Każdy wpis ma kategorię.",
     shortcut: "Brak wpisów ze skrótu iOS.",
-  };
+  });
   const PLUS = "M12 5v14M5 12h14";
 </script>
 
 <div class="ph">
   <h1>Wpisy</h1>
-  <MonthPicker bind:month />
   <ScopeSwitch bind:scope />
   <button class="btn hide-phone" data-testid="add" onclick={() => (editing = null)}>
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d={PLUS} /></svg>Dodaj wpis
@@ -88,7 +90,7 @@
       />
     </div>
     <div class="toolbar" style="border-bottom:0;border-top:1px solid var(--split);justify-content:space-between">
-      <span class="footnote sec">Pokazano {Math.min(limit, shown.length)} z {shown.length} · strefa Europe/Warsaw</span>
+      <span class="footnote sec">Pokazano {Math.min(limit, shown.length)} z {shown.length}{truncated ? " (pierwsze 1000, zawęź okres)" : ""} · strefa Europe/Warsaw</span>
       {#if shown.length > limit}<button class="textbtn" onclick={() => (limit += PAGE)}>Pokaż kolejne {Math.min(PAGE, shown.length - limit)}</button>{/if}
     </div>
   </section>

@@ -465,9 +465,61 @@ try {
     await page.reload();
     await page.waitFor("!!document.querySelector('[data-testid=txns]')");
     if ((await page.text("[data-testid=txns]")).includes("Offline e2e")) throw new Error("offline entry was stored");
-    // Empty month shows a clear empty state instead of zeros only.
-    await page.click("button[aria-label='Następny miesiąc']");
-    await page.waitFor("document.body.textContent.includes('Brak wpisów w tym miesiącu.')");
+    // The current month cannot step into the future.
+    await page.waitFor("document.querySelector(\"button[aria-label='Następny okres']\")?.disabled === true");
+  });
+
+  await step("date range picker: Od/Do, shared across screens, steps by length, calendar, presets", async () => {
+    const label = () => page.text("[data-testid=range-label]");
+    const want = async (text: string) => page.waitFor(`document.querySelector('[data-testid=range-label]')?.textContent.includes(${JSON.stringify(text)})`);
+    const esc = () => page.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true");
+    const month = await label();
+    await page.click(".sidebar button", "Pulpit");
+    // A reversed range is refused in the popover and nothing changes.
+    await page.click("[data-testid=range-label]");
+    await page.fill("[data-testid=range-from]", "2001-01-03");
+    await page.fill("[data-testid=range-to]", "2001-01-01");
+    await page.click("[data-testid=range-apply]");
+    await page.waitFor("document.querySelector('.drp-pop [role=alert]')?.textContent.includes('Koniec jest przed początkiem.')");
+    if ((await label()) !== month) throw new Error("reversed range was applied");
+    // An empty week: empty state in period wording, both on Pulpit and Wpisy.
+    await page.fill("[data-testid=range-to]", "2001-01-09");
+    await page.click("[data-testid=range-apply]");
+    await want("3–9 sty 2001");
+    await want("7 dni");
+    await page.waitFor("!document.querySelector('.drp-pop')");
+    await page.waitFor("document.body.textContent.includes('Brak wydatków w tym okresie.')");
+    await page.click(".sidebar button", "Wpisy");
+    await page.waitFor("document.body.textContent.includes('Brak wpisów w tym okresie.')");
+    await want("3–9 sty 2001");
+    // A 7-day range steps back by 7 days; Analiza compares it with the 7 days before.
+    await page.click("button[aria-label='Poprzedni okres']");
+    await want("27 gru 2000 – 2 sty 2001");
+    await page.click(".sidebar button", "Analiza");
+    await page.waitFor("document.querySelector('.hero')?.textContent.includes('vs 20–26 gru 2000')");
+    // Calendar: clicking the end before the start swaps them.
+    await page.click("[data-testid=range-label]");
+    await page.click("button.day[aria-label='10 styczeń']");
+    await page.click("button.day[aria-label='5 styczeń']");
+    await page.click("[data-testid=range-apply]");
+    await want("5–10 sty 2001");
+    await want("6 dni");
+    // Escape closes without applying.
+    await page.click("[data-testid=range-label]");
+    await page.waitFor("!!document.querySelector('.drp-pop')");
+    await esc();
+    await page.waitFor("!document.querySelector('.drp-pop')");
+    // The invoice list counts only invoices issued in the range.
+    await page.click(".sidebar button", "Faktury");
+    await page.waitFor("document.querySelector('[data-testid=invoice-range-note]')?.textContent.startsWith('0 z ')");
+    // Screens without a date (Ustawienia) have no range picker.
+    await page.click(".sidebar button", "Ustawienia");
+    await page.waitFor("!document.querySelector('.drp')");
+    // Preset back to this month for the rest of the run.
+    await page.click(".sidebar button", "Pulpit");
+    await page.click("[data-testid=range-label]");
+    await page.click(".drp-presets button", "Ten miesiąc");
+    await want(month);
   });
 
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
@@ -490,6 +542,15 @@ try {
         }
         const tag = `${w}-${dark ? "dark" : "light"}`;
         const nav = (label: string) => page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
+        // Range picker popover, open on Wpisy.
+        await nav("Wpisy");
+        await page.click("[data-testid=range-label]");
+        await page.waitFor("!!document.querySelector('.drp-pop .day')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `range picker ${tag}`);
+        await page.screenshot(join(ART, `visual-range-${tag}.png`));
+        await page.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true");
+        await page.waitFor("!document.querySelector('.drp-pop')");
         // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
         await nav("Pulpit");
         await page.click("[data-testid=add]");
