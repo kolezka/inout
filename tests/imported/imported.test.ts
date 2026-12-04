@@ -377,3 +377,14 @@ describe("direction on delete", () => {
     await settleExtractions();
   });
 });
+
+describe("pdf route without a renderer", () => {
+  test("an imported invoice answers 404 original-file, not 503", async () => {
+    const { createApp } = await import("../../apps/api/src/app.ts");
+    const bare = createApp({ db: ctx.db, config: ctx.config });
+    const up = await accepted();
+    const r = await bare.fetch(new Request(`${ORIGIN}/api/v1/invoicing/invoices/${up.invoiceId}/pdf`, { headers: { cookie: c.cookie } }));
+    expect(r.status).toBe(404);
+    expect(((await r.json()) as any).error.message).toContain("original file");
+  });
+});

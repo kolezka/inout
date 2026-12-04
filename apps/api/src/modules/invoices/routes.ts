@@ -209,10 +209,10 @@ export function invoiceRoutes() {
   r.get("/invoices/:id/pdf", async (c) => {
     const deps = c.get("deps");
     const id = uuid(c.req.param("id"), "id");
-    if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
     const [inv] = await deps.db`select number, status, origin from invoices where id = ${id}`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.origin === "imported") throw importedNoDocument();
+    if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
     // Issued: rendered from the stored, hashed document, so the PDF always matches it.
     const html = await buildPreview(deps.db, id);
     const pdf = await deps.pdf.render(html);
