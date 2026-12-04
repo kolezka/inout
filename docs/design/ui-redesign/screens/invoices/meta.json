@@ -1,0 +1,27 @@
+{
+  "title": "Faktury: Nord",
+  "direction": "Arctic, low-saturation blue-greys. Calm, frost-blue accent, muted aurora statuses.",
+  "status": "selected",
+  "variant": "nord",
+  "versions": {
+    "v1": {},
+    "v2": {
+      "parent": {
+        "draft": "nord",
+        "version": 1
+      }
+    },
+    "v3": {
+      "parent": {
+        "draft": "nord",
+        "version": 2
+      }
+    }
+  },
+  "tokens": "Nord: light bg #e5e9f0 card #eceff4 text #2e3440 accent #3f5d85; dark bg #2e3440 card #3b4252 text #eceff4 accent #88c0d0; sidebar #242933.",
+  "proposed": [
+    "Header date range on Faktury filters by issue date; the list API returns all invoices, so this can be done client-side now.",
+    "Received invoices with upload and automatic field extraction: needs a cost-invoice model (supplier, number, dates, net/VAT/gross, lines, bank account), file storage for attachments, an extraction step (PDF text layer first, OCR/vision model for images and scans) that returns values with per-field confidence, and a review state; nothing is saved as a cost until the user accepts."
+  ],
+  "notes": "Built from tokyo-night v1 with tools/palettes.py (nord) appended; layout identical. Chosen palette (2026-11-30). Root on the canvas since tokyo-night moved to archive/drafts/invoices/tokyo-night (v1 was built from tokyo-night v1). v2: date range picker moved to the top bar (global, shared across Pulpit/Wpisy/Faktury/Analiza); on phone the bar shows only the picker. Picker closed, custom range. Issue-date filter removed from the list filters: the header range filters invoices by issue date. Shown with a custom range (1 wrz 2025 – 30 lis 2026) to match the example list. v3: Wystawione/Otrzymane switch (shown on Otrzymane), 'Dodaj otrzymaną' button and dropzone for PDF/images, received list with attachment name, 'Do sprawdzenia' status with read-confidence line, a processing row; received KPIs. Example data."
+}
