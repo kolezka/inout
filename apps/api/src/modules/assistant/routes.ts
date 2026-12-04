@@ -99,10 +99,11 @@ export function assistantRoutes() {
     const period: Period = { from: conv.from, to: conv.to };
     const ctx = await buildContext(deps.db, period);
 
+    // Bun 1.4.0 (the production image) has no sql.json(); a plain object binds as jsonb on every version.
     const save = async (status: string, body: unknown) => {
       const rows = await deps.db.begin(async (tx) => {
-        const u = await tx`insert into ai_messages (conversation_id, role, body) values (${conv.id}, 'user', ${tx.json({ text: question })}) returning *`;
-        const a = await tx`insert into ai_messages (conversation_id, role, status, body) values (${conv.id}, 'assistant', ${status}, ${tx.json(body as any)}) returning *`;
+        const u = await tx`insert into ai_messages (conversation_id, role, body) values (${conv.id}, 'user', ${{ text: question } as any}) returning *`;
+        const a = await tx`insert into ai_messages (conversation_id, role, status, body) values (${conv.id}, 'assistant', ${status}, ${body as any}) returning *`;
         await tx`update ai_conversations set updated_at = now(), title = case when title = 'Nowa rozmowa' then ${question.slice(0, 60)} else title end where id = ${conv.id}`;
         return [u[0], a[0]];
       });
