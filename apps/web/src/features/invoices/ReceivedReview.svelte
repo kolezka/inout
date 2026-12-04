@@ -198,6 +198,8 @@
   {#if error}<p class="error" role="alert" data-testid="received-error">{error}</p>{/if}
   {#if issued && inv?.sellerMismatch && inv.status === "review"}
     <p class="notice warn-box" role="alert" data-testid="imported-seller-mismatch">NIP sprzedawcy na dokumencie nie jest Twoim NIP-em. To może być faktura otrzymana, nie wystawiona. Jeśli tak, odrzuć plik i dodaj go w zakładce Otrzymane.</p>
+  {:else if issued && inv && inv.sellerMismatch === null && inv.status === "review" && !inv.extractionError}
+    <p class="notice" data-testid="imported-seller-unknown">Nie odczytano NIP sprzedawcy. Sprawdź, czy to faktura wystawiona przez Ciebie.</p>
   {/if}
   {#if issued && inv?.invoiceId}
     <p class="notice" data-testid="imported-accepted">Faktura jest już na liście wystawionych. Plik zostaje jako jej oryginał.</p>
