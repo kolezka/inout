@@ -1,0 +1,13 @@
+{
+  "title": "Sprawdź fakturę: Nord",
+  "direction": "Review screen after uploading a received invoice: document preview with highlighted sources on the left, auto-filled form on the right; user accepts or edits then accepts.",
+  "status": "selected",
+  "variant": "nord",
+  "versions": {
+    "v1": {}
+  },
+  "proposed": [
+    "Extraction review: per-field confidence from the extractor (low confidence shown yellow with the reason), field-to-document highlight, supplier matching by NIP/VAT ID with category suggestion from history, sum check of lines vs total, queue of documents to review."
+  ],
+  "notes": "New screen, no current-app equivalent. Root draft (no parent). Shell taken from invoice-detail nord v1. Example data: JetBrains invoice from a phone photo with two uncertain fields (due date, IBAN)."
+}

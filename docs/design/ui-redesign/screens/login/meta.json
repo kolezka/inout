@@ -1,0 +1,12 @@
+{
+  "title": "Logowanie: Nord",
+  "direction": "Arctic, low-saturation blue-greys. Calm, frost-blue accent, muted aurora statuses.",
+  "status": "selected",
+  "variant": "nord",
+  "versions": {
+    "v1": {}
+  },
+  "tokens": "Nord: light bg #e5e9f0 card #eceff4 text #2e3440 accent #3f5d85; dark bg #2e3440 card #3b4252 text #eceff4 accent #88c0d0; sidebar #242933.",
+  "proposed": [],
+  "notes": "Built from tokyo-night v1 with tools/palettes.py (nord) appended; layout identical. Chosen palette (2026-11-30). Root on the canvas since tokyo-night moved to archive/drafts/login/tokyo-night (v1 was built from tokyo-night v1)."
+}
