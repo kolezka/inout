@@ -69,6 +69,25 @@ export function sanitizeResponse(req: InsightsRequest, res: InsightsResponse): I
   };
 }
 
+/**
+ * Records an AI call before it is made. Reserving under a lock means parallel calls cannot overshoot
+ * the monthly limit; explanations and chat answers share it.
+ */
+export async function reserveAiSlot(
+  db: Db,
+  ai: { provider: { name: string }; monthlyLimit: number },
+  r: { kind: "explain" | "chat"; period: Period; hash: string; conversationId: string | null },
+): Promise<{ id: string | number; limited: boolean }> {
+  return db.begin(async (tx) => {
+    await tx`select pg_advisory_xact_lock(hashtext('ai_requests'))`;
+    const [{ n }] = await tx`select count(*)::int as n from ai_requests where at > date_trunc('month', now()) and outcome <> 'limited'`;
+    const outcome = n >= ai.monthlyLimit ? "limited" : "pending";
+    const [row] = await tx`insert into ai_requests (kind, conversation_id, period_from, period_to, provider, outcome, request_sha256)
+      values (${r.kind}, ${r.conversationId}, ${r.period.from}, ${r.period.to}, ${ai.provider.name}, ${outcome}, ${r.hash}) returning id`;
+    return { id: row.id, limited: outcome === "limited" };
+  });
+}
+
 export function insightsRoutes() {
   const r = new Hono<Env>();
   r.use("*", requireSession);
@@ -93,14 +112,7 @@ export function insightsRoutes() {
     }
     const { request, toLocal } = providerView(ctx);
     const reqHash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
-    // Reserve a slot under a lock before calling out, so parallel calls cannot overshoot the monthly limit.
-    const slot = await deps.db.begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtext('ai_requests'))`;
-      const [{ n }] = await tx`select count(*)::int as n from ai_requests where at > date_trunc('month', now()) and outcome <> 'limited'`;
-      const outcome = n >= ai.monthlyLimit ? "limited" : "pending";
-      const [row] = await tx`insert into ai_requests (period_from, period_to, provider, outcome, request_sha256) values (${period.from}, ${period.to}, ${ai.provider.name}, ${outcome}, ${reqHash}) returning id`;
-      return { id: row.id, limited: outcome === "limited" };
-    });
+    const slot = await reserveAiSlot(deps.db, ai, { kind: "explain", period, hash: reqHash, conversationId: null });
     if (slot.limited) return c.json({ status: "limited", context: ctx, explanation: null });
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), ai.timeoutMs);

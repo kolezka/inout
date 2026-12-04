@@ -120,6 +120,7 @@ describe("insights provider failures", () => {
   const slow: InsightsProvider = {
     name: "slow",
     explain: (_r, signal) => new Promise((_, rej) => signal.addEventListener("abort", () => rej(new Error("aborted")))),
+    chat: (_r, signal) => new Promise((_, rej) => signal.addEventListener("abort", () => rej(new Error("aborted")))),
   };
   beforeAll(async () => {
     ctx = await setup({ ai: { provider: slow, monthlyLimit: 10, timeoutMs: 200 } });

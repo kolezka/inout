@@ -35,4 +35,27 @@ export interface InsightsResponse {
 export interface InsightsProvider {
   name: string;
   explain(req: InsightsRequest, signal: AbortSignal): Promise<InsightsResponse>;
+  chat(req: ChatRequest, signal: AbortSignal): Promise<ChatResponse>;
+}
+
+/** One earlier turn. Assistant turns are the provider's own answer templates, never rendered numbers. */
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface ChatRequest {
+  context: InsightsRequest;
+  history: ChatTurn[];
+  /** The owner's question with long numbers and e-mail addresses already redacted. */
+  question: string;
+}
+
+/**
+ * `answer` holds no digits of its own: amounts appear only as {{metricId:field}} placeholders
+ * that the app fills with the numbers it computed.
+ */
+export interface ChatResponse {
+  answer: string;
+  metricIds: string[];
 }
