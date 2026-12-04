@@ -67,6 +67,11 @@
     e.preventDefault();
     run(() => put("/invoicing/seller", seller), "Zapisano dane sprzedawcy.");
   };
+  // Side nav scrolls within the page; the hash stays #settings so routing is untouched.
+  function jump(e: Event, id: string) {
+    e.preventDefault();
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   const revokeOthers = () => run(() => post("/auth/sessions/revoke-others"), "Wylogowano inne sesje.");
 </script>
 
@@ -80,10 +85,65 @@
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if saved}<p class="notice" role="status" style="margin-top:12px">{saved}</p>{/if}
 
-  <div class="cols">
-    <div>
-      <section>
-        <div class="group-h">Skróty iOS (Apple Wallet)</div>
+  <div class="slayout">
+    <nav class="snav" aria-label="Sekcje ustawień">
+      <span class="snav-h">Firma</span>
+      <a href="#settings" onclick={(e) => jump(e, "s-firma")}>Sprzedawca i faktury</a>
+      <span class="snav-h">Aplikacja</span>
+      <a href="#settings" onclick={(e) => jump(e, "s-wpisy")}>Wpisy</a>
+      <a href="#settings" onclick={(e) => jump(e, "s-urzadzenia")}>Urządzenia</a>
+      <a href="#settings" onclick={(e) => jump(e, "s-konto")}>Konto</a>
+    </nav>
+
+    <div class="scontent">
+      <h2 class="sgroup-h">Firma</h2>
+      <section class="sset" id="s-firma">
+        <h3 class="title3">Sprzedawca i faktury</h3>
+        <p class="footnote sec">Dane na fakturach i w KSeF.</p>
+        <form class="card sform" onsubmit={saveSeller}>
+          <div class="sform-top">
+            <Tile tile={MISC.seller} />
+            <span class="grow">{seller.name || "Dane sprzedawcy"}<span class="footnote sec" style="display:block">KSeF {env === "test" ? "testowy" : "produkcyjny"}</span></span>
+            <span class="badge {sellerConfirmed ? 'b-green' : 'b-orange'}">{sellerConfirmed ? "Potwierdzone" : "Niepotwierdzone"}</span>
+          </div>
+          <div class="sgrid">
+            <div class="sf full"><label for="sn">Nazwa</label><input id="sn" bind:value={seller.name} required /></div>
+            <div class="sf"><label for="snip">NIP</label><input id="snip" inputmode="numeric" bind:value={seller.nip} required /></div>
+            <div class="sf">
+              <label for="sv">VAT</label>
+              <select id="sv" bind:value={seller.vatStatus}><option value="vat">Czynny podatnik VAT</option><option value="exempt">Zwolniony</option></select>
+            </div>
+            {#if seller.vatStatus === "exempt"}<div class="sf full"><label for="se">Podstawa zwolnienia</label><input id="se" bind:value={seller.exemptionBasis} required /></div>{/if}
+            <div class="sf"><label for="sa1">Adres</label><input id="sa1" bind:value={seller.addressLine1} required /></div>
+            <div class="sf"><label for="sa2">Adres c.d.</label><input id="sa2" bind:value={seller.addressLine2} /></div>
+            <div class="sf full"><label for="sb">Konto bankowe</label><input id="sb" bind:value={seller.bankAccount} /></div>
+          </div>
+          <div class="sform-f">
+            <span class="footnote sec">{sellerConfirmed ? "Dane potwierdzone." : "Produkcja KSeF jest zablokowana do czasu potwierdzenia danych."} Zmiana danych nie zmienia wystawionych faktur.</span>
+            <button class="btn" type="submit">Zapisz dane sprzedawcy</button>
+          </div>
+        </form>
+        <div class="group mt">
+          <button class="row" onclick={() => go("settings/templates")} data-testid="open-templates"><Tile tile={MISC.doc} /><span class="grow">Szablony faktur<span class="footnote sec" style="display:block">Wygląd dokumentu i PDF</span></span><Chevron /></button>
+        </div>
+      </section>
+
+      <h2 class="sgroup-h">Aplikacja</h2>
+      <section class="sset" id="s-wpisy">
+        <h3 class="title3">Wpisy</h3>
+        <div class="group">
+          <button class="row" onclick={() => go("settings/categories")} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
+        </div>
+      </section>
+
+      <section class="sset" id="s-urzadzenia">
+        <h3 class="title3">Urządzenia</h3>
+        <p class="footnote sec">Skrót iOS dodaje wpisy z Apple Wallet.</p>
+        <ol class="dsteps">
+          <li><b>Dodaj urządzenie</b><span class="footnote sec">Dostaniesz jednorazowy token.</span></li>
+          <li><b>Zainstaluj skrót</b><span class="footnote sec">Otwórz link na iPhonie, wklej adres i token.</span></li>
+          <li><b>Włącz automatyzację</b><span class="footnote sec">Skróty: Automatyzacja → + → Transakcja → InOut.</span></li>
+        </ol>
         {#if shownToken}
           <div class="notice" data-testid="device-token" style="margin-bottom:8px">
             <p class="headline">Token dla „{shownToken.label}”</p>
@@ -108,7 +168,7 @@
           <div class="row"><label for="dl">Nazwa</label><input id="dl" bind:value={label} maxlength="60" /></div>
           <button class="row" onclick={addDevice} data-testid="add-device"><span class="grow link">Dodaj urządzenie</span></button>
         </div>
-        <div class="group" style="margin-top:12px">
+        <div class="group mt">
           {#if shortcut.url}
             <a class="row" href={shortcut.url} target="_blank" rel="noopener" data-testid="shortcut-link"><Tile tile={MISC.phone} /><span class="grow link">Dodaj skrót na iPhone'a<span class="footnote sec" style="display:block">Otwórz na iPhonie. Skróty zapytają o adres i token.</span></span><Chevron /></a>
           {:else}
@@ -117,46 +177,15 @@
           <a class="row" href="/api/v1/devices/shortcut-file" download="InOut.shortcut" data-testid="shortcut-file"><Tile tile={MISC.doc} /><span class="grow link">Pobierz plik skrótu (do podpisania na Macu)<span class="footnote sec" style="display:block">shortcuts sign --mode anyone --input InOut.shortcut --output InOut-signed.shortcut</span></span></a>
           <div class="row"><span class="grow ellip">Adres<span class="footnote sec" style="display:block">{shortcut.host}</span></span><button class="textbtn" onclick={() => navigator.clipboard?.writeText(shortcut.host)}>Kopiuj</button></div>
         </div>
-        <div class="group-f">Kolejność: Dodaj urządzenie, skopiuj token, otwórz link na iPhonie i wklej adres oraz token. Potem w Skrótach: Automatyzacja → + → Transakcja → uruchom skrót InOut. Instrukcja: ios/README.md.</div>
+        <p class="group-f">Instrukcja: ios/README.md.</p>
       </section>
 
-      <section>
-        <div class="group-h">Wpisy</div>
-        <div class="group">
-          <button class="row" onclick={() => go("settings/categories")} data-testid="open-categories"><Tile tile={MISC.doc} /><span class="grow">Kategorie<span class="footnote sec" style="display:block">Dodawanie, zmiana nazw, archiwum</span></span><Chevron /></button>
-          <button class="row" onclick={() => go("settings/templates")} data-testid="open-templates"><Tile tile={MISC.doc} /><span class="grow">Szablony faktur<span class="footnote sec" style="display:block">Wygląd dokumentu i PDF</span></span><Chevron /></button>
-        </div>
-      </section>
-
-      <section>
-        <div class="group-h">Konto</div>
+      <section class="sset" id="s-konto">
+        <h3 class="title3">Konto</h3>
         <div class="group">
           <button class="row" onclick={revokeOthers}><Tile tile={MISC.lock} /><span class="grow">Wyloguj inne sesje</span></button>
           <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--bad)">Wyloguj</span></button>
         </div>
-      </section>
-    </div>
-
-    <div>
-      <section>
-        <div class="group-h">Sprzedawca (faktury)</div>
-        <form onsubmit={saveSeller}>
-          <div class="group">
-            <div class="row"><Tile tile={MISC.seller} /><span class="grow">{seller.name || "Dane sprzedawcy"}<span class="footnote sec" style="display:block">{sellerConfirmed ? "Potwierdzone" : "Niepotwierdzone"} · KSeF {env === "test" ? "testowy" : "produkcyjny"}</span></span></div>
-            <div class="row"><label for="sn">Nazwa</label><input id="sn" bind:value={seller.name} required /></div>
-            <div class="row"><label for="snip">NIP</label><input id="snip" inputmode="numeric" bind:value={seller.nip} required /></div>
-            <div class="row"><label for="sa1">Adres</label><input id="sa1" bind:value={seller.addressLine1} required /></div>
-            <div class="row"><label for="sa2">Adres c.d.</label><input id="sa2" bind:value={seller.addressLine2} /></div>
-            <div class="row"><label for="sb">Konto</label><input id="sb" bind:value={seller.bankAccount} /></div>
-            <div class="row">
-              <label for="sv">VAT</label>
-              <select id="sv" bind:value={seller.vatStatus}><option value="vat">Czynny podatnik VAT</option><option value="exempt">Zwolniony</option></select>
-            </div>
-            {#if seller.vatStatus === "exempt"}<div class="row"><label for="se">Podstawa</label><input id="se" bind:value={seller.exemptionBasis} required /></div>{/if}
-          </div>
-          <div class="group-f">{sellerConfirmed ? "Dane potwierdzone." : "Produkcja KSeF jest zablokowana do czasu potwierdzenia danych."} Zmiana danych nie zmienia wystawionych faktur.</div>
-          <button class="btn block" style="margin-top:12px" type="submit">Zapisz dane sprzedawcy</button>
-        </form>
       </section>
     </div>
   </div>
