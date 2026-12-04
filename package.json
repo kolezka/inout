@@ -15,7 +15,8 @@
     "owner": "bun run scripts/owner.ts",
     "check": "tsc --noEmit -p .",
     "check:web": "bun run scripts/check-web.ts",
-    "test:e2e": "bun run tests/e2e/run.ts"
+    "test:e2e": "bun run tests/e2e/run.ts",
+    "lint:openapi": "bun run scripts/lint-openapi.ts"
   },
   "dependencies": {
     "hono": "4.13.23",

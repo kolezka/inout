@@ -1,0 +1,10 @@
+# Used by `bun run lint:openapi`. Each rule turned off below was checked against the code and is a false positive.
+extends:
+  - recommended
+rules:
+  # The project has no license; stating one in the spec would be a false claim.
+  info-license: off
+  # Health probes take no input and never answer 4xx (app.ts mounts them before auth and body checks only touch POST).
+  operation-4xx-response: off
+  # /invoicing/templates/{id}/default is POST and /invoicing/templates/preview/{token} is GET, so no request matches both.
+  no-ambiguous-paths: off
