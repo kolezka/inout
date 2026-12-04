@@ -557,7 +557,7 @@ export interface ImportedInvoiceInput {
   buyerAddress: string | null;
 }
 
-const IMPORT_RATES: readonly string[] = ["23", "8", "5", "0", "zw"];
+const IMPORT_RATES: readonly string[] = ["23", "8", "5", "0", "zw", "np I", "np II"];
 
 /**
  * Totals of an imported invoice as the document states them. Lines are kept only when they have a net amount

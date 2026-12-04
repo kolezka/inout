@@ -303,3 +303,29 @@ describe("guards on imported invoices", () => {
     expect(i.body.number).toBe(`TEST-FV/${next + 1}/2026`);
   });
 });
+
+describe("np lines", () => {
+  const npAnswer = () => ({ ...answer({ net: f("1 000,00"), vat: f("0,00"), gross: f("1 000,00") }), lines: [{ name: "Usługa poza krajem", net: "1000,00", vatRate: "np", gross: "1000,00" }] });
+
+  test("a bare np read by the model stays for review but blocks accept until np I or np II is chosen", async () => {
+    raw = npAnswer;
+    const inv = await uploaded();
+    expect(inv.lines[0].vatRate).toBe("np");
+    const r = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv));
+    expect(r.status).toBe(400);
+    expect(r.body.error.details.field).toBe("lines.0.vatRate");
+    const ok = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { lines: [{ ...inv.lines[0], vatRate: "np II" }] }));
+    expect(ok.status).toBe(200);
+    const detail = (await c.get(`/api/v1/invoicing/invoices/${ok.body.invoice.invoiceId}`)).body;
+    expect(detail.lines).toHaveLength(1);
+    expect(detail.totals.byRate).toEqual([{ vatRate: "np II", netMinor: 100000, vatMinor: 0, grossMinor: 100000 }]);
+  });
+
+  test("received uploads keep the plain np rate", async () => {
+    raw = npAnswer;
+    const r = await uploaded("/api/v1/invoicing/received");
+    expect(r.lines[0].vatRate).toBe("np");
+    const bad = await c.put(`/api/v1/invoicing/received/${r.id}`, { version: r.version, supplierName: "X", lines: [{ name: "a", netMinor: 1, vatRate: "np I", grossMinor: 1 }] });
+    expect(bad.status).toBe(400);
+  });
+});

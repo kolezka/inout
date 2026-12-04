@@ -1,4 +1,4 @@
-import { ISSUED_FIELDS, RECEIVED_CURRENCIES } from "../../../../../packages/domain/src/received.ts";
+import { ISSUED_FIELDS, ISSUED_VAT_RATES, RECEIVED_CURRENCIES } from "../../../../../packages/domain/src/received.ts";
 import { arrayOf, errors, jsonBody, jsonResponse, noContent, nullable, object, pathId, ref, type ModuleSpec } from "../common.ts";
 
 const minor = nullable({ type: "integer", minimum: 0, maximum: 10_000_000_000, description: "Minor units" });
@@ -10,6 +10,12 @@ const TAG = "Imported issued invoices";
 export const issued: ModuleSpec = {
   tag: { name: TAG, description: "Sales invoices issued outside the app, uploaded as PDF or image, read by AI, reviewed and recorded as receivables. Never sent to KSeF." },
   schemas: {
+    IssuedLine: object({
+      name: { type: "string", maxLength: 300 },
+      netMinor: minor,
+      vatRate: { ...nullable({ type: "string", enum: [...ISSUED_VAT_RATES] }), description: "A bare np may be saved in review; accept needs np I or np II." },
+      grossMinor: minor,
+    }),
     IssuedExtraction: object({
       fields: {
         type: "object",
@@ -20,7 +26,7 @@ export const issued: ModuleSpec = {
           reason: nullable({ type: "string", description: "Why the field needs checking, in Polish." }),
         }),
       },
-      lines: arrayOf(ref("ReceivedLine")),
+      lines: arrayOf(ref("IssuedLine")),
       buyerCountry: nullable({ type: "string" }),
       linesMatchTotal: nullable({ type: "boolean" }),
       sellerMismatch: { ...nullable({ type: "boolean" }), description: "True when the seller NIP read from the document is not the owner's; null when either is missing." },
@@ -49,7 +55,7 @@ export const issued: ModuleSpec = {
       netMinor: nullable(ref("AmountMinor")),
       vatMinor: nullable(ref("AmountMinor")),
       grossMinor: nullable(ref("AmountMinor")),
-      lines: arrayOf(ref("ReceivedLine")),
+      lines: arrayOf(ref("IssuedLine")),
       linesMatchTotal: nullable({ type: "boolean" }),
       invoiceId: { ...nullable(ref("Uuid")), description: "The issued invoice created on accept." },
       acceptedAt: nullable(ref("Instant")),
@@ -71,7 +77,7 @@ export const issued: ModuleSpec = {
         netMinor: minor,
         vatMinor: minor,
         grossMinor: minor,
-        lines: { ...arrayOf(ref("ReceivedLine")), maxItems: 100 },
+        lines: { ...arrayOf(ref("IssuedLine")), maxItems: 100 },
       },
       ["buyerName", "buyerTaxId", "number", "issueDate", "saleDate", "dueDate", "currency", "netMinor", "vatMinor", "grossMinor", "lines"],
     ),

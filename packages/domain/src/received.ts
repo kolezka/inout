@@ -7,6 +7,8 @@ import { parseTaxId, TaxIdError } from "./parties.ts";
 export const RECEIVED_CURRENCIES = ["PLN", "EUR", "USD"] as const;
 export type ReceivedCurrency = (typeof RECEIVED_CURRENCIES)[number];
 export const RECEIVED_VAT_RATES = ["23", "8", "5", "0", "zw", "np"] as const;
+/** Rates of an issued invoice line. A bare "np" read by the model may stay in review but blocks accept. */
+export const ISSUED_VAT_RATES = ["23", "8", "5", "0", "zw", "np I", "np II", "np"] as const;
 
 /** Fields shown on the review screen, in order. */
 export const RECEIVED_FIELDS = ["supplierName", "supplierTaxId", "number", "issueDate", "dueDate", "currency", "netMinor", "vatMinor", "grossMinor", "bankAccount"] as const;
@@ -237,13 +239,14 @@ function crossCheck(fields: Record<CommonField, FieldRead>) {
   if (net !== null && vat !== null && gross !== null && net + vat !== gross) flag("grossMinor", "Netto + VAT nie równa się brutto.");
 }
 
-function readLines(r: Partial<RawExtraction>): LineRead[] {
+function readLines(r: Partial<RawExtraction>, issued = false): LineRead[] {
   return (Array.isArray(r.lines) ? r.lines : []).slice(0, 100).map((l: any) => {
     const rate = clip(l?.vatRate, 10).replace(/%$/, "").trim().toLowerCase();
+    const np = issued ? ({ "np i": "np I", "np ii": "np II" } as Record<string, string>)[rate.replace(/\s+/g, " ")] : undefined;
     return {
       name: clip(l?.name, 300),
       netMinor: parseReadAmount(clip(l?.net, 40)),
-      vatRate: (RECEIVED_VAT_RATES as readonly string[]).includes(rate) ? rate : rate.startsWith("np") ? "np" : null,
+      vatRate: np ?? ((RECEIVED_VAT_RATES as readonly string[]).includes(rate) ? rate : rate.startsWith("np") ? "np" : null),
       grossMinor: parseReadAmount(clip(l?.gross, 40)),
     };
   }).filter((l) => l.name || l.grossMinor !== null);
@@ -320,7 +323,7 @@ export function normalizeIssuedExtraction(raw: unknown, ownerNip: string | null)
   const { r, rf } = rawFieldsOf(raw);
   const { fields, country } = readFields(rf, ISSUED_SPEC);
   crossCheck(fields);
-  const lines = readLines(r);
+  const lines = readLines(r, true);
   return {
     fields,
     lines,

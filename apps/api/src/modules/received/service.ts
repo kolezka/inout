@@ -16,6 +16,7 @@ import {
   RECEIVED_CURRENCIES,
   RECEIVED_FIELDS,
   RECEIVED_VAT_RATES,
+  ISSUED_VAT_RATES,
   linesMatch,
   lowFields,
   normalizeBankAccount,
@@ -365,7 +366,7 @@ function optMinor(v: unknown, k: string): number | null {
   return v;
 }
 
-export function parseReview(body: unknown): ReviewInput {
+export function parseReview(body: unknown, rates: readonly string[] = RECEIVED_VAT_RATES): ReviewInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw bad("body", "Body must be a JSON object");
   const o = body as Record<string, unknown>;
   if (typeof o.version !== "number" || !Number.isSafeInteger(o.version)) throw bad("version", "version is required");
@@ -395,7 +396,7 @@ export function parseReview(body: unknown): ReviewInput {
     const x = l as Record<string, unknown>;
     const name = optText(x, "name", 300) ?? "";
     const vatRate = x.vatRate === null || x.vatRate === undefined || x.vatRate === "" ? null : String(x.vatRate);
-    if (vatRate !== null && !(RECEIVED_VAT_RATES as readonly string[]).includes(vatRate)) throw bad(`lines.${i}.vatRate`, "unknown VAT rate");
+    if (vatRate !== null && !rates.includes(vatRate)) throw bad(`lines.${i}.vatRate`, "unknown VAT rate");
     return { name, netMinor: optMinor(x.netMinor, `lines.${i}.netMinor`), vatRate, grossMinor: optMinor(x.grossMinor, `lines.${i}.grossMinor`) };
   });
   const issueDate = optDate(o, "issueDate");
@@ -503,7 +504,7 @@ const storedTaxId = (t: TaxId) => (t.kind === "eu" ? `${t.vatPrefix}${t.taxId}` 
 export function parseIssuedReview(body: unknown): IssuedReviewInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw bad("body", "Body must be a JSON object");
   const o = body as Record<string, unknown>;
-  const base = parseReview({ ...o, supplierName: o.buyerName, supplierTaxId: null, bankAccount: null, categoryId: null, scope: "business", paidOn: null });
+  const base = parseReview({ ...o, supplierName: o.buyerName, supplierTaxId: null, bankAccount: null, categoryId: null, scope: "business", paidOn: null }, ISSUED_VAT_RATES);
   const buyerCountry = optText(o, "buyerCountry", 2)?.toUpperCase() ?? null;
   if (buyerCountry && !/^[A-Z]{2}$/.test(buyerCountry)) throw bad("buyerCountry", "buyerCountry must be a two-letter ISO code");
   let buyerTaxId = optText(o, "buyerTaxId", 60);
@@ -560,6 +561,8 @@ export async function saveIssuedReview(deps: Deps, id: string, d: IssuedReviewIn
     if (net === null) net = d.grossMinor - vat!;
     if (vat === null) vat = d.grossMinor - net;
     if (net < 0 || vat < 0 || net + vat !== d.grossMinor) throw fail("invalid_amount", "netMinor + vatMinor must equal grossMinor", 400, { field: "grossMinor" });
+    const np = d.lines.findIndex((l) => l.vatRate === "np");
+    if (np >= 0) throw bad(`lines.${np}.vatRate`, `lines.${np}.vatRate: choose np I or np II`);
   }
   await deps.db.begin(async (tx) => {
     const [cur] = await tx`select status, version, file_sha256 from received_invoices where id = ${id} and direction = 'issued' for update`;

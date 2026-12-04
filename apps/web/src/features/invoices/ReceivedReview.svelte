@@ -28,7 +28,7 @@
     no_text: "PDF nie ma warstwy tekstowej, na przykład jest skanem. Wgraj zdjęcie albo uzupełnij pola ręcznie.",
     interrupted: "Odczyt został przerwany. Spróbuj ponownie albo uzupełnij pola ręcznie.",
   };
-  const VAT_RATES = ["23", "8", "5", "0", "zw", "np"];
+  const VAT_RATES = $derived(issued ? ["23", "8", "5", "0", "zw", "np I", "np II"] : ["23", "8", "5", "0", "zw", "np"]);
 
   let inv = $state<any>(null);
   let history = $state<{ count: number; lastIssueDate: string | null; categoryId: string | null } | null>(null);
@@ -282,13 +282,14 @@
           <div class="group-h">Pozycje</div>
           <div class="group">
             {#each form.lines as l, i}
-              <div class="row rv-line" class:bad={badField.startsWith(`lines.${i}.`)}>
+              <div class="row rv-line" class:low={issued && l.vatRate === "np"} class:bad={badField.startsWith(`lines.${i}.`)}>
                 <input aria-label="Nazwa pozycji {i + 1}" class="ln-name" placeholder="Nazwa" bind:value={l.name} />
                 <input aria-label="Netto pozycji {i + 1}" class="num" inputmode="decimal" placeholder="Netto" bind:value={l.net} />
                 <select aria-label="VAT pozycji {i + 1}" bind:value={l.vatRate}>{#each VAT_RATES as r}<option value={r}>{r.match(/^\d/) ? `${r}%` : r}</option>{/each}</select>
                 <input aria-label="Brutto pozycji {i + 1}" class="num" inputmode="decimal" placeholder="Brutto" bind:value={l.gross} />
                 <button class="pg" aria-label="Usuń pozycję {i + 1}" onclick={() => form!.lines.splice(i, 1)}>×</button>
               </div>
+              {#if issued && l.vatRate === "np"}<p class="why" data-testid="rs-line-np">Pozycja {i + 1}: wybierz „np I” (art. 100 ust. 1 pkt 4) albo „np II” (pozostałe poza terytorium kraju).</p>{/if}
             {/each}
             <div class="row"><button class="textbtn" onclick={addLine}>+ Dodaj pozycję</button></div>
             <div class="row" class:low={low.has("netMinor")} class:bad={badField === "netMinor"}><label for="rs-net">Netto</label><input id="rs-net" class="num" inputmode="decimal" bind:value={form.net} /></div>
