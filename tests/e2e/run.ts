@@ -568,6 +568,37 @@ try {
     await page.screenshot(join(ART, "desktop-assistant-panel.png"));
   });
 
+  await step("settings: AI connection test, turn AI off and back on, system values save and reset", async () => {
+    await page.click(".sidebar button", "Ustawienia");
+    await page.waitFor("document.querySelector('[data-testid=ai-status]')?.textContent.trim() === 'Włączone'");
+    await page.click("[data-testid=ai-test]");
+    await page.waitFor("document.querySelector('[data-testid=ai-test-result]')?.textContent.includes('Połączenie działa')");
+    await page.click("[data-testid=ai-mode-off]");
+    await page.click("[data-testid=ai-save]");
+    await page.waitFor("document.querySelector('[data-testid=ai-status]')?.textContent.trim() === 'Wyłączone'");
+    // Turning AI off applies at once: the assistant panel hides its input without a restart.
+    await page.click(".sidebar button", "Analiza");
+    await page.waitFor("!!document.querySelector('[data-testid=assistant-panel] [data-testid=assistant-disabled]')");
+    await page.click(".sidebar button", "Ustawienia");
+    await page.waitFor("!!document.querySelector('[data-testid=ai-mode-server]')");
+    await page.click("[data-testid=ai-mode-server]");
+    await page.click("[data-testid=ai-save]");
+    await page.waitFor("document.querySelector('[data-testid=ai-status]')?.textContent.trim() === 'Włączone'");
+    // A bad shortcut link is refused with a Polish message; a value saves and an empty field restores the default.
+    await page.fill("[data-testid=sys-ios]", "https://example.com/x");
+    await page.click("[data-testid=sys-save]");
+    await page.waitFor("document.querySelector('.error')?.textContent.includes('iCloud')");
+    await page.fill("[data-testid=sys-ios]", "");
+    await page.fill("[data-testid=sys-retention]", "7");
+    await page.click("[data-testid=sys-save]");
+    await page.waitFor("document.querySelector('.notice')?.textContent.includes('Zapisano ustawienia systemu')");
+    const s = await page.eval<any>("fetch('/api/v1/settings').then((r) => r.json())");
+    if (s.app.assistantRetentionDays !== 7 || s.ai.mode !== "server") throw new Error(`stored ${JSON.stringify(s.app)} mode ${s.ai.mode}`);
+    await page.fill("[data-testid=sys-retention]", "");
+    await page.click("[data-testid=sys-save]");
+    await page.waitFor("document.querySelector('[data-testid=sys-retention]')?.value === '30'");
+  });
+
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
     const screens: [string, string][] = [["Pulpit", "home"], ["Wpisy", "entries"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
     for (const dark of [false, true]) {
@@ -577,6 +608,8 @@ try {
         for (const [label, id] of screens) {
           await page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
           await page.waitFor(`location.hash === '#${id}' && !!document.querySelector('main .wrap')`);
+          // Settings loads its system sections separately; check them only once they are on the page.
+          if (id === "settings") await page.waitFor("!!document.querySelector('[data-testid=ai-settings]') && !!document.querySelector('#s-serwer')");
           await Bun.sleep(150);
           await layoutCheck(page, w);
           await visualCheck(page, `${id} ${w}px ${dark ? "dark" : "light"}`);
@@ -585,6 +618,11 @@ try {
           const want = label;
           if (h1 !== want) throw new Error(`${id} ${w}px: h1 is "${h1}", want "${want}"`);
           await page.screenshot(join(ART, `visual-${id}-${w}-${dark ? "dark" : "light"}.png`));
+          if (id === "settings") {
+            await page.eval("document.getElementById('s-ai').scrollIntoView({ block: 'start' })");
+            await page.screenshot(join(ART, `visual-system-${w}-${dark ? "dark" : "light"}.png`));
+            await page.eval("window.scrollTo(0, 0)");
+          }
         }
         const tag = `${w}-${dark ? "dark" : "light"}`;
         const nav = (label: string) => page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
