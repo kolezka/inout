@@ -1,6 +1,7 @@
 import type { Db } from "../../db.ts";
 import { fail, type TransactionInput } from "../../../../../packages/contracts/src/index.ts";
 import { TIME_ZONE } from "../../../../../packages/domain/src/ledger.ts";
+import { addDays, periodMonth, type Period } from "../../../../../packages/domain/src/period.ts";
 
 export type Tx = Db; // Bun SQL transaction handles share the tagged-template interface.
 
@@ -102,19 +103,19 @@ export async function voidTransaction(db: Db, id: string, version: number, reaso
   });
 }
 
-/** SQL fragment bounds: [start, end) of a Warsaw calendar month as instants. */
-export function monthBounds(month: string) {
-  const [y, m] = month.split("-").map(Number) as [number, number];
-  const ny = m === 12 ? y + 1 : y;
-  const nm = m === 12 ? 1 : m + 1;
-  return { start: `${y}-${String(m).padStart(2, "0")}-01`, end: `${ny}-${String(nm).padStart(2, "0")}-01` };
+/** SQL fragment bounds: [start, end) Warsaw dates of an inclusive period. */
+export function periodBounds(p: Period) {
+  return { start: p.from, end: addDays(p.to, 1) };
 }
+
+/** Rows a list returns at most; callers see `truncated` when there were more. */
+export const LIST_LIMIT = 1000;
 
 export async function listTransactions(
   db: Db,
-  f: { month: string; direction?: string; categoryId?: string; scope?: string; includeVoided?: boolean; uncategorized?: boolean },
+  f: { period: Period; direction?: string; categoryId?: string; scope?: string; includeVoided?: boolean; uncategorized?: boolean },
 ) {
-  const { start, end } = monthBounds(f.month);
+  const { start, end } = periodBounds(f.period);
   const rows = await db`
     select t.*, c.code as category_code,
       (select coalesce(sum(p.amount_minor), 0) from invoice_payments p where p.transaction_id = t.id) as allocated_minor
@@ -127,12 +128,15 @@ export async function listTransactions(
       and (${f.categoryId ?? null}::uuid is null or t.category_id = ${f.categoryId ?? null})
       and (not ${f.uncategorized ?? false} or t.category_id is null)
     order by t.occurred_at desc, t.created_at desc
-    limit 1000`;
-  return rows.map(toApiTransaction);
+    limit ${LIST_LIMIT + 1}`;
+  return { transactions: rows.slice(0, LIST_LIMIT).map(toApiTransaction), truncated: rows.length > LIST_LIMIT };
 }
 
-export interface MonthSummary {
-  month: string;
+export interface PeriodSummary {
+  from: string;
+  to: string;
+  /** Set when the period is exactly one calendar month. */
+  month: string | null;
   timeZone: string;
   currency: "PLN";
   incomeMinor: number;
@@ -144,8 +148,8 @@ export interface MonthSummary {
   byScope: { scope: string; direction: string; amountMinor: number }[];
 }
 
-export async function monthSummary(db: Db, m: string, onlyScope?: "personal" | "business"): Promise<MonthSummary> {
-  const { start, end } = monthBounds(m);
+export async function periodSummary(db: Db, p: Period, onlyScope?: "personal" | "business"): Promise<PeriodSummary> {
+  const { start, end } = periodBounds(p);
   const rows: any[] = await db`
     select t.direction, t.amount_minor, t.scope, t.category_id, c.code, c.name from transactions t
     left join categories c on c.id = t.category_id
@@ -174,7 +178,9 @@ export async function monthSummary(db: Db, m: string, onlyScope?: "personal" | "
     scope.set(sk, se);
   }
   return {
-    month: m,
+    from: p.from,
+    to: p.to,
+    month: periodMonth(p),
     timeZone: TIME_ZONE,
     currency: "PLN",
     incomeMinor: Number(income),

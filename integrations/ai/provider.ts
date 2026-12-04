@@ -13,8 +13,10 @@ export interface InsightsMetric {
 
 export interface InsightsRequest {
   question: "why_spending_changed" | "month_overview";
-  month: string;
-  previousMonth: string;
+  /** Inclusive YYYY-MM-DD bounds of the period being explained. */
+  period: { from: string; to: string };
+  /** The period it is compared with: the previous month, or the same number of days right before. */
+  previousPeriod: { from: string; to: string };
   currency: "PLN";
   hasPreviousData: boolean;
   metrics: InsightsMetric[];
