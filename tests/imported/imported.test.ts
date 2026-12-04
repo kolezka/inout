@@ -362,3 +362,18 @@ describe("concurrent accept", () => {
     expect((await c.get(`${BASE}/${inv.id}`)).body.invoice).toMatchObject({ status: "review", invoiceId: null });
   });
 });
+
+describe("direction on delete", () => {
+  test("deleting an upload being read through the other direction is 404, not 409", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    raw = (() => gate.then(() => answer())) as any;
+    const r = await send(BASE);
+    expect(r.status).toBe(201);
+    const id = r.body.invoice.id;
+    expect((await c.del(`/api/v1/invoicing/received/${id}`)).status).toBe(404);
+    expect((await c.del(`${BASE}/${id}`)).status).toBe(409);
+    release();
+    await settleExtractions();
+  });
+});

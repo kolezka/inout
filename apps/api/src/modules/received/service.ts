@@ -144,14 +144,14 @@ export function toIssuedView(r: any) {
 export type IssuedUploadView = ReturnType<typeof toIssuedView>;
 const notFound = (direction: Direction) => fail("not_found", direction === "issued" ? "Issued invoice upload not found" : "Received invoice not found", 404);
 
-async function markInterrupted(db: Db) {
-  const stale = await db`select id from received_invoices where status = 'processing' and created_at < now() - make_interval(secs => ${STALE_MS / 1000})`;
+async function markInterrupted(db: Db, direction: Direction) {
+  const stale = await db`select id from received_invoices where direction = ${direction} and status = 'processing' and updated_at < now() - make_interval(secs => ${STALE_MS / 1000})`;
   const ids = stale.map((r: any) => r.id as string).filter((id: string) => !inflight.has(id));
   if (ids.length) await db`update received_invoices set status = 'review', extraction_error = 'interrupted', updated_at = now() where id in ${db(ids)} and status = 'processing'`;
 }
 
 async function listRows(db: Db, direction: Direction) {
-  await markInterrupted(db);
+  await markInterrupted(db, direction);
   return db.unsafe(`select ${COLUMNS} from received_invoices where direction = $1 order by created_at desc limit 1000`, [direction]);
 }
 async function getRow(db: Db, id: string, direction: Direction) {
@@ -465,6 +465,8 @@ export async function setPaid(db: Db, id: string, version: number, paidOn: strin
 }
 
 export async function removeReceived(db: Db, id: string, direction: Direction = "received"): Promise<void> {
+  // Existence first, so the other direction's processing state is never revealed.
+  await getRow(db, id, direction);
   if (inflight.has(id)) throw fail("conflict", "Invoice is still being read", 409);
   // An accepted issued upload is the original of a frozen invoice, so it stays.
   const [r] = await db`delete from received_invoices where id = ${id} and direction = ${direction} and invoice_id is null returning id`;
