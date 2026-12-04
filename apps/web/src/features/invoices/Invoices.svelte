@@ -105,7 +105,7 @@
       (!needle || norm(i.number).includes(needle) || norm(i.buyerName).includes(needle)) &&
       (!buyer || i.buyerName === buyer) &&
       (!currency || i.currency === currency) &&
-      (!ksef || ksefGroup(i.ksefState) === ksef));
+      (!ksef || (i.origin !== "imported" && ksefGroup(i.ksefState) === ksef)));
     const by = (a: any, b: any) =>
       sort === "oldest" ? String(a.issueDate ?? "").localeCompare(String(b.issueDate ?? "")) :
       sort === "due" ? String(a.dueDate ?? "9999").localeCompare(String(b.dueDate ?? "9999")) :
