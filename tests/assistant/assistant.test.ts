@@ -73,6 +73,7 @@ describe("assistant without AI configured", () => {
     expect((await c.get(`/api/v1/assistant/conversations/${id}`)).status).toBe(404);
     const list = (await c.get("/api/v1/assistant/conversations")).body;
     expect(list.retentionDays).toBe(30);
+    expect(list.ai).toEqual({ enabled: false });
     expect(list.conversations.map((x: any) => x.id)).not.toContain(id);
     const [left] = await ctx.db`select count(*)::int as n from ai_conversations where id = ${id}`;
     expect(left.n).toBe(0);

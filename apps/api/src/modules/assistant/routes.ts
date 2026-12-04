@@ -40,13 +40,15 @@ export function assistantRoutes() {
   r.use("*", requireSession);
 
   r.get("/conversations", async (c) => {
-    const db = c.get("deps").db;
+    const deps = c.get("deps");
+    const db = deps.db;
     await purge(db);
     const rows = await db`select c.id, c.title, c.period_from, c.period_to, c.created_at, c.updated_at,
         (select count(*)::int from ai_messages m where m.conversation_id = c.id) as message_count
       from ai_conversations c order by c.updated_at desc limit 50`;
     return c.json({
       retentionDays: RETENTION_DAYS,
+      ai: { enabled: !!deps.config.ai },
       conversations: rows.map((x: any) => ({ id: x.id, title: x.title, from: day(x.period_from), to: day(x.period_to), createdAt: x.created_at, updatedAt: x.updated_at, messageCount: x.message_count })),
     });
   });
