@@ -12,6 +12,7 @@ import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
+import type { ChatRequest, InsightsProvider } from "../../integrations/ai/provider.ts";
 
 setQuiet(true);
 const ROOT = join(import.meta.dir, "../..");
@@ -124,7 +125,17 @@ await buildWeb();
 const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r, s) => app.fetch(r, s) });
 const ORIGIN = `http://127.0.0.1:${server.port}`;
 const pdf = chromiumPdf();
-const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, staticDir: join(ROOT, "dist/web") } });
+// Fake provider: records what would leave the app and answers with a placeholder plus a number of its own.
+const sentToAi: ChatRequest[] = [];
+const fakeAi: InsightsProvider = {
+  name: "e2e-fake",
+  explain: async () => ({ summary: "Wydatki wzrosły.", observations: [] }),
+  chat: async (req) => {
+    sentToAi.push(req);
+    return { answer: "Wydatki razem wyniosły {{total.expense:current}}, czyli 999 zł ponad plan.", metricIds: ["total.expense"] };
+  },
+};
+const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
 const page = browser.page;
@@ -522,6 +533,41 @@ try {
     await want(month);
   });
 
+  await step("AI chat: ask on Pulpit, expand to the full view, history, collapse to Analiza; only codes and amounts leave", async () => {
+    await page.click(".sidebar button", "Pulpit");
+    // The run already spent 12,34 this month; wait for the summary instead of reading a loading 0,00.
+    await page.waitFor("/[1-9]/.test(document.querySelector('[data-testid=expense]')?.textContent ?? '')");
+    const expense = (await page.text("[data-testid=expense]")).trim();
+    await page.waitFor("!!document.querySelector('[data-testid=assistant-panel] [data-testid=assistant-input]')");
+    await page.fill("[data-testid=assistant-panel] [data-testid=assistant-input]", "Ile wydałem? Mój NIP 1234567890, mail jan@example.com");
+    await page.click("[data-testid=assistant-panel] [data-testid=assistant-send]");
+    await page.waitFor("!!document.querySelector('[data-testid=assistant-panel] [data-testid=assistant-answer] .val')");
+    const answer = await page.text("[data-testid=assistant-panel] [data-testid=assistant-answer]");
+    // The amount is the app's own Wydatki figure; the 999 the fake model wrote is dropped.
+    if (!answer.includes(expense)) throw new Error(`answer "${answer}" lacks the app's expense ${expense}`);
+    if (answer.includes("999")) throw new Error(`model-written number shown: ${answer}`);
+    const sent = JSON.stringify(sentToAi);
+    for (const leak of ["Bułki e2e", "Wpływ e2e", "Nabywca E2E", "1234567890", "jan@example.com"]) if (sent.includes(leak)) throw new Error(`sent to AI: ${leak}`);
+    // Rozszerz opens the same conversation in the full view.
+    await page.click("[data-testid=assistant-expand]");
+    await page.waitFor("location.hash.startsWith('#assistant/') && !!document.querySelector('[data-testid=assistant-full] [data-testid=assistant-answer]')");
+    await page.waitFor("document.querySelector('[data-testid=assistant-history]')?.textContent.includes('Ile wydałem')");
+    // A follow-up sends the first answer back as its template, never the rendered amount.
+    await page.fill("[data-testid=assistant-full] [data-testid=assistant-input]", "A w porównaniu?");
+    await page.click("[data-testid=assistant-full] [data-testid=assistant-send]");
+    await page.waitFor("document.querySelectorAll('[data-testid=assistant-full] [data-testid=assistant-answer]').length === 2");
+    const last = sentToAi[sentToAi.length - 1]!;
+    if (!last.history.some((t) => t.role === "assistant" && t.content.includes("{{total.expense:current}}"))) throw new Error("history lost the template");
+    // Zwiń returns to Pulpit, where the panel shows the latest exchange.
+    await page.click("[data-testid=assistant-collapse]");
+    await page.waitFor("location.hash === '#home' && document.querySelector('[data-testid=assistant-panel]')?.textContent.includes('A w porównaniu')");
+    // Analiza shares the conversation for the same range.
+    await page.click(".sidebar button", "Analiza");
+    await page.waitFor("document.querySelector('[data-testid=assistant-panel]')?.textContent.includes('A w porównaniu')");
+    await page.waitFor("document.getAnimations().every((a) => a.playState !== 'running')");
+    await page.screenshot(join(ART, "desktop-assistant-panel.png"));
+  });
+
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
     const screens: [string, string][] = [["Pulpit", "home"], ["Wpisy", "entries"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
     for (const dark of [false, true]) {
@@ -551,6 +597,14 @@ try {
         await page.screenshot(join(ART, `visual-range-${tag}.png`));
         await page.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true");
         await page.waitFor("!document.querySelector('.drp-pop')");
+        // Full assistant view with a stored conversation.
+        await page.eval("location.hash = 'assistant', true");
+        await page.waitFor("!!document.querySelector('[data-testid=assistant-full] [data-testid=assistant-answer]')");
+        await page.waitFor("/\\d vs \\S/.test(document.querySelector('[data-testid=assistant-context]')?.textContent ?? '')");
+        await Bun.sleep(150);
+        await layoutCheck(page, w);
+        await visualCheck(page, `assistant ${tag}`);
+        await page.screenshot(join(ART, `visual-assistant-${tag}.png`));
         // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
         await nav("Pulpit");
         await page.click("[data-testid=add]");

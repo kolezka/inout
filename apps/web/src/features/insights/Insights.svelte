@@ -3,6 +3,7 @@
   import { periodMonth, periodName, periodQuery, type Period } from "../../lib/range.ts";
   import { tileFor, TOTAL } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
+  import AssistantPanel from "../../lib/AssistantPanel.svelte";
 
   let { range }: { range: Period } = $props();
   let ctx = $state<any>(null);
@@ -114,6 +115,7 @@
       </div>
 
       <div>
+        <AssistantPanel {range} title="Zapytaj o ten okres" from="insights" />
         <section>
           <div class="group-h">Objaśnienie AI</div>
           <div class="group">

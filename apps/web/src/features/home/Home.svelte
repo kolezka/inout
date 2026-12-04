@@ -4,6 +4,7 @@
   import Tile from "../../lib/Tile.svelte";
   import { periodGenitive, periodMonth, periodName, periodQuery, type Period } from "../../lib/range.ts";
   import ScopeSwitch from "../../lib/ScopeSwitch.svelte";
+  import AssistantPanel from "../../lib/AssistantPanel.svelte";
   import EntryList from "../ledger/EntryList.svelte";
   import TransactionSheet from "../ledger/TransactionSheet.svelte";
   import { buildTodos } from "./todo.ts";
@@ -140,13 +141,7 @@
           {/if}
         </section>
 
-        <section class="card mt">
-          <div class="card-h"><h2 class="title3">Objaśnienie AI</h2></div>
-          <div class="card-b">
-            <p class="sec">Co zmieniło się względem {isMonth ? "poprzedniego miesiąca" : `okresu ${prevName}`}? Kwoty liczy aplikacja. Do AI trafiają tylko kody kategorii i kwoty.</p>
-            <button class="btn secondary" style="margin-top:12px" onclick={() => go("insights")}>{isMonth ? "Porównaj z poprzednim miesiącem" : "Porównaj z poprzednim okresem"}</button>
-          </div>
-        </section>
+        <div class="mt"><AssistantPanel {range} title="Asystent AI" from="home" /></div>
         <p class="group-f">Dwa zakupy na tę samą kwotę to dwa wpisy. Ponowione wysłanie tego samego zdarzenia ze skrótu nie tworzy kopii.</p>
       </div>
     </div>
