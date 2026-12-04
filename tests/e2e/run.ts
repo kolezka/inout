@@ -12,7 +12,7 @@ import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
-import type { ChatRequest, InsightsProvider } from "../../integrations/ai/provider.ts";
+import type { ChatRequest, ExtractRequest, InsightsProvider, RawExtraction } from "../../integrations/ai/provider.ts";
 
 setQuiet(true);
 const ROOT = join(import.meta.dir, "../..");
@@ -134,7 +134,29 @@ const fakeAi: InsightsProvider = {
     sentToAi.push(req);
     return { answer: "Wydatki razem wyniosły {{total.expense:current}}, czyli 999 zł ponad plan.", metricIds: ["total.expense"] };
   },
+  // Received invoices: a PDF arrives as its text, a photo as an image. The due date comes back unsure.
+  extract: async (req): Promise<RawExtraction> => {
+    extractSeen.push(req);
+    const scan = req.kind === "image";
+    const f = (value: string, confidence = 0.97, reason = "") => ({ value, confidence, reason });
+    return {
+      fields: {
+        supplierName: f(scan ? "Skan Dostawca E2E" : "Dostawca E2E sp. z o.o."),
+        supplierTaxId: f("1234567802"),
+        number: f(scan ? "S/3/2026" : "FV/7/2026"),
+        issueDate: f("2026-12-01"),
+        dueDate: f("2026-12-15", 0.4, "Słabo czytelna cyfra w dokumencie: 1?.12.2026"),
+        currency: f("PLN"),
+        net: f("100,00"),
+        vat: f("23,00"),
+        gross: f("123,00"),
+        bankAccount: f("PL61 1090 1014 0000 0712 1981 28", 0.5, "Brak 2 ostatnich cyfr w skanie. Uzupełnij z dokumentu."),
+      },
+      lines: [{ name: "Usługa E2E", net: "100,00", vatRate: "23", gross: "123,00" }],
+    };
+  },
 };
+const extractSeen: ExtractRequest[] = [];
 const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
@@ -568,6 +590,52 @@ try {
     await page.screenshot(join(ART, "desktop-assistant-panel.png"));
   });
 
+  await step("received invoices: drop a PDF, review unsure fields, accept; a photo waits in the queue; only the document goes to AI", async () => {
+    await page.click(".sidebar button", "Faktury");
+    await page.click("[data-testid=tab-received]");
+    await page.waitFor("location.hash === '#invoices/received' && !!document.querySelector('[data-testid=received-dropzone]')");
+    const bytes = await pdf.render("<html><body><h1>Faktura VAT FV/7/2026</h1><p>Sprzedawca: Dostawca E2E sp. z o.o., NIP 1234567802</p><p>Usługa E2E 100,00 + 23% = 123,00 zł. Termin 15.12.2026</p></body></html>");
+    const b64 = Buffer.from(bytes).toString("base64");
+    await page.waitFor(`(() => {
+      const raw = Uint8Array.from(atob(${JSON.stringify(b64)}), (c) => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      dt.items.add(new File([raw], "faktura-e2e.pdf", { type: "application/pdf" }));
+      document.querySelector("[data-testid=received-dropzone]").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    // One file opens its review screen once the fields are read.
+    await page.waitFor("location.hash.startsWith('#invoices/received/') && document.querySelector('[data-testid=rs-supplierName]')?.value === 'Dostawca E2E sp. z o.o.'", 15000);
+    if (!(await page.text("[data-testid=received-low-note]")).includes("2 pola")) throw new Error("low-confidence note missing");
+    if (!(await page.text("[data-testid=rs-dueDate-why]")).includes("1?.12.2026")) throw new Error("due date reason missing");
+    await page.waitFor("!!document.querySelector('[data-testid=received-lines-ok]') && !!document.querySelector('iframe[data-testid=received-preview]')");
+    const sent = JSON.stringify(extractSeen);
+    if (!sent.includes("FV/7/2026")) throw new Error("the PDF text did not reach the extractor");
+    for (const leak of ["Bułki e2e", "Wpływ e2e", "Nabywca E2E"]) if (sent.includes(leak)) throw new Error(`sent to AI: ${leak}`);
+    await page.screenshot(join(ART, "desktop-received-review.png"));
+    // The account came back two digits short; the owner types it from the document.
+    await page.fill("[data-testid=rs-bankAccount]", "PL61109010140000071219812874");
+    await page.selectByText("[data-testid=rs-category]", "Inne");
+    await page.click("[data-testid=received-accept]");
+    await page.waitFor("location.hash === '#invoices/received' && document.querySelector('[data-testid=received-list]')?.textContent.includes('Dostawca E2E')");
+    await page.waitFor("document.querySelector('[data-testid=payables-total]')?.textContent.includes('123,00')");
+    // A photo goes through the image path and stays in the review queue for the visual pass.
+    await page.waitFor(`(() => {
+      const c = document.createElement("canvas"); c.width = 120; c.height = 160;
+      const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, 120, 160); x.fillStyle = "#000"; x.fillText("S/3/2026", 10, 20);
+      c.toBlob((b) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([b], "skan-e2e.png", { type: "image/png" }));
+        document.querySelector("[data-testid=received-dropzone]").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      }, "image/png");
+      return true;
+    })()`);
+    await page.waitFor("document.querySelector('[data-testid=rs-supplierName]')?.value === 'Skan Dostawca E2E' && !!document.querySelector('img[data-testid=received-preview]')?.complete", 15000);
+    if (!extractSeen.some((r) => r.kind === "image" && r.mime === "image/png")) throw new Error("the photo did not go to the extractor as an image");
+    await page.goto(`${ORIGIN}/#invoices/received`);
+    await page.waitFor("document.querySelector('[data-testid=received-review-kpi]')?.textContent.includes('1')");
+    await page.screenshot(join(ART, "desktop-received-list.png"));
+  });
+
   await step("settings: AI connection test, turn AI off and back on, system values save and reset", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.waitFor("document.querySelector('[data-testid=ai-status]')?.textContent.trim() === 'Włączone'");
@@ -665,6 +733,17 @@ try {
         await page.screenshot(join(ART, `visual-invoice-editor-${tag}.png`));
         await page.click("[data-testid=cancel-invoice]");
         await page.waitFor("location.hash === '#invoices'");
+        await page.click("[data-testid=tab-received]");
+        await page.waitFor("!!document.querySelector('[data-testid=received-list]')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `received list ${tag}`);
+        await page.screenshot(join(ART, `visual-received-${tag}.png`));
+        await page.click("[data-testid=received-list] button", "Skan Dostawca E2E");
+        await page.waitFor("!!document.querySelector('[data-testid=rs-supplierName]') && !!document.querySelector('[data-testid=received-low-note]')");
+        await Bun.sleep(150);
+        await layoutCheck(page, w);
+        await visualCheck(page, `received review ${tag}`);
+        await page.screenshot(join(ART, `visual-received-review-${tag}.png`));
         await nav("Ustawienia");
         await page.click("[data-testid=open-categories]");
         await page.waitFor("!!document.querySelector('[data-testid=category-list]')");

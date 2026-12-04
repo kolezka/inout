@@ -1,0 +1,302 @@
+<script lang="ts">
+  import { get, post, put, del, money, parseMoney, errorText, ApiFailure } from "../../lib/api.ts";
+
+  let { id, go }: { id: string; go: (hash: string) => void } = $props();
+
+  type Line = { name: string; net: string; vatRate: string; gross: string };
+  type Form = {
+    supplierName: string; supplierTaxId: string; number: string; issueDate: string; dueDate: string; currency: string;
+    net: string; vat: string; gross: string; bankAccount: string; categoryId: string; scope: string; lines: Line[];
+  };
+  const LABELS: Record<string, string> = {
+    supplierName: "Nazwa", supplierTaxId: "NIP / VAT ID", number: "Numer faktury", issueDate: "Data wystawienia", dueDate: "Termin płatności",
+    currency: "Waluta", netMinor: "Netto", vatMinor: "VAT", grossMinor: "Do zapłaty", bankAccount: "Rachunek dostawcy", categoryId: "Kategoria", scope: "Zakres", lines: "Pozycje",
+  };
+  const ERRORS: Record<string, string> = {
+    ai_disabled: "Odczyt AI jest wyłączony. Uzupełnij pola na podstawie dokumentu.",
+    ai_limit: "Wyczerpano miesięczny limit zapytań AI. Uzupełnij pola ręcznie.",
+    ai_unavailable: "Nie udało się odczytać pliku. Spróbuj ponownie albo uzupełnij pola ręcznie.",
+    no_text: "PDF nie ma warstwy tekstowej, na przykład jest skanem. Wgraj zdjęcie albo uzupełnij pola ręcznie.",
+    interrupted: "Odczyt został przerwany. Spróbuj ponownie albo uzupełnij pola ręcznie.",
+  };
+  const VAT_RATES = ["23", "8", "5", "0", "zw", "np"];
+
+  let inv = $state<any>(null);
+  let history = $state<{ count: number; lastIssueDate: string | null; categoryId: string | null } | null>(null);
+  let next = $state<any>(null);
+  let categories = $state<any[]>([]);
+  let form = $state<Form | null>(null);
+  let paid = $state(false);
+  let paidOn = $state("");
+  let error = $state("");
+  let badField = $state("");
+  let busy = $state(false);
+  let zoom = $state(100);
+
+  const amount = (m: number | null | undefined) => (m == null ? "" : (m / 100).toFixed(2).replace(".", ","));
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
+
+  function fill(i: any) {
+    inv = i;
+    form = {
+      supplierName: i.supplierName ?? "", supplierTaxId: i.supplierTaxId ?? "", number: i.number ?? "", issueDate: i.issueDate ?? "", dueDate: i.dueDate ?? "",
+      currency: i.currency ?? "PLN", net: amount(i.netMinor), vat: amount(i.vatMinor), gross: amount(i.grossMinor), bankAccount: i.bankAccount ?? "",
+      categoryId: i.categoryId ?? "", scope: i.scope ?? "business",
+      lines: (i.lines ?? []).map((l: any) => ({ name: l.name ?? "", net: amount(l.netMinor), vatRate: l.vatRate ?? "", gross: amount(l.grossMinor) })),
+    };
+    paid = !!i.paidOn;
+    paidOn = i.paidOn ?? today;
+  }
+  async function load() {
+    try {
+      const [r, c] = await Promise.all([get(`/invoicing/received/${id}`), categories.length ? null : get("/categories")]);
+      if (c) categories = c.categories.filter((x: any) => x.direction === "expense" && !x.archivedAt);
+      history = r.supplierHistory;
+      next = r.next;
+      // Keep the owner's edits when a poll finds nothing new.
+      if (!inv || inv.version !== r.invoice.version || inv.status !== r.invoice.status) fill(r.invoice);
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+  $effect(() => {
+    void id;
+    inv = null;
+    form = null;
+    load();
+  });
+  $effect(() => {
+    if (inv?.status !== "processing") return;
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  });
+
+  const low = $derived(new Set<string>(inv?.lowFields ?? []));
+  const reason = (k: string) => (low.has(k) ? inv?.extraction?.fields?.[k]?.reason || "Odczytano z niską pewnością." : "");
+  const minor = (s: string) => (s.trim() === "" ? null : parseMoney(s));
+  const linesGross = $derived(form?.lines.reduce((a, l) => a + (minor(l.gross) ?? 0), 0) ?? 0);
+  const linesOk = $derived(form && form.lines.length && minor(form.gross) !== null ? linesGross === minor(form.gross) : null);
+  const category = $derived(categories.find((c) => c.id === history?.categoryId));
+  const isPdf = $derived(inv?.fileMime === "application/pdf");
+  const fileUrl = $derived(`/api/v1/invoicing/received/${id}/file`);
+  const foreign = $derived(/^[A-Z]{2}/.test(form?.supplierTaxId.trim().toUpperCase() ?? "") && !form!.supplierTaxId.trim().toUpperCase().startsWith("PL"));
+
+  function body() {
+    const f = form!;
+    const m = (s: string, field: string) => {
+      const v = minor(s);
+      if (s.trim() !== "" && v === null) throw new ApiFailure(400, "validation_failed", "", { field });
+      return v;
+    };
+    return {
+      version: inv.version,
+      supplierName: f.supplierName.trim() || null,
+      supplierTaxId: f.supplierTaxId.trim() || null,
+      number: f.number.trim() || null,
+      issueDate: f.issueDate || null,
+      dueDate: f.dueDate || null,
+      currency: f.currency,
+      netMinor: m(f.net, "netMinor"),
+      vatMinor: m(f.vat, "vatMinor"),
+      grossMinor: m(f.gross, "grossMinor"),
+      lines: f.lines.map((l, i) => ({ name: l.name.trim(), netMinor: m(l.net, `lines.${i}.netMinor`), vatRate: l.vatRate || null, grossMinor: m(l.gross, `lines.${i}.grossMinor`) })),
+      bankAccount: f.bankAccount.trim() || null,
+      categoryId: f.categoryId || null,
+      scope: f.scope,
+    };
+  }
+  function failed(e: unknown) {
+    const field = e instanceof ApiFailure ? String((e.details as any)?.field ?? "") : "";
+    badField = field;
+    if (e instanceof ApiFailure && e.status === 409) error = "Faktura zmieniła się w międzyczasie. Odśwież stronę i spróbuj ponownie.";
+    else if (field) error = `Sprawdź pole „${LABELS[field.split(".")[0]!] ?? field}”.`;
+    else error = errorText(e);
+  }
+  async function save(accept: boolean) {
+    error = badField = "";
+    busy = true;
+    try {
+      const r = accept ? await post(`/invoicing/received/${id}/accept`, body()) : await put(`/invoicing/received/${id}`, body());
+      let saved = r.invoice;
+      if (saved.status === "accepted" && (paid ? paidOn : null) !== saved.paidOn) {
+        saved = (await post(`/invoicing/received/${id}/paid`, { version: saved.version, paidOn: paid ? paidOn : null })).invoice;
+      }
+      if (accept && inv.status === "review") go(next ? `invoices/received/${next.id}` : "invoices/received");
+      else fill(saved);
+    } catch (e) {
+      failed(e);
+    } finally {
+      busy = false;
+    }
+  }
+  async function retry() {
+    error = "";
+    try {
+      fill((await post(`/invoicing/received/${id}/extract`)).invoice);
+    } catch (e) {
+      failed(e);
+    }
+  }
+  async function remove() {
+    if (!confirm("Usunąć tę fakturę i jej plik?")) return;
+    try {
+      await del(`/invoicing/received/${id}`);
+      go("invoices/received");
+    } catch (e) {
+      failed(e);
+    }
+  }
+  const addLine = () => form!.lines.push({ name: "", net: "", vatRate: "23", gross: "" });
+  const fileSize = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1).replace(".", ",")} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+</script>
+
+<div class="ph">
+  <h1>{inv?.status === "accepted" ? (inv.supplierName ?? "Faktura otrzymana") : "Sprawdź fakturę"}</h1>
+  {#if inv?.status === "review" && !inv.extractionError}<span class="badge b-blue">Odczytano automatycznie</span>{/if}
+  {#if inv?.status === "accepted"}<span class="badge {inv.paidOn ? 'b-green' : 'b-blue'}">{inv.paidOn ? "Opłacona" : "Do zapłaty"}</span>{/if}
+  {#if inv && inv.status !== "processing"}
+    <button class="btn danger" disabled={busy} onclick={remove} data-testid="received-delete">{inv.status === "review" ? "Odrzuć plik" : "Usuń"}</button>
+    <button class="btn" disabled={busy} onclick={() => save(true)} data-testid="received-accept">{inv.status === "review" ? "Zatwierdź" : "Zapisz"}</button>
+  {/if}
+</div>
+<div class="wrap">
+  {#if error}<p class="error" role="alert" data-testid="received-error">{error}</p>{/if}
+  {#if !inv}
+    <p class="sec">Ładowanie…</p>
+  {:else if inv.status === "processing"}
+    <p class="notice" aria-busy="true">Odczytywanie: {inv.fileName}. Zwykle trwa kilka sekund.</p>
+  {:else if form}
+    <div class="rv">
+      <section class="rv-doc" aria-label="Dokument">
+        <div class="rv-doc-h">
+          <span class="grow ellip"><span class="ellip" style="display:block">{inv.fileName}</span><span class="footnote sec">{fileSize(inv.fileSize)}</span></span>
+          {#if !isPdf}
+            <span class="zoom" role="group" aria-label="Powiększenie">
+              <button class="pg" aria-label="Pomniejsz" disabled={zoom <= 50} onclick={() => (zoom -= 25)}>−</button>
+              <span class="num footnote">{zoom}%</span>
+              <button class="pg" aria-label="Powiększ" disabled={zoom >= 300} onclick={() => (zoom += 25)}>+</button>
+            </span>
+          {/if}
+          <a class="textbtn" href={fileUrl} target="_blank" rel="noopener">Otwórz</a>
+        </div>
+        <div class="rv-view">
+          {#if isPdf}
+            <iframe title="Podgląd faktury" src={fileUrl} data-testid="received-preview"></iframe>
+          {:else}
+            <img src={fileUrl} alt="Skan faktury {inv.fileName}" style="width:{zoom}%" data-testid="received-preview" />
+          {/if}
+        </div>
+        {#if inv.extractionError}
+          <p class="rv-note warn-box">
+            {ERRORS[inv.extractionError] ?? ERRORS.ai_unavailable}
+            {#if inv.status === "review" && inv.extractionError !== "ai_disabled" && inv.extractionError !== "no_text"}<button class="textbtn" onclick={retry} data-testid="received-retry">Odczytaj ponownie</button>{/if}
+          </p>
+        {:else if inv.status === "review" && low.size}
+          <p class="rv-note warn-box" data-testid="received-low-note">Sprawdź {low.size === 1 ? "1 pole zaznaczone" : `${low.size} pola zaznaczone`} na żółto. Reszta odczytana z wysoką pewnością.</p>
+        {:else if inv.status === "review"}
+          <p class="rv-note footnote sec">Wszystkie pola odczytane z wysoką pewnością. Sprawdź je z dokumentem i zatwierdź.</p>
+        {/if}
+      </section>
+
+      <div class="rv-form">
+        <section>
+          <div class="group-h">Dostawca</div>
+          <div class="group">
+            <div class="row" class:low={low.has("supplierName")} class:bad={badField === "supplierName"}><label for="rs-name">Nazwa</label><input id="rs-name" bind:value={form.supplierName} data-testid="rs-supplierName" /></div>
+            {#if reason("supplierName")}<p class="why">{reason("supplierName")}</p>{/if}
+            <div class="row" class:low={low.has("supplierTaxId")} class:bad={badField === "supplierTaxId"}><label for="rs-nip">NIP / VAT ID</label><input id="rs-nip" bind:value={form.supplierTaxId} placeholder="np. 1234567890, DE123456789" data-testid="rs-supplierTaxId" />{#if foreign}<span class="badge b-gray">Zagraniczny</span>{/if}</div>
+            {#if reason("supplierTaxId")}<p class="why">{reason("supplierTaxId")}</p>{/if}
+            <div class="row" class:bad={badField === "categoryId"}>
+              <label for="rs-cat">Kategoria</label>
+              <select id="rs-cat" bind:value={form.categoryId} data-testid="rs-category">
+                <option value="">Bez kategorii</option>
+                {#each categories as c}<option value={c.id}>{c.name}</option>{/each}
+              </select>
+            </div>
+            {#if history}
+              <p class="why ok-t" data-testid="received-history">Znany dostawca: {history.count} {history.count === 1 ? "wcześniejsza faktura" : history.count < 5 ? "wcześniejsze faktury" : "wcześniejszych faktur"}{history.lastIssueDate ? ` · ostatnia ${history.lastIssueDate}` : ""}{category ? ` · zwykle ${category.name}` : ""}</p>
+            {/if}
+          </div>
+        </section>
+
+        <section>
+          <div class="group-h">Dokument</div>
+          <div class="group">
+            <div class="row" class:low={low.has("number")} class:bad={badField === "number"}><label for="rs-no">Numer faktury</label><input id="rs-no" bind:value={form.number} data-testid="rs-number" /></div>
+            {#if reason("number")}<p class="why">{reason("number")}</p>{/if}
+            <div class="row" class:low={low.has("issueDate")} class:bad={badField === "issueDate"}><label for="rs-issue">Data wystawienia</label><input id="rs-issue" type="date" bind:value={form.issueDate} data-testid="rs-issueDate" /></div>
+            {#if reason("issueDate")}<p class="why">{reason("issueDate")}</p>{/if}
+            <div class="row" class:low={low.has("dueDate")} class:bad={badField === "dueDate"}><label for="rs-due">Termin płatności</label><input id="rs-due" type="date" bind:value={form.dueDate} data-testid="rs-dueDate" /></div>
+            {#if reason("dueDate")}<p class="why" data-testid="rs-dueDate-why">{reason("dueDate")}</p>{/if}
+            <div class="row" class:low={low.has("currency")} class:bad={badField === "currency"}>
+              <label for="rs-cur">Waluta</label>
+              <select id="rs-cur" bind:value={form.currency}><option>PLN</option><option>EUR</option><option>USD</option></select>
+            </div>
+            {#if reason("currency")}<p class="why">{reason("currency")}</p>{/if}
+          </div>
+        </section>
+
+        <section>
+          <div class="group-h">Pozycje</div>
+          <div class="group">
+            {#each form.lines as l, i}
+              <div class="row rv-line" class:bad={badField.startsWith(`lines.${i}.`)}>
+                <input aria-label="Nazwa pozycji {i + 1}" class="ln-name" placeholder="Nazwa" bind:value={l.name} />
+                <input aria-label="Netto pozycji {i + 1}" class="num" inputmode="decimal" placeholder="Netto" bind:value={l.net} />
+                <select aria-label="VAT pozycji {i + 1}" bind:value={l.vatRate}>{#each VAT_RATES as r}<option value={r}>{r.match(/^\d/) ? `${r}%` : r}</option>{/each}</select>
+                <input aria-label="Brutto pozycji {i + 1}" class="num" inputmode="decimal" placeholder="Brutto" bind:value={l.gross} />
+                <button class="pg" aria-label="Usuń pozycję {i + 1}" onclick={() => form!.lines.splice(i, 1)}>×</button>
+              </div>
+            {/each}
+            <div class="row"><button class="textbtn" onclick={addLine}>+ Dodaj pozycję</button></div>
+            <div class="row" class:low={low.has("netMinor")} class:bad={badField === "netMinor"}><label for="rs-net">Netto</label><input id="rs-net" class="num" inputmode="decimal" bind:value={form.net} /></div>
+            {#if reason("netMinor")}<p class="why">{reason("netMinor")}</p>{/if}
+            <div class="row" class:low={low.has("vatMinor")} class:bad={badField === "vatMinor"}><label for="rs-vat">VAT</label><input id="rs-vat" class="num" inputmode="decimal" bind:value={form.vat} /></div>
+            {#if reason("vatMinor")}<p class="why">{reason("vatMinor")}</p>{/if}
+            <div class="row" class:low={low.has("grossMinor")} class:bad={badField === "grossMinor"}><label for="rs-gross"><b>Do zapłaty</b></label><input id="rs-gross" class="num" inputmode="decimal" bind:value={form.gross} data-testid="rs-gross" /></div>
+            {#if reason("grossMinor")}<p class="why">{reason("grossMinor")}</p>{/if}
+            {#if linesOk === true}<p class="why ok-t" data-testid="received-lines-ok">✓ Suma pozycji zgadza się z kwotą do zapłaty</p>
+            {:else if linesOk === false}<p class="why" data-testid="received-lines-off">Suma pozycji ({money(linesGross, form.currency)}) różni się od kwoty do zapłaty.</p>{/if}
+          </div>
+        </section>
+
+        <section>
+          <div class="group-h">Płatność</div>
+          <div class="group">
+            <div class="row" class:low={low.has("bankAccount")} class:bad={badField === "bankAccount"}><label for="rs-acct">Rachunek dostawcy</label><input id="rs-acct" class="num" bind:value={form.bankAccount} data-testid="rs-bankAccount" /></div>
+            {#if reason("bankAccount")}<p class="why">{reason("bankAccount")}</p>{/if}
+            <div class="row">
+              <span class="lbl">Status</span>
+              <div class="seg inline" role="group" aria-label="Status płatności">
+                <button class:on={!paid} aria-pressed={!paid} onclick={() => (paid = false)}>Do zapłaty</button>
+                <button class:on={paid} aria-pressed={paid} onclick={() => (paid = true)} data-testid="rs-paid">Opłacona</button>
+              </div>
+            </div>
+            {#if paid}<div class="row"><label for="rs-paidon">Data zapłaty</label><input id="rs-paidon" type="date" bind:value={paidOn} /></div>{/if}
+            <div class="row">
+              <span class="lbl">Zakres</span>
+              <div class="seg inline" role="group" aria-label="Zakres">
+                <button class:on={form.scope === "business"} aria-pressed={form.scope === "business"} onclick={() => (form!.scope = "business")}>Firma</button>
+                <button class:on={form.scope === "personal"} aria-pressed={form.scope === "personal"} onclick={() => (form!.scope = "personal")}>Prywatne</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="rv-foot">
+          <p class="footnote sec">Plik zostaje zapisany jako załącznik faktury. Do AI trafia tylko ten dokument.</p>
+          <span class="rv-acts">
+            {#if inv.status === "review"}<button class="btn secondary" disabled={busy} onclick={() => save(false)} data-testid="received-draft">Zapisz szkic</button>{/if}
+            <button class="btn" disabled={busy} onclick={() => save(true)}>{inv.status === "review" ? "Zatwierdź" : "Zapisz"}</button>
+          </span>
+          {#if next && inv.status === "review"}
+            <p class="footnote sec rv-next">
+              Następna do sprawdzenia: {next.supplierName ?? next.fileName}{next.grossMinor != null ? ` · ${money(next.grossMinor, next.currency)}` : ""}
+              <button class="textbtn" onclick={() => go(`invoices/received/${next.id}`)}>Pomiń i przejdź ›</button>
+            </p>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>

@@ -5,6 +5,8 @@
   import Chevron from "../../lib/Chevron.svelte";
   import InvoiceEditor from "./InvoiceEditor.svelte";
   import InvoiceDetail from "./InvoiceDetail.svelte";
+  import Received from "./Received.svelte";
+  import ReceivedReview from "./ReceivedReview.svelte";
   import { rangeLabel, type Period } from "../../lib/range.ts";
 
   type Filter = "open" | "overdue" | "all" | "drafts";
@@ -17,12 +19,14 @@
   let { range, parts = [], filter: f = "", go }: { range: Period; parts?: string[]; filter?: string; go: (hash: string) => void } = $props();
 
   let list = $state<any[]>([]);
+  let received = $state<any[]>([]);
   let receivables = $state<{ count: number; remainingMinor: number; byCurrency?: { currency: string; count: number; remainingMinor: number }[] } | null>(null);
   let env = $state("test");
   let error = $state("");
-  // #invoices, #invoices/new, #invoices/<id>, #invoices/<id>/edit, #invoices/<id>/correct
+  // #invoices, #invoices/new, #invoices/<id>, #invoices/<id>/edit, #invoices/<id>/correct, #invoices/received, #invoices/received/<id>
   const view = $derived.by(() => {
     const [a, b] = parts;
+    if (a === "received") return b ? { kind: "receivedDetail" as const, id: b } : { kind: "received" as const };
     if (a === "new") return { kind: "new" as const };
     if (a && b === "edit") return { kind: "edit" as const, id: a };
     if (a && b === "correct") return { kind: "correct" as const, id: a };
@@ -33,8 +37,9 @@
 
   async function load() {
     try {
-      const [l, s] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller")]);
+      const [l, s, r] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller"), get("/invoicing/received")]);
       list = l.invoices;
+      received = r.invoices;
       receivables = l.openReceivables ?? null;
       env = s.environment;
     } catch (e) {
@@ -42,7 +47,7 @@
     }
   }
   $effect(() => {
-    if (view.kind === "list") load();
+    if (view.kind === "list" || view.kind === "received") load();
   });
 
   const isOpen = (i: any) => i.status === "issued" && (i.remainingMinor ?? 0) > 0;
@@ -130,16 +135,26 @@
   {#key view.id}<InvoiceDetail id={view.id} correcting {go} />{/key}
 {:else if view.kind === "detail"}
   {#key view.id}<InvoiceDetail id={view.id} {go} />{/key}
+{:else if view.kind === "receivedDetail"}
+  {#key view.id}<ReceivedReview id={view.id} {go} />{/key}
 {:else}
   <div class="ph">
     <h1>Faktury</h1>
-    {#if env === "test"}<span class="badge b-blue">KSeF: testowy</span>{/if}
+    {#if env === "test" && view.kind === "list"}<span class="badge b-blue">KSeF: testowy</span>{/if}
+    <button class="btn secondary" data-testid="add-received" onclick={() => (view.kind === "received" ? document.querySelector<HTMLInputElement>("[data-testid=received-file]")?.click() : go("invoices/received"))}>Dodaj otrzymaną</button>
     <button class="btn" data-testid="new-invoice" onclick={() => go("invoices/new")}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Wystaw fakturę
     </button>
   </div>
   <div class="wrap">
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    <div class="seg-pill" role="group" aria-label="Rodzaj faktur" data-testid="invoice-tabs">
+      <button class:on={view.kind === "list"} aria-pressed={view.kind === "list"} onclick={() => go("invoices")}>Wystawione<span class="cnt">{list.length}</span></button>
+      <button class:on={view.kind === "received"} aria-pressed={view.kind === "received"} onclick={() => go("invoices/received")} data-testid="tab-received">Otrzymane<span class="cnt">{received.length}</span></button>
+    </div>
+    {#if view.kind === "received"}
+      <Received {range} list={received} filter={f} {go} reload={load} />
+    {:else}
 
     <div class="kpis" style="margin-bottom:16px">
       <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{moneyByCurrency(receivables?.byCurrency ?? [{ currency: "PLN", remainingMinor: receivables?.remainingMinor ?? 0 }])}</div><div class="f">{counts.open} {counts.open === 1 ? "faktura otwarta" : "faktur otwartych"}</div></div>
@@ -220,6 +235,7 @@
       Faktura to należność, nie wpływ. Wpływ pojawia się dopiero po dodaniu płatności.
       {#if env === "test"} Środowisko testowe KSeF, numeracja z prefiksem TEST.{/if}
     </p>
+    {/if}
 
   </div>
 {/if}
