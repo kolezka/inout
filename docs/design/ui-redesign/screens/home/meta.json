@@ -1,0 +1,26 @@
+{
+  "title": "Pulpit: Nord",
+  "direction": "Arctic, low-saturation blue-greys. Calm, frost-blue accent, muted aurora statuses.",
+  "status": "selected",
+  "variant": "nord",
+  "versions": {
+    "v1": {},
+    "v2": {
+      "parent": {
+        "draft": "nord",
+        "version": 1
+      }
+    },
+    "v3": {
+      "parent": {
+        "draft": "nord",
+        "version": 2
+      }
+    }
+  },
+  "tokens": "Nord: light bg #e5e9f0 card #eceff4 text #2e3440 accent #3f5d85; dark bg #2e3440 card #3b4252 text #eceff4 accent #88c0d0; sidebar #242933.",
+  "proposed": [
+    "Pulpit chat card: shares the conversation with Analiza and the full view; one conversation store, not per screen."
+  ],
+  "notes": "Built from tokyo-night v2 with tools/palettes.py (nord) appended; layout identical. Chosen palette (2026-11-30). Root on the canvas since tokyo-night moved to archive/drafts/home/tokyo-night (v1 was built from tokyo-night v2). v2: date range picker moved to the top bar (global, shared across Pulpit/Wpisy/Faktury/Analiza); on phone the bar shows only the picker. Picker open, to show the panel dropping from the header. v3: 'Objaśnienie AI' card replaced by a compact Asystent AI card (last exchange, suggestions, composer) with 'Rozszerz' into the full view."
+}

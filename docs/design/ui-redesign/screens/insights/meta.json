@@ -1,0 +1,39 @@
+{
+  "title": "Analiza: Nord",
+  "direction": "Arctic, low-saturation blue-greys. Calm, frost-blue accent, muted aurora statuses.",
+  "status": "selected",
+  "variant": "nord",
+  "versions": {
+    "v1": {},
+    "v2": {
+      "parent": {
+        "draft": "nord",
+        "version": 1
+      }
+    },
+    "v3": {
+      "parent": {
+        "draft": "nord",
+        "version": 2
+      }
+    },
+    "v4": {
+      "parent": {
+        "draft": "nord",
+        "version": 3
+      }
+    },
+    "v5": {
+      "parent": {
+        "draft": "nord",
+        "version": 4
+      }
+    }
+  },
+  "tokens": "Nord: light bg #e5e9f0 card #eceff4 text #2e3440 accent #3f5d85; dark bg #2e3440 card #3b4252 text #eceff4 accent #88c0d0; sidebar #242933.",
+  "proposed": [
+    "AI chat on Analiza: today the app only has a one-shot AI explanation (off in the capture). A chat needs a backend endpoint that keeps conversation turns and sends only category codes and amounts, the same privacy limit as the explanation; answers must quote app-computed numbers, not compute their own.",
+    "Arbitrary date ranges on Analiza: the insights API compares a month with the previous month; it needs from/to and a previous period of equal length, shared with Pulpit."
+  ],
+  "notes": "Built from tokyo-night v1 with tools/palettes.py (nord) appended; layout identical. Chosen palette (2026-11-30). Root on the canvas since tokyo-night moved to archive/drafts/insights/tokyo-night (v1 was built from tokyo-night v1). v2: right column replaced by an AI chat panel (summary of the month, conversation with cited sources, typing state, suggested questions, composer); shown with AI enabled. Chat content is example data. v3: month stepper replaced by the same date-range picker as Pulpit (shown closed; presets and calendar identical to home); comparisons now 'vs poprzednie 30 dni'. v4: date range picker moved to the top bar (global, shared across Pulpit/Wpisy/Faktury/Analiza); on phone the bar shows only the picker. Picker closed. v5: 'Rozszerz' on the chat header opens the full Asystent AI view with the same conversation (shared view-transition-name ai-chat)."
+}

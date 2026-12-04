@@ -1,0 +1,15 @@
+{
+  "title": "Asystent AI: Nord",
+  "direction": "Arctic, low-saturation blue-greys. Calm, frost-blue accent, muted aurora statuses.",
+  "status": "selected",
+  "variant": "nord",
+  "versions": {
+    "v1": {}
+  },
+  "tokens": "Nord: light bg #e5e9f0 card #eceff4 text #2e3440 accent #3f5d85; dark bg #2e3440 card #3b4252 text #eceff4 accent #88c0d0; sidebar #242933.",
+  "proposed": [
+    "Full-screen AI chat route (e.g. /asystent/:conversationId) opened from Pulpit or Analiza with the current conversation; expand/collapse is a same-document View Transition (panel and full view share view-transition-name ai-chat, 320 ms, disabled with prefers-reduced-motion); Zwiń returns to the screen it came from.",
+    "Conversation history: list of past conversations with their date-range context, stored server-side with retention (30 days in the draft), same privacy limit (category codes and amounts only)."
+  ],
+  "notes": "Full view of the AI chat. Left: conversation history (desktop only). Center: the same conversation as the Analiza panel, wider (max 760px), with context line, summary, suggestions, composer and privacy note. 'Zwiń' goes back. The draft plays a scale-in from the top-right on load to suggest the expand motion. Sample data."
+}
