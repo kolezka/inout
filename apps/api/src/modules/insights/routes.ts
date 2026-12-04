@@ -5,8 +5,9 @@ import type { Db } from "../../db.ts";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { fail, obj } from "../../../../../packages/contracts/src/index.ts";
-import { isMonth, localMonthOf, previousMonth } from "../../../../../packages/domain/src/ledger.ts";
-import { monthSummary } from "../ledger/service.ts";
+import { previousPeriod, type Period } from "../../../../../packages/domain/src/period.ts";
+import { periodQuery } from "../ledger/period-query.ts";
+import { periodSummary } from "../ledger/service.ts";
 import type { InsightsMetric, InsightsRequest, InsightsResponse } from "../../../../../integrations/ai/provider.ts";
 
 export function deltaPercent(current: number, previous: number): number | null {
@@ -19,9 +20,9 @@ function metric(id: string, kind: InsightsMetric["kind"], direction: InsightsMet
 }
 
 /** All numbers come from PostgreSQL aggregates. Only category codes and amounts leave this function. */
-export async function buildContext(db: Db, month: string): Promise<InsightsRequest> {
-  const prev = previousMonth(month);
-  const [a, b] = await Promise.all([monthSummary(db, month), monthSummary(db, prev)]);
+export async function buildContext(db: Db, period: Period): Promise<InsightsRequest> {
+  const prev = previousPeriod(period);
+  const [a, b] = await Promise.all([periodSummary(db, period), periodSummary(db, prev)]);
   const metrics: InsightsMetric[] = [
     metric("total.income", "total", "income", null, a.incomeMinor, b.incomeMinor),
     metric("total.expense", "total", "expense", null, a.expenseMinor, b.expenseMinor),
@@ -34,7 +35,7 @@ export async function buildContext(db: Db, month: string): Promise<InsightsReque
     const pr = b.byCategory.find((r) => r.direction === k.direction && r.categoryCode === k.code)?.amountMinor ?? 0;
     metrics.push(metric(id, "category", k.direction, k.code, cur, pr));
   }
-  return { question: "why_spending_changed", month, previousMonth: prev, currency: "PLN", hasPreviousData: b.count > 0, metrics };
+  return { question: "why_spending_changed", period: { from: period.from, to: period.to }, previousPeriod: prev, currency: "PLN", hasPreviousData: b.count > 0, metrics };
 }
 
 // Seeded codes are generic. Owner-made codes can carry names (e.g. "rent_jan_kowalski"), so they leave as opaque aliases.
@@ -68,23 +69,42 @@ export function sanitizeResponse(req: InsightsRequest, res: InsightsResponse): I
   };
 }
 
+/**
+ * Records an AI call before it is made. Reserving under a lock means parallel calls cannot overshoot
+ * the monthly limit; explanations and chat answers share it.
+ */
+export async function reserveAiSlot(
+  db: Db,
+  ai: { provider: { name: string }; monthlyLimit: number },
+  r: { kind: "explain" | "chat"; period: Period; hash: string; conversationId: string | null },
+): Promise<{ id: string | number; limited: boolean }> {
+  return db.begin(async (tx) => {
+    await tx`select pg_advisory_xact_lock(hashtext('ai_requests'))`;
+    const [{ n }] = await tx`select count(*)::int as n from ai_requests where at > date_trunc('month', now()) and outcome <> 'limited'`;
+    const outcome = n >= ai.monthlyLimit ? "limited" : "pending";
+    const [row] = await tx`insert into ai_requests (kind, conversation_id, period_from, period_to, provider, outcome, request_sha256)
+      values (${r.kind}, ${r.conversationId}, ${r.period.from}, ${r.period.to}, ${ai.provider.name}, ${outcome}, ${r.hash}) returning id`;
+    return { id: row.id, limited: outcome === "limited" };
+  });
+}
+
 export function insightsRoutes() {
   const r = new Hono<Env>();
   r.use("*", requireSession);
 
   r.get("/context", async (c) => {
     const deps = c.get("deps");
-    const m = c.req.query("month") ?? localMonthOf(deps.config.now?.() ?? new Date());
-    if (!isMonth(m)) throw fail("validation_failed", "month must be YYYY-MM", 400, { field: "month" });
-    const ctx = await buildContext(deps.db, m);
+    const ctx = await buildContext(deps.db, periodQuery(c.req.query(), deps.config.now?.() ?? new Date()));
     return c.json({ ...ctx, ai: { enabled: !!deps.config.ai, provider: deps.config.ai?.provider.name ?? null } });
   });
 
   r.post("/explain", async (c) => {
     const deps = c.get("deps");
     const o = obj(await c.req.json().catch(() => null));
-    if (!isMonth(o.month)) throw fail("validation_failed", "month must be YYYY-MM", 400, { field: "month" });
-    const ctx = await buildContext(deps.db, o.month);
+    const str = (v: unknown) => (typeof v === "string" ? v : v === undefined ? undefined : "");
+    if (o.month === undefined && o.from === undefined && o.to === undefined) throw fail("validation_failed", "month or from and to is required", 400, { field: "month" });
+    const period = periodQuery({ month: str(o.month), from: str(o.from), to: str(o.to) }, deps.config.now?.() ?? new Date());
+    const ctx = await buildContext(deps.db, period);
     const ai = deps.config.ai;
     if (!ai) return c.json({ status: "disabled", context: ctx, explanation: null });
     if (!ctx.hasPreviousData && ctx.metrics.every((m) => m.currentMinor === 0)) {
@@ -92,14 +112,7 @@ export function insightsRoutes() {
     }
     const { request, toLocal } = providerView(ctx);
     const reqHash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
-    // Reserve a slot under a lock before calling out, so parallel calls cannot overshoot the monthly limit.
-    const slot = await deps.db.begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtext('ai_requests'))`;
-      const [{ n }] = await tx`select count(*)::int as n from ai_requests where at > date_trunc('month', now()) and outcome <> 'limited'`;
-      const outcome = n >= ai.monthlyLimit ? "limited" : "pending";
-      const [row] = await tx`insert into ai_requests (month, provider, outcome, request_sha256) values (${o.month}, ${ai.provider.name}, ${outcome}, ${reqHash}) returning id`;
-      return { id: row.id, limited: outcome === "limited" };
-    });
+    const slot = await reserveAiSlot(deps.db, ai, { kind: "explain", period, hash: reqHash, conversationId: null });
     if (slot.limited) return c.json({ status: "limited", context: ctx, explanation: null });
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), ai.timeoutMs);

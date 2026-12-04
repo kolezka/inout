@@ -167,7 +167,6 @@
   <InvoiceEditor correctionOf={inv} onDone={(cid) => go(cid ? `invoices/${cid}` : `invoices/${id}`)} />
 {:else}
   <div class="ph">
-    <div class="back-row"><button class="textbtn back" onclick={() => go("invoices")}>‹ Faktury</button></div>
     <h1 data-testid="invoice-number">{inv?.number ?? "Szkic faktury"}</h1>
     {#if inv}
       <div class="tags">

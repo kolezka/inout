@@ -12,6 +12,7 @@ import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
+import type { ChatRequest, InsightsProvider } from "../../integrations/ai/provider.ts";
 
 setQuiet(true);
 const ROOT = join(import.meta.dir, "../..");
@@ -124,7 +125,17 @@ await buildWeb();
 const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r, s) => app.fetch(r, s) });
 const ORIGIN = `http://127.0.0.1:${server.port}`;
 const pdf = chromiumPdf();
-const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, staticDir: join(ROOT, "dist/web") } });
+// Fake provider: records what would leave the app and answers with a placeholder plus a number of its own.
+const sentToAi: ChatRequest[] = [];
+const fakeAi: InsightsProvider = {
+  name: "e2e-fake",
+  explain: async () => ({ summary: "Wydatki wzrosły.", observations: [] }),
+  chat: async (req) => {
+    sentToAi.push(req);
+    return { answer: "Wydatki razem wyniosły {{total.expense:current}}, czyli 999 zł ponad plan.", metricIds: ["total.expense"] };
+  },
+};
+const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
 const page = browser.page;
@@ -245,7 +256,7 @@ try {
     await page.eval(archiveBtn);
     await page.click("[data-testid=confirm-ok]");
     await page.waitFor("!document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
-    await page.click(".seg button", "Archiwum");
+    await page.click("[data-testid=category-tabs] button", "Archiwum");
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
 
     await page.click(".tabbar .tab", "Pulpit");
@@ -424,6 +435,23 @@ try {
     await page.waitFor("document.querySelector('[data-testid=receivables]')?.textContent.replace(/\\s/g,'').includes('600,00USD')");
   });
 
+  await step("desktop: invoice list search and buyer filter narrow the list; clearing restores it", async () => {
+    await page.click(".sidebar button", "Faktury");
+    const rows = "document.querySelectorAll('[data-testid=invoice-list] > button.row').length";
+    await page.waitFor(`${rows} >= 2`);
+    const all = await page.eval<number>(rows);
+    await page.fill("[data-testid=invoice-search]", "acme");
+    await page.waitFor(`${rows} === 1 && document.querySelector('[data-testid=invoice-list]').textContent.includes('Acme Inc.')`);
+    await page.fill("[data-testid=invoice-search]", "nie ma takiej");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]').textContent.includes('Brak faktur dla tych filtrów.')");
+    await page.click("button", "Wyczyść filtry");
+    await page.waitFor(`${rows} === ${all}`);
+    await page.fill("[data-testid=invoice-buyer]", "Acme Inc.");
+    await page.waitFor(`${rows} === 1 && !!document.querySelector('.tagx')`);
+    await page.click(".tagx button");
+    await page.waitFor(`${rows} === ${all} && !document.querySelector('.tagx')`);
+  });
+
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
     await page.click(".sidebar button", "Pulpit");
@@ -448,9 +476,96 @@ try {
     await page.reload();
     await page.waitFor("!!document.querySelector('[data-testid=txns]')");
     if ((await page.text("[data-testid=txns]")).includes("Offline e2e")) throw new Error("offline entry was stored");
-    // Empty month shows a clear empty state instead of zeros only.
-    await page.click("button[aria-label='Następny miesiąc']");
-    await page.waitFor("document.body.textContent.includes('Brak wpisów w tym miesiącu.')");
+    // The current month cannot step into the future.
+    await page.waitFor("document.querySelector(\"button[aria-label='Następny okres']\")?.disabled === true");
+  });
+
+  await step("date range picker: Od/Do, shared across screens, steps by length, calendar, presets", async () => {
+    const label = () => page.text("[data-testid=range-label]");
+    const want = async (text: string) => page.waitFor(`document.querySelector('[data-testid=range-label]')?.textContent.includes(${JSON.stringify(text)})`);
+    const esc = () => page.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true");
+    const month = await label();
+    await page.click(".sidebar button", "Pulpit");
+    // A reversed range is refused in the popover and nothing changes.
+    await page.click("[data-testid=range-label]");
+    await page.fill("[data-testid=range-from]", "2001-01-03");
+    await page.fill("[data-testid=range-to]", "2001-01-01");
+    await page.click("[data-testid=range-apply]");
+    await page.waitFor("document.querySelector('.drp-pop [role=alert]')?.textContent.includes('Koniec jest przed początkiem.')");
+    if ((await label()) !== month) throw new Error("reversed range was applied");
+    // An empty week: empty state in period wording, both on Pulpit and Wpisy.
+    await page.fill("[data-testid=range-to]", "2001-01-09");
+    await page.click("[data-testid=range-apply]");
+    await want("3–9 sty 2001");
+    await want("7 dni");
+    await page.waitFor("!document.querySelector('.drp-pop')");
+    await page.waitFor("document.body.textContent.includes('Brak wydatków w tym okresie.')");
+    await page.click(".sidebar button", "Wpisy");
+    await page.waitFor("document.body.textContent.includes('Brak wpisów w tym okresie.')");
+    await want("3–9 sty 2001");
+    // A 7-day range steps back by 7 days; Analiza compares it with the 7 days before.
+    await page.click("button[aria-label='Poprzedni okres']");
+    await want("27 gru 2000 – 2 sty 2001");
+    await page.click(".sidebar button", "Analiza");
+    await page.waitFor("document.querySelector('.hero')?.textContent.includes('vs 20–26 gru 2000')");
+    // Calendar: clicking the end before the start swaps them.
+    await page.click("[data-testid=range-label]");
+    await page.click("button.day[aria-label='10 styczeń']");
+    await page.click("button.day[aria-label='5 styczeń']");
+    await page.click("[data-testid=range-apply]");
+    await want("5–10 sty 2001");
+    await want("6 dni");
+    // Escape closes without applying.
+    await page.click("[data-testid=range-label]");
+    await page.waitFor("!!document.querySelector('.drp-pop')");
+    await esc();
+    await page.waitFor("!document.querySelector('.drp-pop')");
+    // The invoice list counts only invoices issued in the range.
+    await page.click(".sidebar button", "Faktury");
+    await page.waitFor("document.querySelector('[data-testid=invoice-range-note]')?.textContent.startsWith('0 z ')");
+    // Screens without a date (Ustawienia) have no range picker.
+    await page.click(".sidebar button", "Ustawienia");
+    await page.waitFor("!document.querySelector('.drp')");
+    // Preset back to this month for the rest of the run.
+    await page.click(".sidebar button", "Pulpit");
+    await page.click("[data-testid=range-label]");
+    await page.click(".drp-presets button", "Ten miesiąc");
+    await want(month);
+  });
+
+  await step("AI chat: ask on Pulpit, expand to the full view, history, collapse to Analiza; only codes and amounts leave", async () => {
+    await page.click(".sidebar button", "Pulpit");
+    // The run already spent 12,34 this month; wait for the summary instead of reading a loading 0,00.
+    await page.waitFor("/[1-9]/.test(document.querySelector('[data-testid=expense]')?.textContent ?? '')");
+    const expense = (await page.text("[data-testid=expense]")).trim();
+    await page.waitFor("!!document.querySelector('[data-testid=assistant-panel] [data-testid=assistant-input]')");
+    await page.fill("[data-testid=assistant-panel] [data-testid=assistant-input]", "Ile wydałem? Mój NIP 1234567890, mail jan@example.com");
+    await page.click("[data-testid=assistant-panel] [data-testid=assistant-send]");
+    await page.waitFor("!!document.querySelector('[data-testid=assistant-panel] [data-testid=assistant-answer] .val')");
+    const answer = await page.text("[data-testid=assistant-panel] [data-testid=assistant-answer]");
+    // The amount is the app's own Wydatki figure; the 999 the fake model wrote is dropped.
+    if (!answer.includes(expense)) throw new Error(`answer "${answer}" lacks the app's expense ${expense}`);
+    if (answer.includes("999")) throw new Error(`model-written number shown: ${answer}`);
+    const sent = JSON.stringify(sentToAi);
+    for (const leak of ["Bułki e2e", "Wpływ e2e", "Nabywca E2E", "1234567890", "jan@example.com"]) if (sent.includes(leak)) throw new Error(`sent to AI: ${leak}`);
+    // Rozszerz opens the same conversation in the full view.
+    await page.click("[data-testid=assistant-expand]");
+    await page.waitFor("location.hash.startsWith('#assistant/') && !!document.querySelector('[data-testid=assistant-full] [data-testid=assistant-answer]')");
+    await page.waitFor("document.querySelector('[data-testid=assistant-history]')?.textContent.includes('Ile wydałem')");
+    // A follow-up sends the first answer back as its template, never the rendered amount.
+    await page.fill("[data-testid=assistant-full] [data-testid=assistant-input]", "A w porównaniu?");
+    await page.click("[data-testid=assistant-full] [data-testid=assistant-send]");
+    await page.waitFor("document.querySelectorAll('[data-testid=assistant-full] [data-testid=assistant-answer]').length === 2");
+    const last = sentToAi[sentToAi.length - 1]!;
+    if (!last.history.some((t) => t.role === "assistant" && t.content.includes("{{total.expense:current}}"))) throw new Error("history lost the template");
+    // Zwiń returns to Pulpit, where the panel shows the latest exchange.
+    await page.click("[data-testid=assistant-collapse]");
+    await page.waitFor("location.hash === '#home' && document.querySelector('[data-testid=assistant-panel]')?.textContent.includes('A w porównaniu')");
+    // Analiza shares the conversation for the same range.
+    await page.click(".sidebar button", "Analiza");
+    await page.waitFor("document.querySelector('[data-testid=assistant-panel]')?.textContent.includes('A w porównaniu')");
+    await page.waitFor("document.getAnimations().every((a) => a.playState !== 'running')");
+    await page.screenshot(join(ART, "desktop-assistant-panel.png"));
   });
 
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
@@ -473,6 +588,23 @@ try {
         }
         const tag = `${w}-${dark ? "dark" : "light"}`;
         const nav = (label: string) => page.click(mobile ? ".tabbar .tab" : ".sidebar button", label);
+        // Range picker popover, open on Wpisy.
+        await nav("Wpisy");
+        await page.click("[data-testid=range-label]");
+        await page.waitFor("!!document.querySelector('.drp-pop .day')");
+        await layoutCheck(page, w);
+        await visualCheck(page, `range picker ${tag}`);
+        await page.screenshot(join(ART, `visual-range-${tag}.png`));
+        await page.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true");
+        await page.waitFor("!document.querySelector('.drp-pop')");
+        // Full assistant view with a stored conversation.
+        await page.eval("location.hash = 'assistant', true");
+        await page.waitFor("!!document.querySelector('[data-testid=assistant-full] [data-testid=assistant-answer]')");
+        await page.waitFor("/\\d vs \\S/.test(document.querySelector('[data-testid=assistant-context]')?.textContent ?? '')");
+        await Bun.sleep(150);
+        await layoutCheck(page, w);
+        await visualCheck(page, `assistant ${tag}`);
+        await page.screenshot(join(ART, `visual-assistant-${tag}.png`));
         // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
         await nav("Pulpit");
         await page.click("[data-testid=add]");
@@ -487,7 +619,7 @@ try {
         await layoutCheck(page, w);
         await visualCheck(page, `invoice detail ${tag}`);
         await page.screenshot(join(ART, `visual-invoice-detail-${tag}.png`));
-        await page.click(".back", "Faktury");
+        await nav("Faktury");
         await page.click("[data-testid=new-invoice]");
         await page.waitFor("!!document.querySelector('[data-testid=line-name]')");
         await layoutCheck(page, w);

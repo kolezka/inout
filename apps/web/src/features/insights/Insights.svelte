@@ -1,10 +1,11 @@
 <script lang="ts">
   import { get, post, money, errorText } from "../../lib/api.ts";
-  import MonthPicker from "../../lib/MonthPicker.svelte";
+  import { periodMonth, periodName, periodQuery, type Period } from "../../lib/range.ts";
   import { tileFor, TOTAL } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
+  import AssistantPanel from "../../lib/AssistantPanel.svelte";
 
-  let { month = $bindable() }: { month: string } = $props();
+  let { range }: { range: Period } = $props();
   let ctx = $state<any>(null);
   let categories = $state<any[]>([]);
   let explanation = $state<any>(null);
@@ -17,7 +18,7 @@
     explanation = null;
     status = "";
     try {
-      const [c, cats] = await Promise.all([get(`/insights/context?month=${month}`), categories.length ? null : get("/categories?includeArchived=1")]);
+      const [c, cats] = await Promise.all([get(`/insights/context?${periodQuery(range)}`), categories.length ? null : get("/categories?includeArchived=1")]);
       ctx = c;
       if (cats) categories = cats.categories;
     } catch (e) {
@@ -25,14 +26,14 @@
     }
   }
   $effect(() => {
-    month;
+    range;
     load();
   });
 
   async function explain() {
     busy = true;
     try {
-      const r = await post("/insights/explain", { month });
+      const r = await post("/insights/explain", { from: range.from, to: range.to });
       status = r.status;
       explanation = r.explanation;
     } catch (e) {
@@ -52,12 +53,14 @@
     return m ? label(m) : id;
   };
   const changes = $derived((ctx?.metrics ?? []).filter((m: any) => m.kind === "category" && m.deltaMinor !== 0).sort((a: any, b: any) => Math.abs(b.deltaMinor) - Math.abs(a.deltaMinor)));
-  const STATUS: Record<string, string> = {
+  // "poprzedni miesiąc" for a calendar month, otherwise the range it is compared with.
+  const vs = $derived(ctx?.previousPeriod ? (periodMonth(range) ? "poprzedni miesiąc" : periodName(ctx.previousPeriod)) : "poprzedni okres");
+  const STATUS: Record<string, string> = $derived({
     disabled: "Objaśnienia AI są wyłączone. Liczby powyżej liczy aplikacja.",
-    no_data: "Brak danych w tym miesiącu.",
+    no_data: periodMonth(range) ? "Brak danych w tym miesiącu." : "Brak danych w tym okresie.",
     limited: "Miesięczny limit zapytań do AI został wykorzystany.",
     unavailable: "Usługa AI nie odpowiedziała. Liczby powyżej są nadal poprawne.",
-  };
+  });
   const total = (dir: string) => ctx?.metrics.find((m: any) => m.kind === "total" && m.direction === dir);
   const TOTAL_TILE: Record<string, any> = { income: TOTAL.income, expense: TOTAL.expense, net: TOTAL.insights };
   const good = (m: any) => (m.direction === "expense" ? m.deltaMinor < 0 : m.deltaMinor > 0);
@@ -66,14 +69,13 @@
 
 <div class="ph">
   <h1>Analiza</h1>
-  <MonthPicker bind:month />
 </div>
 <div class="wrap">
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if ctx}
     {@const net = total("net")}
     <div class="hero">
-      <div class="subhead sec">Bilans vs poprzedni miesiąc</div>
+      <div class="subhead sec">Bilans vs {vs}</div>
       <div class="amt num" class:pos={net && net.deltaMinor > 0} data-testid="net-delta">{net ? `${net.deltaMinor > 0 ? "+" : ""}${money(net.deltaMinor)}` : money(0)}</div>
     </div>
 
@@ -106,13 +108,14 @@
                 <span class="num" class:pos={good(m)} class:neg-red={!good(m)}>{delta(m)}</span>
               </div>
             {:else}
-              <div class="row sec">Brak zmian względem poprzedniego miesiąca.</div>
+              <div class="row sec">Brak zmian względem {periodMonth(range) ? "poprzedniego miesiąca" : "poprzedniego okresu"}.</div>
             {/each}
           </div>
         </section>
       </div>
 
       <div>
+        <AssistantPanel {range} title="Zapytaj o ten okres" from="insights" />
         <section>
           <div class="group-h">Objaśnienie AI</div>
           <div class="group">

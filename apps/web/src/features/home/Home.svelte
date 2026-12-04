@@ -2,14 +2,15 @@
   import { get, money, moneyByCurrency, errorText } from "../../lib/api.ts";
   import { tileFor } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
-  import MonthPicker from "../../lib/MonthPicker.svelte";
+  import { periodGenitive, periodMonth, periodName, periodQuery, type Period } from "../../lib/range.ts";
   import ScopeSwitch from "../../lib/ScopeSwitch.svelte";
+  import AssistantPanel from "../../lib/AssistantPanel.svelte";
   import EntryList from "../ledger/EntryList.svelte";
   import TransactionSheet from "../ledger/TransactionSheet.svelte";
   import { buildTodos } from "./todo.ts";
 
   type Scope = "" | "personal" | "business";
-  let { month = $bindable(), scope = $bindable(), go }: { month: string; scope: Scope; go: (hash: string) => void } = $props();
+  let { range, scope = $bindable(), go }: { range: Period; scope: Scope; go: (hash: string) => void } = $props();
 
   const CATS_SHOWN = 4;
   const RECENT = 6;
@@ -25,7 +26,7 @@
 
   async function load() {
     error = "";
-    const q = `month=${month}${scope ? `&scope=${scope}` : ""}`;
+    const q = `${periodQuery(range)}${scope ? `&scope=${scope}` : ""}`;
     try {
       const [s, t, u, inv, c] = await Promise.all([
         get(`/summary?${q}`),
@@ -44,18 +45,16 @@
     }
   }
   $effect(() => {
-    month;
+    range;
     scope;
     allCats = false;
     load();
   });
 
-  const ymd = (m: string) => {
-    const [y, mo] = m.split("-").map(Number) as [number, number];
-    return new Date(Date.UTC(y, mo - 1, 15));
-  };
-  const nominative = (m: string) => new Intl.DateTimeFormat("pl-PL", { month: "long", timeZone: "UTC" }).format(ymd(m));
-  const genitive = (m: string) => new Intl.DateTimeFormat("pl-PL", { day: "numeric", month: "long", timeZone: "UTC" }).format(ymd(m)).replace(/^\d+\s*/, "");
+  const isMonth = $derived(!!periodMonth(range));
+  const inThis = $derived(isMonth ? "w tym miesiącu" : "w tym okresie");
+  // "październik 2026" for a month, "27 paź – 9 lis 2026" for any other range.
+  const prevName = $derived(summary ? periodName({ from: summary.previousFrom, to: summary.previousTo }) : "");
 
   const todos = $derived(buildTodos(uncategorized, invoices, money));
   const expenses = $derived((summary?.byCategory ?? []).filter((c: any) => c.direction === "expense"));
@@ -64,17 +63,16 @@
   const recent = $derived(txns.slice(0, RECENT));
 
   function change(c: any): string {
-    if (c.previousMinor === 0) return "nowa kategoria w tym miesiącu";
+    if (c.previousMinor === 0) return `nowa kategoria ${inThis}`;
     if (c.deltaMinor === 0) return "bez zmian";
     const sign = c.deltaPercent > 0 ? "+" : c.deltaPercent < 0 ? "−" : "";
-    return `${sign}${Math.abs(c.deltaPercent)}% vs ${nominative(summary.previousMonth)} (${money(c.previousMinor)})`;
+    return `${sign}${Math.abs(c.deltaPercent)}% vs ${prevName} (${money(c.previousMinor)})`;
   }
   const PLUS = "M12 5v14M5 12h14";
 </script>
 
 <div class="ph">
   <h1>Pulpit</h1>
-  <MonthPicker bind:month />
   <ScopeSwitch bind:scope />
   <button class="btn hide-phone" data-testid="add" onclick={() => (editing = null)}>
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d={PLUS} /></svg>Dodaj wpis
@@ -100,7 +98,7 @@
 
         <div class="kpis mt">
           <div class="stat">
-            <div class="l">Bilans {genitive(month)}</div>
+            <div class="l">Bilans {periodGenitive(range)}</div>
             <div class="v num" data-testid="net" class:pos={summary.netCashFlowMinor > 0} class:neg-red={summary.netCashFlowMinor < 0}>{summary.netCashFlowMinor > 0 ? "+" : ""}{money(summary.netCashFlowMinor)}</div>
             <div class="f">{summary.count} {summary.count === 1 ? "wpis" : "wpisów"} · strefa Europe/Warsaw</div>
           </div>
@@ -118,7 +116,7 @@
         <section class="card mt">
           <div class="card-h"><h2 class="title3">Ostatnie wpisy</h2><button class="textbtn" onclick={() => go("entries")}>Wszystkie ({txns.length}) ›</button></div>
           <div data-testid="txns">
-            <EntryList txns={recent} {categories} showScope={!scope} onOpen={(t) => (editing = t)} onChanged={load} />
+            <EntryList txns={recent} {categories} empty={`Brak wpisów ${inThis}.`} showScope={!scope} onOpen={(t) => (editing = t)} onChanged={load} />
           </div>
         </section>
       </div>
@@ -136,20 +134,14 @@
               </div>
             </div>
           {:else}
-            <div class="row sec">Brak wydatków w tym miesiącu.</div>
+            <div class="row sec">Brak wydatków {inThis}.</div>
           {/each}
           {#if expenses.length > CATS_SHOWN}
             <button class="row textbtn" onclick={() => (allCats = !allCats)}>{allCats ? "Pokaż mniej" : `Pokaż wszystkie ${expenses.length} kategorii`}</button>
           {/if}
         </section>
 
-        <section class="card mt">
-          <div class="card-h"><h2 class="title3">Objaśnienie AI</h2></div>
-          <div class="card-b">
-            <p class="sec">Co zmieniło się względem {nominative(summary.previousMonth)}? Kwoty liczy aplikacja. Do AI trafiają tylko kody kategorii i kwoty.</p>
-            <button class="btn secondary" style="margin-top:12px" onclick={() => go("insights")}>Porównaj z poprzednim miesiącem</button>
-          </div>
-        </section>
+        <div class="mt"><AssistantPanel {range} title="Asystent AI" from="home" /></div>
         <p class="group-f">Dwa zakupy na tę samą kwotę to dwa wpisy. Ponowione wysłanie tego samego zdarzenia ze skrótu nie tworzy kopii.</p>
       </div>
     </div>

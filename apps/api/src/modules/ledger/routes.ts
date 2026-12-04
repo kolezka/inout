@@ -5,14 +5,9 @@ import { fail, obj, oneOf, parseTransactionInput, str, uuid } from "../../../../
 import { CATEGORY_CODE_RE } from "../../../../../packages/domain/src/categories.ts";
 import { DIRECTIONS } from "../../../../../packages/domain/src/ledger.ts";
 import { createCategory, listCategories, setArchived, updateCategory } from "./categories.ts";
-import { isMonth, localMonthOf, previousMonth } from "../../../../../packages/domain/src/ledger.ts";
-import { insertTransaction, listTransactions, monthSummary, openReceivables, toApiTransaction, updateTransaction, voidTransaction } from "./service.ts";
-
-function monthParam(v: string | undefined, now: Date) {
-  if (v === undefined) return localMonthOf(now);
-  if (!isMonth(v)) throw fail("validation_failed", "month must be YYYY-MM", 400, { field: "month" });
-  return v;
-}
+import { periodMonth, previousPeriod } from "../../../../../packages/domain/src/period.ts";
+import { periodQuery } from "./period-query.ts";
+import { insertTransaction, listTransactions, openReceivables, periodSummary, toApiTransaction, updateTransaction, voidTransaction } from "./service.ts";
 
 function version(o: Record<string, unknown>) {
   const v = o.version;
@@ -53,16 +48,16 @@ export function ledgerRoutes() {
   r.get("/transactions", async (c) => {
     const deps = c.get("deps");
     const q = c.req.query();
-    const month = monthParam(q.month, deps.config.now?.() ?? new Date());
-    const transactions = await listTransactions(deps.db, {
-      month,
+    const period = periodQuery(q, deps.config.now?.() ?? new Date());
+    const { transactions, truncated } = await listTransactions(deps.db, {
+      period,
       direction: q.direction === "income" || q.direction === "expense" ? q.direction : undefined,
       scope: q.scope === "personal" || q.scope === "business" ? q.scope : undefined,
       categoryId: q.categoryId ? uuid(q.categoryId, "categoryId") : undefined,
       includeVoided: q.includeVoided === "1",
       uncategorized: q.uncategorized === "1",
     });
-    return c.json({ month, transactions });
+    return c.json({ from: period.from, to: period.to, month: periodMonth(period), transactions, truncated });
   });
 
   r.post("/transactions", async (c) => {
@@ -102,17 +97,25 @@ export function ledgerRoutes() {
 
   r.get("/summary", async (c) => {
     const deps = c.get("deps");
-    const month = monthParam(c.req.query("month"), deps.config.now?.() ?? new Date());
+    const period = periodQuery(c.req.query(), deps.config.now?.() ?? new Date());
     const s = c.req.query("scope");
     if (s !== undefined && s !== "personal" && s !== "business") throw fail("validation_failed", "scope must be personal or business", 400, { field: "scope" });
-    const prev = previousMonth(month);
-    const [cur, before, receivables] = await Promise.all([monthSummary(deps.db, month, s), monthSummary(deps.db, prev, s), openReceivables(deps.db)]);
+    const prev = previousPeriod(period);
+    const [cur, before, receivables] = await Promise.all([periodSummary(deps.db, period, s), periodSummary(deps.db, prev, s), openReceivables(deps.db)]);
     // Comparison and receivables are computed here so the browser never does money arithmetic.
     const byCategory = cur.byCategory.map((r) => {
       const p = before.byCategory.find((b) => b.direction === r.direction && b.categoryCode === r.categoryCode)?.amountMinor ?? 0;
       return { ...r, previousMinor: p, deltaMinor: r.amountMinor - p, deltaPercent: p === 0 ? null : Math.round(((r.amountMinor - p) / p) * 100) };
     });
-    return c.json({ ...cur, scope: s ?? null, previousMonth: prev, byCategory, openReceivables: receivables });
+    return c.json({
+      ...cur,
+      scope: s ?? null,
+      previousFrom: prev.from,
+      previousTo: prev.to,
+      previousMonth: periodMonth(prev),
+      byCategory,
+      openReceivables: receivables,
+    });
   });
 
   return r;
