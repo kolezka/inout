@@ -245,7 +245,7 @@ try {
     await page.eval(archiveBtn);
     await page.click("[data-testid=confirm-ok]");
     await page.waitFor("!document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
-    await page.click(".seg button", "Archiwum");
+    await page.click("[data-testid=category-tabs] button", "Archiwum");
     await page.waitFor("document.querySelector('[data-testid=category-list]')?.textContent.includes('Garaż')");
 
     await page.click(".tabbar .tab", "Pulpit");
@@ -424,6 +424,23 @@ try {
     await page.waitFor("document.querySelector('[data-testid=receivables]')?.textContent.replace(/\\s/g,'').includes('600,00USD')");
   });
 
+  await step("desktop: invoice list search and buyer filter narrow the list; clearing restores it", async () => {
+    await page.click(".sidebar button", "Faktury");
+    const rows = "document.querySelectorAll('[data-testid=invoice-list] > button.row').length";
+    await page.waitFor(`${rows} >= 2`);
+    const all = await page.eval<number>(rows);
+    await page.fill("[data-testid=invoice-search]", "acme");
+    await page.waitFor(`${rows} === 1 && document.querySelector('[data-testid=invoice-list]').textContent.includes('Acme Inc.')`);
+    await page.fill("[data-testid=invoice-search]", "nie ma takiej");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]').textContent.includes('Brak faktur dla tych filtrów.')");
+    await page.click("button", "Wyczyść filtry");
+    await page.waitFor(`${rows} === ${all}`);
+    await page.fill("[data-testid=invoice-buyer]", "Acme Inc.");
+    await page.waitFor(`${rows} === 1 && !!document.querySelector('.tagx')`);
+    await page.click(".tagx button");
+    await page.waitFor(`${rows} === ${all} && !document.querySelector('.tagx')`);
+  });
+
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
     await page.click(".sidebar button", "Pulpit");
@@ -487,7 +504,7 @@ try {
         await layoutCheck(page, w);
         await visualCheck(page, `invoice detail ${tag}`);
         await page.screenshot(join(ART, `visual-invoice-detail-${tag}.png`));
-        await page.click(".back", "Faktury");
+        await nav("Faktury");
         await page.click("[data-testid=new-invoice]");
         await page.waitFor("!!document.querySelector('[data-testid=line-name]')");
         await layoutCheck(page, w);

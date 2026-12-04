@@ -97,9 +97,9 @@
 </div>
 <div class="wrap">
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  <div class="seg" role="group" aria-label="Rodzaj kategorii">
+  <div class="seg-pill" role="group" aria-label="Rodzaj kategorii" data-testid="category-tabs">
     {#each TABS as t}
-      <button class:on={tab === t.id} aria-pressed={tab === t.id} onclick={() => (tab = t.id)}>{t.label} ({count(t.id)})</button>
+      <button class:on={tab === t.id} aria-pressed={tab === t.id} onclick={() => (tab = t.id)}>{t.label}<span class="cnt">{count(t.id)}</span></button>
     {/each}
   </div>
 
