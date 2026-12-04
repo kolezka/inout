@@ -388,3 +388,17 @@ describe("pdf route without a renderer", () => {
     expect(((await r.json()) as any).error.message).toContain("original file");
   });
 });
+
+describe("foreign buyer outside the EU", () => {
+  test("a US tax id needs buyerCountry, as the review form sends it", async () => {
+    const inv = await uploaded();
+    const missing = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { buyerTaxId: "12-3456789", buyerCountry: null, buyerName: "Client Inc.", currency: "USD" }));
+    expect(missing.status).toBe(400);
+    expect(missing.body.error.details.field).toBe("buyerTaxId");
+    const ok = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { buyerTaxId: "12-3456789", buyerCountry: "us", buyerName: "Client Inc.", currency: "USD" }));
+    expect(ok.status).toBe(200);
+    const detail = (await c.get(`/api/v1/invoicing/invoices/${ok.body.invoice.invoiceId}`)).body;
+    const buyer = (await c.get("/api/v1/invoicing/buyers")).body.buyers.find((x: any) => x.id === detail.buyerId);
+    expect(buyer).toMatchObject({ countryCode: "US", name: "Client Inc." });
+  });
+});
