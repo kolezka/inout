@@ -1,16 +1,25 @@
 <script lang="ts">
   import { get, post, put, del, money, parseMoney, errorText, ApiFailure } from "../../lib/api.ts";
 
-  let { id, go }: { id: string; go: (hash: string) => void } = $props();
+  // "issued": a sales invoice made outside the app; the counterparty is the buyer and accept records a receivable.
+  let { id, go, direction = "received" }: { id: string; go: (hash: string) => void; direction?: "received" | "issued" } = $props();
+  const issued = $derived(direction === "issued");
+  const api = $derived(issued ? "/invoicing/issued-uploads" : "/invoicing/received");
+  const home = $derived(issued ? "invoices" : "invoices/received");
+  const route = $derived(issued ? "invoices/imported" : "invoices/received");
+  // Server field names of the counterparty.
+  const nameKey = $derived(issued ? "buyerName" : "supplierName");
+  const taxKey = $derived(issued ? "buyerTaxId" : "supplierTaxId");
 
   type Line = { name: string; net: string; vatRate: string; gross: string };
   type Form = {
-    supplierName: string; supplierTaxId: string; number: string; issueDate: string; dueDate: string; currency: string;
+    supplierName: string; supplierTaxId: string; address: string; number: string; issueDate: string; saleDate: string; dueDate: string; currency: string;
     net: string; vat: string; gross: string; bankAccount: string; categoryId: string; scope: string; lines: Line[];
   };
   const LABELS: Record<string, string> = {
     supplierName: "Nazwa", supplierTaxId: "NIP / VAT ID", number: "Numer faktury", issueDate: "Data wystawienia", dueDate: "Termin płatności",
     currency: "Waluta", netMinor: "Netto", vatMinor: "VAT", grossMinor: "Do zapłaty", bankAccount: "Rachunek dostawcy", categoryId: "Kategoria", scope: "Zakres", lines: "Pozycje",
+    buyerName: "Nazwa nabywcy", buyerTaxId: "NIP nabywcy", buyerCountry: "NIP nabywcy", buyerAddress: "Adres", saleDate: "Data sprzedaży",
   };
   const ERRORS: Record<string, string> = {
     ai_disabled: "Odczyt AI jest wyłączony. Uzupełnij pola na podstawie dokumentu.",
@@ -39,7 +48,7 @@
   function fill(i: any) {
     inv = i;
     form = {
-      supplierName: i.supplierName ?? "", supplierTaxId: i.supplierTaxId ?? "", number: i.number ?? "", issueDate: i.issueDate ?? "", dueDate: i.dueDate ?? "",
+      supplierName: i[nameKey] ?? "", supplierTaxId: i[taxKey] ?? "", address: i.buyerAddress ?? "", number: i.number ?? "", issueDate: i.issueDate ?? "", saleDate: i.saleDate ?? "", dueDate: i.dueDate ?? "",
       currency: i.currency ?? "PLN", net: amount(i.netMinor), vat: amount(i.vatMinor), gross: amount(i.grossMinor), bankAccount: i.bankAccount ?? "",
       categoryId: i.categoryId ?? "", scope: i.scope ?? "business",
       lines: (i.lines ?? []).map((l: any) => ({ name: l.name ?? "", net: amount(l.netMinor), vatRate: l.vatRate ?? "", gross: amount(l.grossMinor) })),
@@ -49,9 +58,9 @@
   }
   async function load() {
     try {
-      const [r, c] = await Promise.all([get(`/invoicing/received/${id}`), categories.length ? null : get("/categories")]);
+      const [r, c] = await Promise.all([get(`${api}/${id}`), categories.length || issued ? null : get("/categories")]);
       if (c) categories = c.categories.filter((x: any) => x.direction === "expense" && !x.archivedAt);
-      history = r.supplierHistory;
+      history = r.supplierHistory ?? null;
       next = r.next;
       // Keep the owner's edits when a poll finds nothing new.
       if (!inv || inv.version !== r.invoice.version || inv.status !== r.invoice.status) fill(r.invoice);
@@ -78,7 +87,7 @@
   const linesOk = $derived(form && form.lines.length && minor(form.gross) !== null ? linesGross === minor(form.gross) : null);
   const category = $derived(categories.find((c) => c.id === history?.categoryId));
   const isPdf = $derived(inv?.fileMime === "application/pdf");
-  const fileUrl = $derived(`/api/v1/invoicing/received/${id}/file`);
+  const fileUrl = $derived(`/api/v1${api}/${id}/file`);
   const foreign = $derived(/^[A-Z]{2}/.test(form?.supplierTaxId.trim().toUpperCase() ?? "") && !form!.supplierTaxId.trim().toUpperCase().startsWith("PL"));
 
   function body() {
@@ -88,6 +97,19 @@
       if (s.trim() !== "" && v === null) throw new ApiFailure(400, "validation_failed", "", { field });
       return v;
     };
+    const amounts = {
+      number: f.number.trim() || null,
+      issueDate: f.issueDate || null,
+      dueDate: f.dueDate || null,
+      currency: f.currency,
+      netMinor: m(f.net, "netMinor"),
+      vatMinor: m(f.vat, "vatMinor"),
+      grossMinor: m(f.gross, "grossMinor"),
+      lines: f.lines.map((l, i) => ({ name: l.name.trim(), netMinor: m(l.net, `lines.${i}.netMinor`), vatRate: l.vatRate || null, grossMinor: m(l.gross, `lines.${i}.grossMinor`) })),
+    };
+    if (issued) {
+      return { version: inv.version, buyerName: f.supplierName.trim() || null, buyerTaxId: f.supplierTaxId.trim() || null, buyerAddress: f.address.trim() || null, saleDate: f.saleDate || null, ...amounts };
+    }
     return {
       version: inv.version,
       supplierName: f.supplierName.trim() || null,
@@ -108,7 +130,8 @@
   function failed(e: unknown) {
     const field = e instanceof ApiFailure ? String((e.details as any)?.field ?? "") : "";
     badField = field;
-    if (e instanceof ApiFailure && e.status === 409) error = "Faktura zmieniła się w międzyczasie. Odśwież stronę i spróbuj ponownie.";
+    if (e instanceof ApiFailure && e.status === 409 && field === "number") error = "Faktura o tym numerze już jest na liście wystawionych.";
+    else if (e instanceof ApiFailure && e.status === 409) error = "Faktura zmieniła się w międzyczasie. Odśwież stronę i spróbuj ponownie.";
     else if (field) error = `Sprawdź pole „${LABELS[field.split(".")[0]!] ?? field}”.`;
     else error = errorText(e);
   }
@@ -116,12 +139,13 @@
     error = badField = "";
     busy = true;
     try {
-      const r = accept ? await post(`/invoicing/received/${id}/accept`, body()) : await put(`/invoicing/received/${id}`, body());
+      const r = accept ? await post(`${api}/${id}/accept`, body()) : await put(`${api}/${id}`, body());
       let saved = r.invoice;
+      if (issued && saved.invoiceId) return go(`invoices/${saved.invoiceId}`);
       if (saved.status === "accepted" && (paid ? paidOn : null) !== saved.paidOn) {
         saved = (await post(`/invoicing/received/${id}/paid`, { version: saved.version, paidOn: paid ? paidOn : null })).invoice;
       }
-      if (accept && inv.status === "review") go(next ? `invoices/received/${next.id}` : "invoices/received");
+      if (accept && inv.status === "review") go(next ? `${route}/${next.id}` : home);
       else fill(saved);
     } catch (e) {
       failed(e);
@@ -132,7 +156,7 @@
   async function retry() {
     error = "";
     try {
-      fill((await post(`/invoicing/received/${id}/extract`)).invoice);
+      fill((await post(`${api}/${id}/extract`)).invoice);
     } catch (e) {
       failed(e);
     }
@@ -140,8 +164,8 @@
   async function remove() {
     if (!confirm("Usunąć tę fakturę i jej plik?")) return;
     try {
-      await del(`/invoicing/received/${id}`);
-      go("invoices/received");
+      await del(`${api}/${id}`);
+      go(home);
     } catch (e) {
       failed(e);
     }
@@ -151,16 +175,24 @@
 </script>
 
 <div class="ph">
-  <h1>{inv?.status === "accepted" ? (inv.supplierName ?? "Faktura otrzymana") : "Sprawdź fakturę"}</h1>
+  <h1>{inv?.status === "accepted" ? (inv[nameKey] ?? "Faktura otrzymana") : issued ? "Sprawdź fakturę wystawioną" : "Sprawdź fakturę"}</h1>
   {#if inv?.status === "review" && !inv.extractionError}<span class="badge b-blue">Odczytano automatycznie</span>{/if}
-  {#if inv?.status === "accepted"}<span class="badge {inv.paidOn ? 'b-green' : 'b-blue'}">{inv.paidOn ? "Opłacona" : "Do zapłaty"}</span>{/if}
-  {#if inv && inv.status !== "processing"}
+  {#if issued && inv?.invoiceId}
+    <button class="btn" onclick={() => go(`invoices/${inv.invoiceId}`)} data-testid="imported-open-invoice">Otwórz fakturę</button>
+  {:else if inv?.status === "accepted"}<span class="badge {inv.paidOn ? 'b-green' : 'b-blue'}">{inv.paidOn ? "Opłacona" : "Do zapłaty"}</span>{/if}
+  {#if inv && inv.status !== "processing" && !(issued && inv.invoiceId)}
     <button class="btn danger" disabled={busy} onclick={remove} data-testid="received-delete">{inv.status === "review" ? "Odrzuć plik" : "Usuń"}</button>
     <button class="btn" disabled={busy} onclick={() => save(true)} data-testid="received-accept">{inv.status === "review" ? "Zatwierdź" : "Zapisz"}</button>
   {/if}
 </div>
 <div class="wrap">
   {#if error}<p class="error" role="alert" data-testid="received-error">{error}</p>{/if}
+  {#if issued && inv?.sellerMismatch && inv.status === "review"}
+    <p class="notice warn-box" role="alert" data-testid="imported-seller-mismatch">NIP sprzedawcy na dokumencie nie jest Twoim NIP-em. To może być faktura otrzymana, nie wystawiona. Jeśli tak, odrzuć plik i dodaj go w zakładce Otrzymane.</p>
+  {/if}
+  {#if issued && inv?.invoiceId}
+    <p class="notice" data-testid="imported-accepted">Faktura jest już na liście wystawionych. Plik zostaje jako jej oryginał.</p>
+  {/if}
   {#if !inv}
     <p class="sec">Ładowanie…</p>
   {:else if inv.status === "processing"}
@@ -200,12 +232,17 @@
 
       <div class="rv-form">
         <section>
-          <div class="group-h">Dostawca</div>
+          <div class="group-h">{issued ? "Nabywca" : "Dostawca"}</div>
           <div class="group">
-            <div class="row" class:low={low.has("supplierName")} class:bad={badField === "supplierName"}><label for="rs-name">Nazwa</label><input id="rs-name" bind:value={form.supplierName} data-testid="rs-supplierName" /></div>
-            {#if reason("supplierName")}<p class="why">{reason("supplierName")}</p>{/if}
-            <div class="row" class:low={low.has("supplierTaxId")} class:bad={badField === "supplierTaxId"}><label for="rs-nip">NIP / VAT ID</label><input id="rs-nip" bind:value={form.supplierTaxId} placeholder="np. 1234567890, DE123456789" data-testid="rs-supplierTaxId" />{#if foreign}<span class="badge b-gray">Zagraniczny</span>{/if}</div>
-            {#if reason("supplierTaxId")}<p class="why">{reason("supplierTaxId")}</p>{/if}
+            <div class="row" class:low={low.has(nameKey)} class:bad={badField === nameKey}><label for="rs-name">Nazwa</label><input id="rs-name" bind:value={form.supplierName} data-testid="rs-supplierName" /></div>
+            {#if reason(nameKey)}<p class="why">{reason(nameKey)}</p>{/if}
+            <div class="row" class:low={low.has(taxKey)} class:bad={badField === taxKey || badField === "buyerCountry"}><label for="rs-nip">{issued ? "NIP nabywcy" : "NIP / VAT ID"}</label><input id="rs-nip" bind:value={form.supplierTaxId} placeholder="np. 1234567890, DE123456789" data-testid="rs-supplierTaxId" />{#if foreign}<span class="badge b-gray">Zagraniczny</span>{/if}</div>
+            {#if reason(taxKey)}<p class="why">{reason(taxKey)}</p>{/if}
+            {#if issued}
+              <div class="row" class:low={low.has("buyerAddress")} class:bad={badField === "buyerAddress"}><label for="rs-addr">Adres</label><input id="rs-addr" bind:value={form.address} data-testid="rs-buyerAddress" /></div>
+              {#if reason("buyerAddress")}<p class="why">{reason("buyerAddress")}</p>{/if}
+              <p class="why hint">Nabywcę o tym NIP-ie dopasujemy do listy nabywców albo dodamy nowego.</p>
+            {:else}
             <div class="row" class:bad={badField === "categoryId"}>
               <label for="rs-cat">Kategoria</label>
               <select id="rs-cat" bind:value={form.categoryId} data-testid="rs-category">
@@ -215,6 +252,7 @@
             </div>
             {#if history}
               <p class="why ok-t" data-testid="received-history">Znany dostawca: {history.count} {history.count === 1 ? "wcześniejsza faktura" : history.count < 5 ? "wcześniejsze faktury" : "wcześniejszych faktur"}{history.lastIssueDate ? ` · ostatnia ${history.lastIssueDate}` : ""}{category ? ` · zwykle ${category.name}` : ""}</p>
+            {/if}
             {/if}
           </div>
         </section>
@@ -226,6 +264,10 @@
             {#if reason("number")}<p class="why">{reason("number")}</p>{/if}
             <div class="row" class:low={low.has("issueDate")} class:bad={badField === "issueDate"}><label for="rs-issue">Data wystawienia</label><input id="rs-issue" type="date" bind:value={form.issueDate} data-testid="rs-issueDate" /></div>
             {#if reason("issueDate")}<p class="why">{reason("issueDate")}</p>{/if}
+            {#if issued}
+              <div class="row" class:low={low.has("saleDate")} class:bad={badField === "saleDate"}><label for="rs-sale">Data sprzedaży</label><input id="rs-sale" type="date" bind:value={form.saleDate} data-testid="rs-saleDate" /></div>
+              {#if reason("saleDate")}<p class="why">{reason("saleDate")}</p>{/if}
+            {/if}
             <div class="row" class:low={low.has("dueDate")} class:bad={badField === "dueDate"}><label for="rs-due">Termin płatności</label><input id="rs-due" type="date" bind:value={form.dueDate} data-testid="rs-dueDate" /></div>
             {#if reason("dueDate")}<p class="why" data-testid="rs-dueDate-why">{reason("dueDate")}</p>{/if}
             <div class="row" class:low={low.has("currency")} class:bad={badField === "currency"}>
@@ -260,6 +302,7 @@
           </div>
         </section>
 
+        {#if !issued}
         <section>
           <div class="group-h">Płatność</div>
           <div class="group">
@@ -282,17 +325,20 @@
             </div>
           </div>
         </section>
+        {/if}
 
         <div class="rv-foot">
-          <p class="footnote sec">Plik zostaje zapisany jako załącznik faktury. Do AI trafia tylko ten dokument.</p>
+          <p class="footnote sec">{issued ? "Po zatwierdzeniu faktura trafi do wystawionych jako należność. Nie jest wysyłana do KSeF. Do AI trafia tylko ten dokument." : "Plik zostaje zapisany jako załącznik faktury. Do AI trafia tylko ten dokument."}</p>
+          {#if !(issued && inv.invoiceId)}
           <span class="rv-acts">
             {#if inv.status === "review"}<button class="btn secondary" disabled={busy} onclick={() => save(false)} data-testid="received-draft">Zapisz szkic</button>{/if}
             <button class="btn" disabled={busy} onclick={() => save(true)}>{inv.status === "review" ? "Zatwierdź" : "Zapisz"}</button>
           </span>
+          {/if}
           {#if next && inv.status === "review"}
             <p class="footnote sec rv-next">
-              Następna do sprawdzenia: {next.supplierName ?? next.fileName}{next.grossMinor != null ? ` · ${money(next.grossMinor, next.currency)}` : ""}
-              <button class="textbtn" onclick={() => go(`invoices/received/${next.id}`)}>Pomiń i przejdź ›</button>
+              Następna do sprawdzenia: {next[nameKey] ?? next.fileName}{next.grossMinor != null ? ` · ${money(next.grossMinor, next.currency)}` : ""}
+              <button class="textbtn" onclick={() => go(`${route}/${next.id}`)}>Pomiń i przejdź ›</button>
             </p>
           {/if}
         </div>

@@ -139,6 +139,16 @@ const fakeAi: InsightsProvider = {
     extractSeen.push(req);
     const scan = req.kind === "image";
     const f = (value: string, confidence = 0.97, reason = "") => ({ value, confidence, reason });
+    if (req.direction === "issued") {
+      return {
+        fields: {
+          buyerName: f("Klient Zewnętrzny E2E"), buyerTaxId: f(IMPORTED_BUYER_NIP), buyerAddress: f("ul. Zewnętrzna 3, 00-950 Warszawa"), sellerTaxId: f(""),
+          number: f("ZEW/1/2026"), issueDate: f("2026-12-02"), saleDate: f("2026-12-02"), dueDate: f("2026-12-16"), currency: f("PLN"),
+          net: f("500,00"), vat: f("115,00"), gross: f("615,00"),
+        },
+        lines: [{ name: "Wdrożenie E2E", net: "500,00", vatRate: "23", gross: "615,00" }],
+      };
+    }
     return {
       fields: {
         supplierName: f(scan ? "Skan Dostawca E2E" : "Dostawca E2E sp. z o.o."),
@@ -157,6 +167,7 @@ const fakeAi: InsightsProvider = {
   },
 };
 const extractSeen: ExtractRequest[] = [];
+const IMPORTED_BUYER_NIP = generateSyntheticNip();
 const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
@@ -634,6 +645,35 @@ try {
     await page.goto(`${ORIGIN}/#invoices/received`);
     await page.waitFor("document.querySelector('[data-testid=received-review-kpi]')?.textContent.includes('1')");
     await page.screenshot(join(ART, "desktop-received-list.png"));
+  });
+
+  await step("imported issued invoice: upload a PDF on Wystawione, review the buyer, accept; it lists as Wczytana and opens without KSeF", async () => {
+    await page.goto(`${ORIGIN}/#invoices`);
+    await page.waitFor("!!document.querySelector('[data-testid=add-imported]') && !!document.querySelector('[data-testid=imported-file]')");
+    const bytes = await pdf.render("<html><body><h1>Faktura VAT ZEW/1/2026</h1><p>Nabywca: Klient Zewnętrzny E2E</p><p>Wdrożenie E2E 500,00 + 23% = 615,00 zł</p></body></html>");
+    const b64 = Buffer.from(bytes).toString("base64");
+    await page.waitFor(`(() => {
+      const raw = Uint8Array.from(atob(${JSON.stringify(b64)}), (c) => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      dt.items.add(new File([raw], "wystawiona-e2e.pdf", { type: "application/pdf" }));
+      const input = document.querySelector("[data-testid=imported-file]");
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    })()`);
+    await page.waitFor("location.hash.startsWith('#invoices/imported/') && document.querySelector('[data-testid=rs-supplierName]')?.value === 'Klient Zewnętrzny E2E'", 15000);
+    if (!extractSeen.some((r) => r.direction === "issued" && r.kind === "text" && r.text.includes("ZEW/1/2026"))) throw new Error("the issued PDF did not reach the extractor as a sales invoice");
+    if ((await page.text(".ph h1")) !== "Sprawdź fakturę wystawioną") throw new Error("issued review heading missing");
+    if (await page.eval("!!document.querySelector('[data-testid=rs-bankAccount]') || !!document.querySelector('[data-testid=rs-category]')")) throw new Error("cost-only fields shown on an issued invoice");
+    await page.waitFor("document.querySelector('[data-testid=rs-saleDate]')?.value === '2026-12-02'");
+    await page.screenshot(join(ART, "desktop-imported-review.png"));
+    await page.click("[data-testid=received-accept]");
+    await page.waitFor("/^#invoices\\/[0-9a-f-]{36}$/.test(location.hash) && document.querySelector('[data-testid=invoice-number]')?.textContent === 'ZEW/1/2026'", 15000);
+    await page.waitFor("!!document.querySelector('[data-testid=imported-badge]') && !!document.querySelector('[data-testid=imported-original]') && !!document.querySelector('[data-testid=pay-new]')");
+    if (await page.eval("!!document.querySelector('[data-testid=send-ksef]') || !!document.querySelector('[data-testid=download-pdf]') || !!document.querySelector('[data-testid=ksef]')")) throw new Error("KSeF or document actions shown on an imported invoice");
+    await page.screenshot(join(ART, "desktop-imported-detail.png"));
+    await page.goto(`${ORIGIN}/#invoices`);
+    await page.waitFor("[...document.querySelectorAll('[data-testid=invoice-list] .row')].some((r) => r.textContent.includes('ZEW/1/2026') && r.textContent.includes('Wczytana'))");
   });
 
   await step("settings: AI connection test, turn AI off and back on, system values save and reset", async () => {

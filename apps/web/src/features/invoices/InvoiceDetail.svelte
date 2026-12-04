@@ -14,6 +14,8 @@
   // Shown when NBP could not be reached at issue time: the owner types the rate from the NBP table.
   let fxForm = $state<null | { message: string; rate: string; tableNo: string; date: string }>(null);
   const cur = $derived(inv?.currency ?? "PLN");
+  // Issued outside the app: no document, KSeF or corrections of ours; the uploaded file is the original.
+  const imported = $derived(inv?.origin === "imported");
   const foreign = $derived(cur !== "PLN");
   // Invoice amounts in the invoice currency; ledger amounts (transactions) stay in PLN via pln().
   const money = (m: number | null | undefined) => pln(m, cur);
@@ -22,7 +24,7 @@
     error = "";
     try {
       inv = await get(`/invoicing/invoices/${id}`);
-      ksef = inv.status === "issued" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
+      ksef = inv.status === "issued" && inv.origin !== "imported" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
     } catch (e) {
       error = errorText(e);
     }
@@ -133,6 +135,13 @@
   const steps = $derived.by(() => {
     if (!inv) return [];
     const issued = inv.status === "issued";
+    if (imported) {
+      const paid = inv.settlement?.status === "paid";
+      return [
+        { label: "Wczytana", sub: shortDate(inv.issueDate), state: "done" },
+        { label: "Zapłacona", sub: paid ? "" : `termin ${shortDate(inv.dueDate)}`, state: paid ? "done" : "now" },
+      ];
+    }
     const ks = kstate === "accepted" ? "done" : kstate === "rejected" || kstate === "needs_reconciliation" ? "err" : issued ? "now" : "todo";
     const out = [
       { label: "Szkic", sub: "", state: issued ? "done" : "now" },
@@ -151,6 +160,10 @@
   const next = $derived.by(() => {
     if (!inv) return null;
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
+    if (imported) {
+      if (remaining > 0) return { tone: overdueDays ? "warn" : "", title: `Czeka na płatność ${money(remaining)}`, body: "Faktura wystawiona poza aplikacją. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach." };
+      return { tone: "ok", title: inv.settlement?.status === "paid" ? "Opłacona" : "Gotowe", body: "Nic więcej do zrobienia." };
+    }
     if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
     if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
     if (kstate === "not_sent") return { tone: "", title: "Wyślij fakturę do KSeF", body: inv.environment === "test" ? "Środowisko testowe KSeF." : "Wysyłka do produkcyjnego KSeF." };
@@ -173,7 +186,8 @@
         {#if inv.settlement}<span class="badge {inv.settlement.status === 'paid' ? 'b-green' : inv.settlement.status === 'partially_paid' ? 'b-blue' : inv.settlement.status === 'nothing_due' ? 'b-gray' : 'b-orange'}" data-testid="settlement">{SETTLE[inv.settlement.status]}</span>
         {:else if inv.status === "draft"}<span class="badge b-gray">Szkic</span>{/if}
         {#if overdueDays}<span class="badge b-red">{overdueDays} {overdueDays === 1 ? "dzień" : "dni"} po terminie</span>{/if}
-        {#if inv.environment === "test"}<span class="badge b-blue">TEST</span>{/if}
+        {#if imported}<span class="badge b-gray" data-testid="imported-badge">Wczytana</span>
+        {:else if inv.environment === "test"}<span class="badge b-blue">TEST</span>{/if}
         {#if inv.kind === "correction"}<span class="badge b-orange">Korekta</span>{/if}
       </div>
     {/if}
@@ -203,6 +217,12 @@
           <button class="btn secondary" onclick={() => go(`invoices/${id}/edit`)}>Edytuj</button>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener">Podgląd</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf?inline=1" target="_blank" rel="noopener">Podgląd PDF</a>
+        {:else if imported}
+          {#if remaining > 0 && !pay}
+            <button class="btn" disabled={busy} onclick={() => openPay("new")} data-testid="pay-new">Dodaj płatność</button>
+            <button class="btn secondary" disabled={busy} onclick={() => openPay("link")} data-testid="pay-link">Powiąż istniejący wpływ</button>
+          {/if}
+          {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
           {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
           {#if remaining > 0 && !pay}
@@ -312,6 +332,7 @@
           {/if}
         </div>
       </div>
+      {#if imported}<p class="group-f" data-testid="imported-note">Faktura wystawiona poza aplikacją i wczytana z pliku. Nie jest wysyłana do KSeF ani korygowana z aplikacji.</p>{/if}
       <p class="group-f">Faktura to należność, nie wpływ. Dodanie płatności tworzy wpływ. Powiązanie istniejącego wpływu nie liczy go drugi raz.</p>
     {/if}
   </div>

@@ -7,6 +7,7 @@
   import InvoiceDetail from "./InvoiceDetail.svelte";
   import Received from "./Received.svelte";
   import ReceivedReview from "./ReceivedReview.svelte";
+  import ImportedUploads from "./ImportedUploads.svelte";
   import { rangeLabel, type Period } from "../../lib/range.ts";
 
   type Filter = "open" | "overdue" | "all" | "drafts";
@@ -20,13 +21,16 @@
 
   let list = $state<any[]>([]);
   let received = $state<any[]>([]);
+  let imported = $state<any[]>([]);
+  let importInput = $state<HTMLInputElement>();
   let receivables = $state<{ count: number; remainingMinor: number; byCurrency?: { currency: string; count: number; remainingMinor: number }[] } | null>(null);
   let env = $state("test");
   let error = $state("");
-  // #invoices, #invoices/new, #invoices/<id>, #invoices/<id>/edit, #invoices/<id>/correct, #invoices/received, #invoices/received/<id>
+  // #invoices, #invoices/new, #invoices/<id>, #invoices/<id>/edit, #invoices/<id>/correct, #invoices/received, #invoices/received/<id>, #invoices/imported/<id>
   const view = $derived.by(() => {
     const [a, b] = parts;
     if (a === "received") return b ? { kind: "receivedDetail" as const, id: b } : { kind: "received" as const };
+    if (a === "imported" && b) return { kind: "importedDetail" as const, id: b };
     if (a === "new") return { kind: "new" as const };
     if (a && b === "edit") return { kind: "edit" as const, id: a };
     if (a && b === "correct") return { kind: "correct" as const, id: a };
@@ -37,9 +41,10 @@
 
   async function load() {
     try {
-      const [l, s, r] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller"), get("/invoicing/received")]);
+      const [l, s, r, u] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller"), get("/invoicing/received"), get("/invoicing/issued-uploads")]);
       list = l.invoices;
       received = r.invoices;
+      imported = u.invoices;
       receivables = l.openReceivables ?? null;
       env = s.environment;
     } catch (e) {
@@ -137,10 +142,13 @@
   {#key view.id}<InvoiceDetail id={view.id} {go} />{/key}
 {:else if view.kind === "receivedDetail"}
   {#key view.id}<ReceivedReview id={view.id} {go} />{/key}
+{:else if view.kind === "importedDetail"}
+  {#key view.id}<ReceivedReview id={view.id} {go} direction="issued" />{/key}
 {:else}
   <div class="ph">
     <h1>Faktury</h1>
     {#if env === "test" && view.kind === "list"}<span class="badge b-blue">KSeF: testowy</span>{/if}
+    {#if view.kind === "list"}<button class="btn secondary" data-testid="add-imported" onclick={() => importInput?.click()}>Wczytaj wystawioną</button>{/if}
     <button class="btn secondary" data-testid="add-received" onclick={() => (view.kind === "received" ? document.querySelector<HTMLInputElement>("[data-testid=received-file]")?.click() : go("invoices/received"))}>Dodaj otrzymaną</button>
     <button class="btn" data-testid="new-invoice" onclick={() => go("invoices/new")}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Wystaw fakturę
@@ -156,6 +164,7 @@
       <Received {range} list={received} filter={f} {go} reload={load} />
     {:else}
 
+    <ImportedUploads list={imported} {go} reload={load} bind:input={importInput} />
     <div class="kpis" style="margin-bottom:16px">
       <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{moneyByCurrency(receivables?.byCurrency ?? [{ currency: "PLN", remainingMinor: receivables?.remainingMinor ?? 0 }])}</div><div class="f">{counts.open} {counts.open === 1 ? "faktura otwarta" : "faktur otwartych"}</div></div>
       <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueAny}>{moneyByCurrency(overdueByCurrency)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
@@ -209,7 +218,8 @@
               <span class="num">{money(amountOf(i), i.currency)}</span>
               {#if i.status === "draft"}<span class="badge b-gray">Szkic</span>
               {:else if i.settlementStatus}<span class="badge {SETTLE[i.settlementStatus]?.[1]}">{SETTLE[i.settlementStatus]?.[0]}</span>{/if}
-              {#if KSEF[i.ksefState]?.[0]}<span class="badge {KSEF[i.ksefState]?.[1]}">{KSEF[i.ksefState]?.[0]}</span>{/if}
+              {#if i.origin === "imported"}<span class="badge b-gray" data-testid="imported-badge">Wczytana</span>
+              {:else if KSEF[i.ksefState]?.[0]}<span class="badge {KSEF[i.ksefState]?.[1]}">{KSEF[i.ksefState]?.[0]}</span>{/if}
             </span>
             <Chevron />
           </button>
