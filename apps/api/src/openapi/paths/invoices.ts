@@ -1,0 +1,623 @@
+import { arrayOf, errors, jsonBody, jsonResponse, nullable, object, pathId, ref, type ModuleSpec, type Schema } from "../common.ts";
+import { SUPPORTED_VAT_RATES } from "../../../../../packages/domain/src/invoices.ts";
+import { INVOICE_CURRENCIES } from "../../../../../packages/domain/src/money.ts";
+
+const tags = ["Invoicing"];
+const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string", maxLength, ...extra });
+const language = { type: "string", enum: ["pl", "en"] };
+const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
+const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
+const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
+const html = (description = "HTML document") => ({ description, content: { "text/html": { schema: { type: "string" } } } });
+const pdf = (description = "PDF document") => ({ description, content: { "application/pdf": { schema: { type: "string", format: "binary" } } } });
+
+const templateId = {
+  name: "id",
+  in: "path",
+  required: true,
+  description: "Template id, or `builtin` / `builtin-en` for the built-in Polish and English templates.",
+  schema: { anyOf: [ref("Uuid"), { type: "string", enum: ["builtin", "builtin-en"] }] },
+};
+
+const lineInput = object(
+  {
+    name: str(256, { minLength: 1 }),
+    unit: str(20, { description: "Defaults to `szt.` when empty." }),
+    quantity: { type: "string", description: "Positive decimal, up to 6 fraction digits.", example: "1.5" },
+    unitNetPrice: { type: "string", description: "Non-negative decimal, up to 8 fraction digits.", example: "1500.00" },
+    vatRate: ref("VatRate"),
+  },
+  ["unit"],
+);
+
+const draftFields: Record<string, Schema> = {
+  buyerId: ref("Uuid"),
+  issueDate: ref("Date"),
+  saleDate: ref("Date"),
+  dueDate: { ...ref("Date"), description: "YYYY-MM-DD, not before issueDate." },
+  placeOfIssue: str(100, { description: "Truncated to 100 characters." }),
+  paymentMethod: { type: "string", enum: ["transfer", "cash", "card"], default: "transfer" },
+  notes: str(1000),
+  lines: { ...arrayOf(lineInput), minItems: 1, maxItems: 200 },
+  templateId: { ...nullable(ref("Uuid")), description: "A saved template. Null or omitted renders with the default template for the invoice language." },
+  currency: { type: "string", enum: [...INVOICE_CURRENCIES], description: "Omitted: PLN on a new draft, the original's on a correction. Non-PLN invoices may only use rates `np I` or `np II`." },
+  language: { ...language, description: "Document language. Omitted: the buyer's language." },
+};
+const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language"];
+const correctionReason = str(500, { minLength: 1 });
+
+const buyerInput = object(
+  {
+    name: str(256, { minLength: 1 }),
+    taxId: str(60, { description: "Tax id in any accepted spelling: a Polish NIP (with or without PL), an EU VAT number, or a foreign id such as a US EIN." }),
+    nip: str(60, { description: "Legacy alias read when taxId is absent." }),
+    countryCode: str(2, { description: "ISO 3166 alpha-2. Needed when the tax id does not carry a country prefix." }),
+    language: { ...language, description: "Defaults to pl for domestic buyers, en otherwise." },
+    addressLine1: str(200, { minLength: 1 }),
+    addressLine2: str(200),
+    email: str(200),
+  },
+  ["taxId", "nip", "countryCode", "language", "addressLine2", "email"],
+);
+
+const settlement = object({
+  currency: { type: "string" },
+  amountDueMinor: { ...ref("AmountMinor"), description: "Due after all issued corrections, in the invoice currency." },
+  paidMinor: ref("AmountMinor"),
+  status: ref("SettlementStatus"),
+  remainingMinor: { type: "integer", description: "Negative when overpaid." },
+});
+
+const templateFields = {
+  name: str(80, { minLength: 1 }),
+  html: { type: "string", minLength: 1, maxLength: 200000, description: "Template source. Rejected with 400 (details.missing) when a required invoice field would not be visible." },
+};
+
+export const invoices: ModuleSpec = {
+  tag: { name: "Invoicing", description: "Seller profile, buyers, invoices and corrections, payments, document templates and KSeF delivery." },
+  schemas: {
+    VatRate: { type: "string", enum: [...SUPPORTED_VAT_RATES], description: "`np I`: service outside Poland. `np II`: B2B service to an EU taxable person. `zw` only for VAT-exempt sellers." },
+    SettlementStatus: { type: "string", enum: ["unpaid", "partially_paid", "paid", "nothing_due"] },
+    InvoiceLineInput: lineInput,
+    InvoiceLine: object({
+      name: { type: "string" },
+      unit: { type: "string" },
+      quantity: { type: "string" },
+      unitNetPrice: { type: "string" },
+      vatRate: ref("VatRate"),
+      netMinor: ref("AmountMinor"),
+    }),
+    InvoiceRateTotal: object({ vatRate: ref("VatRate"), netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } }),
+    InvoiceTotals: object(
+      {
+        lines: arrayOf(ref("InvoiceLine")),
+        byRate: arrayOf(ref("InvoiceRateTotal")),
+        netMinor: { type: "integer" },
+        vatMinor: { type: "integer" },
+        grossMinor: { type: "integer" },
+        before: { type: "object", additionalProperties: true, description: "Issued corrections only: totals of the corrected state." },
+        after: { type: "object", additionalProperties: true, description: "Issued corrections only: totals after the correction." },
+        delta: { type: "object", additionalProperties: true, description: "Issued corrections only: after minus before per rate. The top-level sums then equal the delta and can be negative." },
+      },
+      ["lines", "before", "after", "delta"],
+    ),
+    InvoiceDraftInput: object(draftFields, draftOptional),
+    InvoiceFx: object({ rate: { type: "string", example: "3.9876" }, tableNo: { type: "string", example: "231/A/NBP/2026" }, date: ref("Date") }),
+    PartySnapshot: object(
+      {
+        name: { type: "string" },
+        nip: nullable({ type: "string" }),
+        addressLine1: { type: "string" },
+        addressLine2: { type: "string" },
+        countryCode: { type: "string" },
+        bankAccount: { type: "string" },
+        email: { type: "string" },
+        vatStatus: { type: "string", enum: ["vat", "exempt"] },
+        exemptionBasis: { type: "string" },
+        kind: { type: "string", enum: ["domestic", "eu", "foreign"], description: "Non-domestic buyers only." },
+        taxId: { type: "string" },
+      },
+      ["nip", "addressLine2", "countryCode", "bankAccount", "email", "vatStatus", "exemptionBasis", "kind", "taxId"],
+    ),
+    SellerProfile: object({
+      name: { type: "string" },
+      nip: { type: "string" },
+      addressLine1: { type: "string" },
+      addressLine2: { type: "string" },
+      bankAccount: { type: "string" },
+      email: { type: "string" },
+      vatStatus: { type: "string", enum: ["vat", "exempt"] },
+      exemptionBasis: { type: "string" },
+      confirmedAt: nullable(ref("Instant")),
+    }),
+    Buyer: object({
+      id: ref("Uuid"),
+      name: { type: "string" },
+      kind: { type: "string", enum: ["domestic", "eu", "foreign"] },
+      countryCode: { type: "string" },
+      taxId: { type: "string" },
+      nip: nullable({ type: "string" }),
+      language,
+      addressLine1: { type: "string" },
+      addressLine2: { type: "string" },
+      email: { type: "string" },
+    }),
+    BuyerInput: buyerInput,
+    Invoice: object({
+      id: ref("Uuid"),
+      kind: { type: "string", enum: ["vat", "correction"] },
+      status: { type: "string", enum: ["draft", "issued"] },
+      environment,
+      number: nullable({ type: "string" }),
+      buyerName: { type: "string" },
+      currency: { type: "string" },
+      issueDate: ref("Date"),
+      dueDate: ref("Date"),
+      amountDueMinor: { ...nullable({ type: "integer" }), description: "Null for drafts. Includes issued corrections." },
+      paidMinor: ref("AmountMinor"),
+      settlementStatus: { ...nullable(ref("SettlementStatus")), description: "Null for drafts and corrections." },
+      remainingMinor: nullable({ type: "integer" }),
+      ksefState,
+    }),
+    InvoicePayment: object({
+      id: ref("Uuid"),
+      amountMinor: { ...ref("AmountMinor"), description: "PLN taken from the ledger transaction." },
+      settledMinor: { ...ref("AmountMinor"), description: "Amount settled in the invoice currency." },
+      transactionId: ref("Uuid"),
+      occurredAt: ref("Instant"),
+      transactionAmountMinor: ref("AmountMinor"),
+    }),
+    InvoiceSettlement: settlement,
+    InvoiceDetail: object({
+      id: ref("Uuid"),
+      kind: { type: "string", enum: ["vat", "correction"] },
+      status: { type: "string", enum: ["draft", "issued"] },
+      environment,
+      number: nullable({ type: "string" }),
+      version: { type: "integer" },
+      buyerId: ref("Uuid"),
+      buyerName: { type: "string" },
+      correctedInvoiceId: nullable(ref("Uuid")),
+      correctionReason: nullable({ type: "string" }),
+      issueDate: ref("Date"),
+      saleDate: ref("Date"),
+      dueDate: ref("Date"),
+      placeOfIssue: { type: "string" },
+      paymentMethod: { type: "string", enum: ["transfer", "cash", "card"] },
+      notes: { type: "string" },
+      currency: { type: "string", enum: [...INVOICE_CURRENCIES] },
+      language,
+      fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
+      lines: arrayOf(ref("InvoiceLine")),
+      totals: { ...ref("InvoiceTotals"), description: "Live totals for drafts; the frozen snapshot once issued." },
+      sellerSnapshot: { ...nullable(ref("PartySnapshot")), description: "Set at issue." },
+      buyerSnapshot: { ...nullable(ref("PartySnapshot")), description: "Set at issue. Later buyer edits do not change it." },
+      documentSha256: { ...nullable({ type: "string" }), description: "Hex SHA-256 of the issued HTML document." },
+      templateId: nullable(ref("Uuid")),
+      templateVersionId: nullable(ref("Uuid")),
+      issuedAt: nullable(ref("Instant")),
+      settlement: { ...nullable(ref("InvoiceSettlement")), description: "Issued VAT invoices only." },
+      payments: arrayOf(ref("InvoicePayment")),
+      corrections: arrayOf(
+        object({ id: ref("Uuid"), number: nullable({ type: "string" }), status: { type: "string", enum: ["draft", "issued"] }, amountDueMinor: nullable({ type: "integer" }) }),
+      ),
+      ksef: object({ state: ksefState, ksefNumber: nullable({ type: "string" }), upoAvailable: { type: "boolean" } }),
+    }),
+    InvoiceTemplate: object({
+      id: { type: "string", description: "Uuid, or `builtin` / `builtin-en`." },
+      name: { type: "string" },
+      isDefault: { type: "boolean", description: "Default for its language." },
+      language,
+      builtin: { type: "boolean" },
+      version: { type: "integer" },
+      versionId: { ...nullable(ref("Uuid")), description: "Null for built-in templates." },
+      updatedAt: ref("Instant"),
+    }),
+    InvoiceTemplateDetail: { allOf: [ref("InvoiceTemplate"), object({ html: { type: "string" } })] },
+    KsefSubmission: object(
+      {
+        state: ksefState,
+        submissionId: ref("Uuid"),
+        environment,
+        schema: { type: "string", example: "FA (3) 1-0E" },
+        xmlSha256: { type: "string", description: "Base64 SHA-256 of the FA(3) XML." },
+        sessionReference: nullable({ type: "string" }),
+        invoiceReference: nullable({ type: "string" }),
+        ksefNumber: nullable({ type: "string" }),
+        statusCode: nullable({ type: "integer" }),
+        statusDescription: nullable({ type: "string" }),
+        acceptedAt: nullable(ref("Instant")),
+        upoAvailable: { type: "boolean" },
+        upoSha256: nullable({ type: "string" }),
+        lastError: nullable({ type: "string" }),
+        operatorNote: nullable({ type: "string" }),
+        job: nullable(object({ state: { type: "string" }, attempts: { type: "integer" }, runAt: ref("Instant"), lastError: nullable({ type: "string" }) })),
+        attempts: arrayOf(
+          object({ kind: { type: "string" }, outcome: { type: "string" }, detail: nullable({ type: "object", additionalProperties: true }), at: ref("Instant") }),
+        ),
+      },
+      [
+        "submissionId",
+        "environment",
+        "schema",
+        "xmlSha256",
+        "sessionReference",
+        "invoiceReference",
+        "ksefNumber",
+        "statusCode",
+        "statusDescription",
+        "acceptedAt",
+        "upoAvailable",
+        "upoSha256",
+        "lastError",
+        "operatorNote",
+        "job",
+        "attempts",
+      ],
+    ),
+  },
+  paths: {
+    "/invoicing/totals": {
+      post: {
+        tags,
+        summary: "Compute invoice totals for the editor",
+        description: "Stateless. Applies the server rounding rules so the client never does invoice arithmetic.",
+        operationId: "computeInvoiceTotals",
+        requestBody: jsonBody(object({ lines: arrayOf(ref("InvoiceLineInput")) })),
+        responses: {
+          200: jsonResponse(object({ totals: object({ netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" }, byRate: arrayOf(ref("InvoiceRateTotal")) }) })),
+          ...errors(400, 401, 403),
+        },
+      },
+    },
+    "/invoicing/seller": {
+      get: {
+        tags,
+        summary: "Get the seller profile",
+        operationId: "getSellerProfile",
+        responses: {
+          200: jsonResponse(object({ seller: nullable(ref("SellerProfile")), environment: { ...environment, description: "KSeF environment new invoices are created for." } })),
+          ...errors(401),
+        },
+      },
+      put: {
+        tags,
+        summary: "Create or replace the seller profile",
+        description: "Any edit clears `confirmedAt`; production issuance stays blocked until the owner confirms again.",
+        operationId: "updateSellerProfile",
+        requestBody: jsonBody(
+          object(
+            {
+              name: str(256, { minLength: 1 }),
+              nip: str(20, { description: "Polish NIP; spaces, dashes and a PL prefix are stripped. Checksum validated." }),
+              addressLine1: str(200, { minLength: 1 }),
+              addressLine2: str(200),
+              email: str(200),
+              bankAccount: str(40, { description: "Whitespace is removed." }),
+              vatStatus: { type: "string", enum: ["vat", "exempt"] },
+              exemptionBasis: str(256, { description: "Required when vatStatus is exempt." }),
+            },
+            ["addressLine2", "email", "bankAccount", "exemptionBasis"],
+          ),
+        ),
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
+      },
+    },
+    "/invoicing/buyers": {
+      get: {
+        tags,
+        summary: "List active buyers",
+        operationId: "listBuyers",
+        responses: { 200: jsonResponse(object({ buyers: arrayOf(ref("Buyer")) })), ...errors(401) },
+      },
+      post: {
+        tags,
+        summary: "Create a buyer",
+        operationId: "createBuyer",
+        requestBody: jsonBody(ref("BuyerInput")),
+        responses: { 201: jsonResponse(ref("Buyer"), "Created"), ...errors(400, 401, 403) },
+      },
+    },
+    "/invoicing/buyers/{id}": {
+      put: {
+        tags,
+        summary: "Update a buyer",
+        description: "Issued invoices keep their own buyer snapshot and do not change.",
+        operationId: "updateBuyer",
+        parameters: [pathId()],
+        requestBody: jsonBody(ref("BuyerInput")),
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 404) },
+      },
+    },
+    "/invoicing/invoices": {
+      get: {
+        tags,
+        summary: "List invoices with open receivables",
+        description: "Newest first, at most 500.",
+        operationId: "listInvoices",
+        responses: { 200: jsonResponse(object({ invoices: arrayOf(ref("Invoice")), openReceivables: ref("Receivables") })), ...errors(401) },
+      },
+      post: {
+        tags,
+        summary: "Create a draft VAT invoice",
+        operationId: "createInvoiceDraft",
+        requestBody: jsonBody(ref("InvoiceDraftInput")),
+        responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 422) },
+      },
+    },
+    "/invoicing/invoices/{id}": {
+      get: {
+        tags,
+        summary: "Get an invoice",
+        operationId: "getInvoice",
+        parameters: [pathId()],
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 404) },
+      },
+      put: {
+        tags,
+        summary: "Update a draft invoice",
+        description: "Only drafts can change. Issued invoices are frozen (409 `invoice_frozen`); create a correction instead. A correction draft keeps the currency and language of its original.",
+        operationId: "updateInvoiceDraft",
+        parameters: [pathId()],
+        requestBody: jsonBody({ allOf: [ref("InvoiceDraftInput"), object({ version, correctionReason }, ["correctionReason"])] }),
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409, 422) },
+      },
+      delete: {
+        tags,
+        summary: "Delete a draft invoice",
+        description: "Returns 409 `invoice_frozen` for issued or unknown invoices.",
+        operationId: "deleteInvoiceDraft",
+        parameters: [pathId()],
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 409) },
+      },
+    },
+    "/invoicing/invoices/{id}/corrections": {
+      post: {
+        tags,
+        summary: "Create a correction draft for an issued invoice",
+        description:
+          "The lines describe the full state after the correction; the document shows the difference against the latest issued state. Only an issued VAT invoice can be corrected, with the same buyer, currency and language.",
+        operationId: "createInvoiceCorrection",
+        parameters: [pathId("id", "The original invoice.")],
+        requestBody: jsonBody({ allOf: [ref("InvoiceDraftInput"), object({ correctionReason })] }),
+        responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 422) },
+      },
+    },
+    "/invoicing/invoices/{id}/preview": {
+      get: {
+        tags,
+        summary: "Render the invoice as HTML",
+        description: "Drafts render live without a number; issued invoices return the stored document. Served with a restrictive document CSP.",
+        operationId: "previewInvoice",
+        parameters: [pathId()],
+        responses: { 200: html(), ...errors(400, 401, 404) },
+      },
+    },
+    "/invoicing/invoices/{id}/document": {
+      get: {
+        tags,
+        summary: "Download the issued HTML document",
+        operationId: "downloadInvoiceDocument",
+        parameters: [pathId()],
+        responses: {
+          200: {
+            ...html("Issued document as an attachment"),
+            headers: { "x-document-sha256": { description: "Hex SHA-256 of the body, as stored at issue.", schema: { type: "string" } } },
+          },
+          ...errors(400, 401, 404),
+        },
+      },
+    },
+    "/invoicing/invoices/{id}/pdf": {
+      get: {
+        tags,
+        summary: "Render the invoice as PDF",
+        description: "Issued invoices are rendered from the stored document, so the PDF matches it.",
+        operationId: "getInvoicePdf",
+        parameters: [pathId(), { name: "inline", in: "query", required: false, description: "`1` serves it inline instead of as an attachment.", schema: { type: "string", enum: ["1"] } }],
+        responses: { 200: pdf(), ...errors(400, 401, 404, 503) },
+      },
+    },
+    "/invoicing/invoices/{id}/issue": {
+      post: {
+        tags,
+        summary: "Issue a draft invoice",
+        description:
+          "Assigns the number, freezes seller, buyer and totals snapshots and stores the hashed HTML document. Idempotent: an issued invoice returns `alreadyIssued: true`. Non-PLN invoices need an NBP rate; `fx` overrides the lookup (503 `fx_unavailable` when none is available). Production issuance needs a confirmed seller profile (403).",
+        operationId: "issueInvoice",
+        parameters: [pathId()],
+        requestBody: {
+          required: false,
+          content: {
+            "application/json": {
+              schema: object(
+                {
+                  fx: object({
+                    rate: { type: "string", pattern: "^\\d{1,6}([.,]\\d{1,6})?$", example: "3.9876" },
+                    tableNo: str(40, { minLength: 1, example: "231/A/NBP/2026" }),
+                    date: ref("Date"),
+                  }),
+                },
+                ["fx"],
+              ),
+            },
+          },
+        },
+        responses: {
+          200: jsonResponse(object({ id: ref("Uuid"), number: { type: "string" }, alreadyIssued: { type: "boolean" }, invoice: ref("InvoiceDetail") })),
+          ...errors(400, 401, 403, 404, 422, 503),
+        },
+      },
+    },
+    "/invoicing/invoices/{id}/payments": {
+      post: {
+        tags,
+        summary: "Record a payment against an issued invoice",
+        description:
+          "Give either `transactionId` (link an existing income transaction) or `newTransaction` (create a business income entry). For non-PLN invoices `settledMinor` (invoice currency) is required, plus `amountMinor` when linking. Over-allocation returns 409 `over_allocation`.",
+        operationId: "addInvoicePayment",
+        parameters: [pathId()],
+        requestBody: jsonBody(
+          object(
+            {
+              transactionId: ref("Uuid"),
+              amountMinor: { ...ref("AmountMinor"), description: "PLN to allocate from the transaction. Defaults to the lesser of its free amount and what is due." },
+              newTransaction: object({ amountMinor: ref("AmountMinor"), occurredAt: ref("Instant"), description: str(500) }, ["description"]),
+              settledMinor: { ...ref("AmountMinor"), description: "Invoice-currency amount settled. Must equal the payment for PLN invoices." },
+            },
+            ["transactionId", "amountMinor", "newTransaction", "settledMinor"],
+          ),
+        ),
+        responses: {
+          201: jsonResponse(
+            object({
+              paymentId: ref("Uuid"),
+              transactionId: ref("Uuid"),
+              amountMinor: ref("AmountMinor"),
+              settledMinor: ref("AmountMinor"),
+              createdTransaction: { type: "boolean" },
+              settlement: ref("InvoiceSettlement"),
+            }),
+            "Created",
+          ),
+          ...errors(400, 401, 403, 404, 409),
+        },
+      },
+    },
+    "/invoicing/invoices/{id}/payments/{paymentId}": {
+      delete: {
+        tags,
+        summary: "Remove a payment",
+        description: "Unlinks the payment; the ledger transaction stays.",
+        operationId: "removeInvoicePayment",
+        parameters: [pathId(), pathId("paymentId")],
+        responses: { 200: jsonResponse(object({ settlement: ref("InvoiceSettlement") })), ...errors(400, 401, 403, 404) },
+      },
+    },
+    "/invoicing/invoices/{id}/ksef": {
+      get: {
+        tags,
+        summary: "Get the KSeF submission state",
+        description: "Returns only `{ state: \"not_sent\" }` when nothing was submitted.",
+        operationId: "getInvoiceKsef",
+        parameters: [pathId()],
+        responses: { 200: jsonResponse(ref("KsefSubmission")), ...errors(400, 401) },
+      },
+      post: {
+        tags,
+        summary: "Queue the invoice for KSeF delivery",
+        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. A correction can be sent only after its original was accepted (409).",
+        operationId: "sendInvoiceToKsef",
+        parameters: [pathId()],
+        responses: {
+          200: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: false } }), "Already submitted"),
+          202: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: true } }), "Queued"),
+          ...errors(400, 401, 403, 404, 409, 422),
+        },
+      },
+    },
+    "/invoicing/invoices/{id}/ksef/upo": {
+      get: {
+        tags,
+        summary: "Download the KSeF UPO receipt",
+        operationId: "downloadInvoiceUpo",
+        parameters: [pathId()],
+        responses: { 200: { description: "UPO XML as an attachment", content: { "application/xml": { schema: { type: "string" } } } }, ...errors(400, 401, 404) },
+      },
+    },
+    "/invoicing/invoices/{id}/ksef/operator": {
+      post: {
+        tags,
+        summary: "Run a KSeF operator action",
+        description:
+          "For submissions stopped at `needs_reconciliation`. `retry_reconcile` looks up the remote state again and never resends. `mark_rejected_resend` records that the operator confirmed in KSeF nothing was accepted and allows one new send; it is also allowed from `rejected`. Other states return 409.",
+        operationId: "ksefOperatorAction",
+        parameters: [pathId()],
+        requestBody: jsonBody(object({ action: { type: "string", enum: ["retry_reconcile", "mark_rejected_resend"] }, note: str(500, { minLength: 3 }) })),
+        responses: { 200: jsonResponse(object({ state: { type: "string", enum: ["submitted", "queued"] } })), ...errors(400, 401, 403, 404, 409) },
+      },
+    },
+    "/invoicing/templates": {
+      get: {
+        tags,
+        summary: "List invoice templates",
+        description: "Always includes the built-in Polish and English templates first.",
+        operationId: "listInvoiceTemplates",
+        responses: { 200: jsonResponse(object({ templates: arrayOf(ref("InvoiceTemplate")) })), ...errors(401) },
+      },
+      post: {
+        tags,
+        summary: "Create an invoice template",
+        description: "The language is fixed at creation.",
+        operationId: "createInvoiceTemplate",
+        requestBody: jsonBody(object({ ...templateFields, language: { ...language, default: "pl" } }, ["language"])),
+        responses: { 201: jsonResponse(ref("InvoiceTemplateDetail"), "Created"), ...errors(400, 401, 403, 409) },
+      },
+    },
+    "/invoicing/templates/{id}": {
+      get: {
+        tags,
+        summary: "Get an invoice template with its source",
+        operationId: "getInvoiceTemplate",
+        parameters: [templateId],
+        responses: { 200: jsonResponse(ref("InvoiceTemplateDetail")), ...errors(400, 401, 404) },
+      },
+      put: {
+        tags,
+        summary: "Save an invoice template",
+        description: "A changed source creates a new version; issued invoices keep the version they were rendered with. Built-in templates cannot be edited (409).",
+        operationId: "updateInvoiceTemplate",
+        parameters: [templateId],
+        requestBody: jsonBody(object(templateFields)),
+        responses: { 200: jsonResponse(ref("InvoiceTemplateDetail")), ...errors(400, 401, 403, 404, 409) },
+      },
+    },
+    "/invoicing/templates/{id}/default": {
+      post: {
+        tags,
+        summary: "Make a template the default for its language",
+        operationId: "setDefaultInvoiceTemplate",
+        parameters: [templateId],
+        responses: { 200: jsonResponse(object({ templates: arrayOf(ref("InvoiceTemplate")) })), ...errors(400, 401, 403, 404) },
+      },
+    },
+    "/invoicing/templates/preview": {
+      post: {
+        tags,
+        summary: "Render a template source with sample data",
+        description: "Never stored. `frameToken` loads the rendered sample once via GET /invoicing/templates/preview/{token} within 5 minutes.",
+        operationId: "previewInvoiceTemplate",
+        requestBody: jsonBody(object({ html: templateFields.html, language: { ...language, default: "pl" } }, ["language"])),
+        responses: {
+          200: jsonResponse(
+            object({
+              html: { type: "string" },
+              missing: { ...arrayOf({ type: "string" }), description: "Labels of required fields the sample output does not show." },
+              frameToken: { type: "string", format: "uuid" },
+            }),
+          ),
+          ...errors(400, 401, 403),
+        },
+      },
+    },
+    "/invoicing/templates/preview/{token}": {
+      get: {
+        tags,
+        summary: "Load a rendered template sample for the preview frame",
+        description: "Single use; 404 once taken or expired.",
+        operationId: "getInvoiceTemplatePreviewFrame",
+        parameters: [{ name: "token", in: "path", required: true, schema: { type: "string" } }],
+        responses: { 200: html(), ...errors(401, 404) },
+      },
+    },
+    "/invoicing/templates/preview.pdf": {
+      post: {
+        tags,
+        summary: "Render a template source with sample data as PDF",
+        operationId: "previewInvoiceTemplatePdf",
+        requestBody: jsonBody(object({ html: templateFields.html, language: { ...language, default: "pl" } }, ["language"])),
+        responses: { 200: pdf(), ...errors(400, 401, 403, 503) },
+      },
+    },
+  },
+};

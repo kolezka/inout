@@ -18,6 +18,7 @@ import { receivedRoutes } from "./modules/received/routes.ts";
 import { MAX_FILE } from "./modules/received/service.ts";
 import type { Context } from "hono";
 import { log } from "./log.ts";
+import { docsRoutes } from "./openapi/routes.ts";
 
 const MAX_BODY = 256 * 1024;
 const EXPECTED_MIGRATIONS = readdirSync(join(import.meta.dir, "..", "..", "..", "db", "migrations")).filter((f) => /^\d{3}_.+\.sql$/.test(f));
@@ -95,6 +96,7 @@ export function createApp(deps: Deps) {
   api.route("/settings", settingsRoutes());
   api.route("/", ledgerRoutes());
   app.route("/api/v1", api);
+  app.route("/api", docsRoutes());
 
   app.all("/api/*", (c) => c.json({ error: { code: "not_found", message: "Not found" } }, 404));
 
