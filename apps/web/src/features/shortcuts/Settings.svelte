@@ -7,6 +7,7 @@
   import Categories from "../categories/Categories.svelte";
   import Templates from "../invoices/Templates.svelte";
   import { ask } from "../../lib/confirm.ts";
+  import SystemSettings from "./SystemSettings.svelte";
   let { parts = [], go, onLogout }: { parts?: string[]; go: (hash: string) => void; onLogout: () => void } = $props();
   const showCategories = $derived(parts[0] === "categories");
   const showTemplates = $derived(parts[0] === "templates");
@@ -93,6 +94,10 @@
       <a href="#settings" onclick={(e) => jump(e, "s-wpisy")}>Wpisy</a>
       <a href="#settings" onclick={(e) => jump(e, "s-urzadzenia")}>Urządzenia</a>
       <a href="#settings" onclick={(e) => jump(e, "s-konto")}>Konto</a>
+      <span class="snav-h">System</span>
+      <a href="#settings" onclick={(e) => jump(e, "s-ai")}>Połączenie z AI</a>
+      <a href="#settings" onclick={(e) => jump(e, "s-system")}>Sesje i dane</a>
+      <a href="#settings" onclick={(e) => jump(e, "s-serwer")}>Serwer</a>
     </nav>
 
     <div class="scontent">
@@ -172,7 +177,7 @@
           {#if shortcut.url}
             <a class="row" href={shortcut.url} target="_blank" rel="noopener" data-testid="shortcut-link"><Tile tile={MISC.phone} /><span class="grow link">Dodaj skrót na iPhone'a<span class="footnote sec" style="display:block">Otwórz na iPhonie. Skróty zapytają o adres i token.</span></span><Chevron /></a>
           {:else}
-            <div class="row" data-testid="shortcut-link-missing"><Tile tile={MISC.phone} /><span class="grow">Link do skrótu nie jest ustawiony<span class="footnote sec" style="display:block">Ustaw IOS_SHORTCUT_URL na serwerze (link iCloud ze Skrótów).</span></span></div>
+            <div class="row" data-testid="shortcut-link-missing"><Tile tile={MISC.phone} /><span class="grow">Link do skrótu nie jest ustawiony<span class="footnote sec" style="display:block">Wklej link iCloud ze Skrótów w sekcji System poniżej.</span></span></div>
           {/if}
           <a class="row" href="/api/v1/devices/shortcut-file" download="InOut.shortcut" data-testid="shortcut-file"><Tile tile={MISC.doc} /><span class="grow link">Pobierz plik skrótu (do podpisania na Macu)<span class="footnote sec" style="display:block">shortcuts sign --mode anyone --input InOut.shortcut --output InOut-signed.shortcut</span></span></a>
           <div class="row"><span class="grow ellip">Adres<span class="footnote sec" style="display:block">{shortcut.host}</span></span><button class="textbtn" onclick={() => navigator.clipboard?.writeText(shortcut.host)}>Kopiuj</button></div>
@@ -187,6 +192,9 @@
           <button class="row" onclick={onLogout} data-testid="logout"><Tile tile={MISC.person} /><span class="grow" style="color:var(--bad)">Wyloguj</span></button>
         </div>
       </section>
+
+      <h2 class="sgroup-h">System</h2>
+      <SystemSettings onChange={load} />
     </div>
   </div>
 </div>

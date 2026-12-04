@@ -3,6 +3,7 @@ import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type { Deps, Env } from "../../context.ts";
 import { fail, obj, str } from "../../../../../packages/contracts/src/index.ts";
 import { dummyVerify, hashToken, newToken, verifyPassword } from "./tokens.ts";
+import { effective } from "../settings/service.ts";
 
 export const SESSION_COOKIE = "inout_session";
 const FAIL_WINDOW_MIN = 15;
@@ -91,7 +92,7 @@ export function authRoutes() {
     if (!ok) throw fail("invalid_credentials", "Invalid username or password", 401);
 
     const token = newToken("ses");
-    const ttl = deps.config.sessionTtlHours;
+    const { sessionTtlHours: ttl } = await effective(deps);
     await deps.db`
       insert into sessions (token_hash, expires_at, user_agent)
       values (${hashToken(token)}, now() + make_interval(hours => ${ttl}), ${(c.req.header("user-agent") ?? "").slice(0, 200)})`;

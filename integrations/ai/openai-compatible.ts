@@ -73,7 +73,8 @@ export function openAiCompatibleProvider(opts: { baseUrl: string; apiKey: string
   async function complete(body: unknown, signal: AbortSignal): Promise<any> {
     const res = await f(`${opts.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` },
+      // A local server may need no key; sending "Bearer " would be refused by some of them.
+      headers: opts.apiKey ? { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` } : { "content-type": "application/json" },
       body: JSON.stringify(body),
       signal,
     });
