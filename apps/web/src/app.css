@@ -505,6 +505,7 @@ main:has(.fab) { padding-bottom: calc(env(safe-area-inset-bottom) + 136px); }
 .why { margin: 0; padding: 0 16px 10px 148px; font-size: 13px; line-height: 18px; color: var(--warn); }
 .row.low + .why { background: var(--warn-bg); }
 .why.ok-t { color: var(--ok); padding-top: 4px; }
+.why.hint { color: var(--t2); padding-top: 4px; }
 @media (max-width: 899px) { .why { padding-left: 16px; } .rv-view { height: 42vh; } }
 .lbl { flex: none; width: 120px; color: var(--t1); }
 .rv-line { flex-wrap: wrap; }

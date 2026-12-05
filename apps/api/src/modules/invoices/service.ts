@@ -8,13 +8,17 @@ import {
   InvoiceRuleError,
   isIsoDate,
   checkRates,
+  SUPPORTED_VAT_RATES,
   numberingPeriod,
   settlement,
   totalsFromLines,
   type ComputedLine,
   type InvoiceTotals,
   type LineInput,
+  type RateTotal,
+  type VatRate,
 } from "../../../../../packages/domain/src/invoices.ts";
+import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
 import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
@@ -93,6 +97,8 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
 
 async function loadLines(tx: Db, invoiceId: string): Promise<ComputedLine[]> {
   const rows = await tx`select name, unit, quantity::text as quantity, unit_net_price::text as unit_net_price, vat_rate, net_minor from invoice_lines where invoice_id = ${invoiceId} order by position`;
+  // Only an imported invoice can have no lines: none of the lines read from its file had a usable amount and rate.
+  if (!rows.length) return [];
   // Re-normalise numeric text (postgres pads to column scale) via the domain parser.
   return rule(() =>
     computeLines(rows.map((r: any) => ({ name: r.name, unit: r.unit, quantity: r.quantity, unitNetPrice: r.unit_net_price, vatRate: r.vat_rate }))).lines,
@@ -138,8 +144,9 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?
     let currency: string = d.currency ?? "PLN";
     let language: string = d.language ?? b.language;
     if (correctedId) {
-      const [orig] = await tx`select kind, status, buyer_id, environment, currency, language from invoices where id = ${correctedId} for update`;
+      const [orig] = await tx`select kind, status, origin, buyer_id, environment, currency, language from invoices where id = ${correctedId} for update`;
       if (!orig || orig.status !== "issued") throw fail("validation_failed", "Only issued invoices can be corrected", 400);
+      if (orig.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app; correct it where it was issued", 422);
       if (orig.kind !== "vat") throw fail("invoice_type_unsupported", "Correct the original invoice, not a correction", 422);
       if (orig.buyer_id !== d.buyerId) throw fail("invoice_type_unsupported", "Changing the buyer by correction is not supported", 422);
       if (orig.environment !== env) throw fail("validation_failed", "Original invoice belongs to another environment", 400);
@@ -217,6 +224,7 @@ function checkProfile(seller: any, totals: InvoiceTotals, currency: string, buye
 export async function buildPreview(db: Db, id: string) {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
+  if (inv.origin === "imported") throw importedNoDocument();
   if (inv.status === "issued") return inv.document_html as string;
   const [seller] = await db`select * from seller_profile where id = 1`;
   const [buyer] = await db`select * from buyers where id = ${inv.buyer_id}`;
@@ -247,6 +255,10 @@ export async function buildPreview(db: Db, id: string) {
     language: inv.language,
   }, tpl.compiled);
 }
+
+/** An imported invoice has no document of ours; its original is the uploaded file. */
+export const importedNoDocument = () =>
+  fail("not_found", "This invoice was issued outside the app; open the original file from the invoice instead", 404);
 
 export function isoDate(d: any): string {
   if (typeof d === "string") return d.slice(0, 10);
@@ -312,11 +324,18 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
     // Row-locked counter: concurrent issuers serialize here; the unique index is the safety net.
     const [series] = await tx`select prefix, reset from numbering_series where id = ${inv.series_id}`;
     const period = numberingPeriod(series, issueDate);
-    const [ctr] = await tx`
-      insert into numbering_counters (series_id, period, last_value) values (${inv.series_id}, ${period}, 1)
-      on conflict (series_id, period) do update set last_value = numbering_counters.last_value + 1
-      returning last_value`;
-    const number = formatInvoiceNumber(series, issueDate, ctr.last_value);
+    let number = "";
+    // Imported invoices may already hold the next numbers of this series; skip past them.
+    for (let attempt = 0; ; attempt++) {
+      if (attempt >= 1000) throw fail("conflict", "No free invoice number found in this series", 409);
+      const [ctr] = await tx`
+        insert into numbering_counters (series_id, period, last_value) values (${inv.series_id}, ${period}, 1)
+        on conflict (series_id, period) do update set last_value = numbering_counters.last_value + 1
+        returning last_value`;
+      number = formatInvoiceNumber(series, issueDate, ctr.last_value);
+      const [taken] = await tx`select 1 from invoices where environment = ${inv.environment} and number = ${number}`;
+      if (!taken) break;
+    }
 
     const sellerSnapshot = sellerSnap(seller);
     const buyerSnapshot = buyerSnap(buyer);
@@ -438,8 +457,9 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
-    select i.*, b.name as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available
+    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
+    left join received_invoices u on u.invoice_id = i.id
     where i.id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   const lines = await loadLines(db, id);
@@ -453,6 +473,8 @@ export async function invoiceDetail(db: Db, id: string) {
     id: inv.id,
     kind: inv.kind,
     status: inv.status,
+    origin: inv.origin as "app" | "imported",
+    sourceUploadId: (inv.source_upload_id ?? null) as string | null,
     environment: inv.environment,
     number: inv.number,
     version: inv.version,
@@ -486,7 +508,8 @@ export async function invoiceDetail(db: Db, id: string) {
 
 export async function listInvoices(db: Db) {
   const rows = await db`
-    select i.id, i.kind, i.status, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, i.currency, b.name as buyer_name,
+    select i.id, i.kind, i.status, i.origin, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, i.currency, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name,
+      (select u.id from received_invoices u where u.invoice_id = i.id) as source_upload_id,
       coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
       i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0) as due,
       k.state as ksef_state
@@ -499,6 +522,8 @@ export async function listInvoices(db: Db) {
       id: r.id,
       kind: r.kind,
       status: r.status,
+      origin: r.origin as "app" | "imported",
+      sourceUploadId: (r.source_upload_id ?? null) as string | null,
       environment: r.environment,
       number: r.number,
       buyerName: r.buyer_name,
@@ -512,4 +537,80 @@ export async function listInvoices(db: Db) {
       ksefState: r.ksef_state ?? "not_sent",
     };
   });
+}
+
+export interface ImportedInvoiceInput {
+  buyerId: string;
+  number: string;
+  issueDate: string;
+  saleDate: string;
+  dueDate: string;
+  currency: "PLN" | "EUR" | "USD";
+  netMinor: number;
+  vatMinor: number;
+  grossMinor: number;
+  lines: { name: string; netMinor: number | null; vatRate: string | null; grossMinor: number | null }[];
+  /** SHA-256 of the uploaded original: the document this receivable stands for. */
+  fileSha256: string;
+  /** Buyer name and address as the document states them; the buyer row may hold other details. */
+  buyerName: string;
+  buyerAddress: string | null;
+}
+
+const IMPORT_RATES: readonly string[] = ["23", "8", "5", "0", "zw", "np I", "np II"];
+
+/**
+ * Totals of an imported invoice as the document states them. Lines are kept only when they have a net amount
+ * and a rate the app knows; the split by rate is kept only when those lines add up to the document totals.
+ */
+export function importedTotals(d: Pick<ImportedInvoiceInput, "lines" | "netMinor" | "vatMinor" | "grossMinor">): InvoiceTotals {
+  const usable = d.lines.filter((l) => l.netMinor !== null && l.vatRate !== null && IMPORT_RATES.includes(l.vatRate));
+  const computed = usable.length
+    ? rule(() =>
+        computeLines(usable.map((l, i) => ({ name: l.name.trim().slice(0, 256) || `Pozycja ${i + 1}`, unit: "szt.", quantity: "1", unitNetPrice: minorToDecimalString(l.netMinor!), vatRate: l.vatRate! }))).lines,
+      )
+    : [];
+  const complete = usable.length > 0 && usable.length === d.lines.length && usable.every((l) => l.grossMinor !== null && l.grossMinor >= l.netMinor!);
+  const sum = (f: (l: (typeof usable)[number]) => number) => usable.reduce((a, l) => a + f(l), 0);
+  let byRate: RateTotal[] = [];
+  if (complete && sum((l) => l.netMinor!) === d.netMinor && sum((l) => l.grossMinor!) === d.grossMinor) {
+    for (const rate of SUPPORTED_VAT_RATES) {
+      const of = usable.filter((l) => l.vatRate === rate);
+      if (!of.length) continue;
+      const net = of.reduce((a, l) => a + l.netMinor!, 0);
+      const gross = of.reduce((a, l) => a + l.grossMinor!, 0);
+      byRate.push({ vatRate: rate as VatRate, netMinor: net, vatMinor: gross - net, grossMinor: gross });
+    }
+  }
+  return { lines: computed, byRate, netMinor: d.netMinor, vatMinor: d.vatMinor, grossMinor: d.grossMinor };
+}
+
+const numberTaken = (number: string, invoiceId?: string) =>
+  fail("conflict", `An invoice numbered ${number} already exists`, 409, { field: "number", ...(invoiceId ? { invoiceId } : {}) });
+/** A concurrent insert of the same number got past the precheck. */
+export const isNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" && e?.constraint === "invoices_number_unique";
+
+/**
+ * Record a sales invoice issued outside the app as an issued receivable. No series, no number of ours,
+ * no document: the original file is the document. Runs inside the caller's transaction.
+ */
+export async function createImportedInvoice(tx: Db, env: Env3, d: ImportedInvoiceInput): Promise<string> {
+  const [seller] = await tx`select * from seller_profile where id = 1`;
+  if (!seller) throw fail("validation_failed", "Set up the seller profile before adding issued invoices", 400);
+  const [buyer] = await tx`select * from buyers where id = ${d.buyerId}`;
+  const [dup] = await tx`select id from invoices where environment = ${env} and number = ${d.number}`;
+  if (dup) throw numberTaken(d.number, dup.id);
+  const totals = importedTotals(d);
+  // Lines of an issued invoice are frozen by a trigger, so the row starts as a draft within this transaction.
+  const [inv] = await tx`
+    insert into invoices (kind, status, origin, environment, series_id, number, buyer_id, issue_date, sale_date, due_date, currency, language,
+      seller_snapshot, buyer_snapshot, totals_snapshot, amount_due_minor, document_html, document_sha256)
+    values ('vat', 'draft', 'imported', ${env}, null, ${d.number}, ${d.buyerId}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.currency}, ${buyer.language},
+      ${sellerSnap(seller)}, ${{ ...buyerSnap(buyer), name: d.buyerName, addressLine1: d.buyerAddress ?? "", addressLine2: null }}, ${totals}, ${d.grossMinor}, null, ${d.fileSha256})
+    returning id`.catch((e: any) => {
+    throw isNumberConflict(e) ? numberTaken(d.number) : e;
+  });
+  await writeLines(tx, inv.id, totals.lines);
+  await tx`update invoices set status = 'issued', issued_at = now(), updated_at = now() where id = ${inv.id}`;
+  return inv.id as string;
 }

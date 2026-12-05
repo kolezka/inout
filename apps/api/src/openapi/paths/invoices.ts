@@ -158,6 +158,8 @@ export const invoices: ModuleSpec = {
       settlementStatus: { ...nullable(ref("SettlementStatus")), description: "Null for drafts and corrections." },
       remainingMinor: nullable({ type: "integer" }),
       ksefState,
+      origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
+      sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
     }),
     InvoicePayment: object({
       id: ref("Uuid"),
@@ -175,6 +177,8 @@ export const invoices: ModuleSpec = {
       environment,
       number: nullable({ type: "string" }),
       version: { type: "integer" },
+      origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
+      sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
       buyerId: ref("Uuid"),
       buyerName: { type: "string" },
       correctedInvoiceId: nullable(ref("Uuid")),
@@ -185,7 +189,7 @@ export const invoices: ModuleSpec = {
       placeOfIssue: { type: "string" },
       paymentMethod: { type: "string", enum: ["transfer", "cash", "card"] },
       notes: { type: "string" },
-      currency: { type: "string", enum: [...INVOICE_CURRENCIES] },
+      currency: { type: "string", enum: [...INVOICE_CURRENCIES, "EUR"], description: "EUR only on imported invoices." },
       language,
       fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
       lines: arrayOf(ref("InvoiceLine")),
@@ -506,7 +510,7 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Queue the invoice for KSeF delivery",
-        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. A correction can be sent only after its original was accepted (409).",
+        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
         parameters: [pathId()],
         responses: {

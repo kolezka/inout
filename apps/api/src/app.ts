@@ -14,7 +14,7 @@ import { invoiceRoutes } from "./modules/invoices/routes.ts";
 import { insightsRoutes } from "./modules/insights/routes.ts";
 import { settingsRoutes } from "./modules/settings/routes.ts";
 import { assistantRoutes } from "./modules/assistant/routes.ts";
-import { receivedRoutes } from "./modules/received/routes.ts";
+import { issuedUploadRoutes, receivedRoutes, UPLOAD_PATHS } from "./modules/received/routes.ts";
 import { MAX_FILE } from "./modules/received/service.ts";
 import type { Context } from "hono";
 import { log } from "./log.ts";
@@ -37,11 +37,11 @@ export function createApp(deps: Deps) {
   });
 
   // Enforced on the stream too, so a chunked body without Content-Length cannot bypass it.
-  // Received-invoice upload is the one route that takes a file, so only it gets the larger limit.
+  // Invoice uploads are the only routes that take a file, so only they get the larger limit.
   const tooLarge = (c: Context) => c.json({ error: { code: "validation_failed", message: "Body too large" } }, 413);
   const smallBody = bodyLimit({ maxSize: MAX_BODY, onError: tooLarge });
   const fileBody = bodyLimit({ maxSize: MAX_FILE + 64 * 1024, onError: tooLarge });
-  app.use("*", (c, next) => (c.req.method === "POST" && c.req.path === "/api/v1/invoicing/received" ? fileBody : smallBody)(c, next));
+  app.use("*", (c, next) => (c.req.method === "POST" && UPLOAD_PATHS.includes(c.req.path) ? fileBody : smallBody)(c, next));
 
   app.use(
     "*",
@@ -90,6 +90,7 @@ export function createApp(deps: Deps) {
   api.route("/shortcuts", shortcutIngestRoutes());
   api.route("/devices", deviceRoutes());
   api.route("/invoicing/received", receivedRoutes());
+  api.route("/invoicing/issued-uploads", issuedUploadRoutes());
   api.route("/invoicing", invoiceRoutes());
   api.route("/insights", insightsRoutes());
   api.route("/assistant", assistantRoutes());

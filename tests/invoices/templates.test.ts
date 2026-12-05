@@ -231,8 +231,12 @@ describe("PDF download", () => {
     const s = await setup();
     try {
       const c2 = await loggedIn(s);
-      const r = await c2.get("/api/v1/invoicing/invoices/00000000-0000-4000-8000-000000000000/pdf");
+      const b = await c2.post("/api/v1/invoicing/buyers", { name: "Nabywca PDF", nip: "9512370578", addressLine1: "ul. Krótka 2" });
+      const d = await c2.post("/api/v1/invoicing/invoices", { ...draftBody(), buyerId: b.body.id });
+      expect(d.status).toBe(201);
+      const r = await c2.get(`/api/v1/invoicing/invoices/${d.body.id}/pdf`);
       expect(r.status).toBe(503);
+      expect((await c2.get("/api/v1/invoicing/invoices/00000000-0000-4000-8000-000000000000/pdf")).status).toBe(404);
     } finally {
       await s.close();
     }
