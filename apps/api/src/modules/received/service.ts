@@ -503,6 +503,13 @@ function parseBuyerTaxId(input: string, country: string | null): TaxId {
 }
 const storedTaxId = (t: TaxId) => (t.kind === "eu" ? `${t.vatPrefix}${t.taxId}` : t.taxId);
 
+/** The buyer to match on accept. A buyer abroad may have no tax id (e.g. a US company); a Polish one needs its NIP. */
+function buyerIdentity(taxId: string | null, country: string | null): TaxId {
+  if (taxId) return parseBuyerTaxId(taxId, country);
+  if (!country || country === "PL") throw bad("buyerTaxId", "buyerTaxId is required for a Polish buyer; for a buyer abroad without one, send buyerCountry");
+  return { kind: "foreign", countryCode: country, taxId: "" };
+}
+
 export function parseIssuedReview(body: unknown): IssuedReviewInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw bad("body", "Body must be a JSON object");
   const o = body as Record<string, unknown>;
@@ -535,14 +542,17 @@ export function parseIssuedReview(body: unknown): IssuedReviewInput {
   };
 }
 
-/** Find the buyer by tax id, or add one. An existing buyer is never changed by an import. */
+/** Find the buyer by tax id (by name and country when it has none), or add one. An existing buyer is never changed by an import. */
 async function buyerFor(tx: Db, t: TaxId, name: string, address: string | null): Promise<string> {
+  const noId = !t.taxId;
   // Two accepts for the same new buyer would otherwise both miss the lookup and insert twice.
-  await tx`select pg_advisory_xact_lock(hashtext(${"buyer:" + t.kind + t.countryCode + t.taxId}))`;
+  await tx`select pg_advisory_xact_lock(hashtext(${"buyer:" + t.kind + t.countryCode + t.taxId + (noId ? name.trim().toLowerCase() : "")}))`;
   const [found] =
     t.kind === "domestic"
       ? await tx`select id from buyers where archived_at is null and nip = ${t.taxId} order by created_at limit 1`
-      : await tx`select id from buyers where archived_at is null and kind = ${t.kind} and country_code = ${t.countryCode} and tax_id = ${t.taxId} order by created_at limit 1`;
+      : noId
+        ? await tx`select id from buyers where archived_at is null and kind = ${t.kind} and country_code = ${t.countryCode} and tax_id = '' and lower(trim(name)) = ${name.trim().toLowerCase()} order by created_at limit 1`
+        : await tx`select id from buyers where archived_at is null and kind = ${t.kind} and country_code = ${t.countryCode} and tax_id = ${t.taxId} order by created_at limit 1`;
   if (found) return found.id;
   const [b] = await tx`insert into buyers (name, kind, country_code, tax_id, nip, language, address_line1)
     values (${name.slice(0, 256)}, ${t.kind}, ${t.countryCode}, ${t.taxId}, ${t.kind === "domestic" ? t.taxId : null}, ${t.kind === "domestic" ? "pl" : "en"}, ${(address ?? "").slice(0, 200)})
@@ -558,7 +568,8 @@ export async function saveIssuedReview(deps: Deps, id: string, d: IssuedReviewIn
   let net = d.netMinor;
   let vat = d.vatMinor;
   if (accept) {
-    for (const k of ["buyerName", "buyerTaxId", "number", "issueDate"] as const) if (!d[k]) throw bad(k, `${k} is required`);
+    for (const k of ["buyerName", "number", "issueDate"] as const) if (!d[k]) throw bad(k, `${k} is required`);
+    buyerIdentity(d.buyerTaxId, d.buyerCountry);
     if (!d.grossMinor) throw fail("invalid_amount", "grossMinor must be greater than zero", 400, { field: "grossMinor" });
     if (net === null && vat === null) throw bad("netMinor", "netMinor and vatMinor are required");
     // One of net and VAT may be missing on the document; the other follows from the gross total.
@@ -576,7 +587,7 @@ export async function saveIssuedReview(deps: Deps, id: string, d: IssuedReviewIn
     if (cur.version !== d.version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
     let invoiceId: string | null = null;
     if (accept) {
-      const buyerId = await buyerFor(tx as Db, parseBuyerTaxId(d.buyerTaxId!, d.buyerCountry), d.buyerName!, d.buyerAddress);
+      const buyerId = await buyerFor(tx as Db, buyerIdentity(d.buyerTaxId, d.buyerCountry), d.buyerName!, d.buyerAddress);
       invoiceId = await createImportedInvoice(tx as Db, deps.config.ksefEnvironment, {
         buyerId,
         number: d.number!,
@@ -594,7 +605,7 @@ export async function saveIssuedReview(deps: Deps, id: string, d: IssuedReviewIn
       });
     }
     await tx`update received_invoices set
-      supplier_name = ${d.buyerName}, supplier_tax_id = ${d.buyerTaxId}, supplier_country = ${d.buyerTaxId ? d.buyerCountry : null},
+      supplier_name = ${d.buyerName}, supplier_tax_id = ${d.buyerTaxId}, supplier_country = ${d.buyerCountry},
       party_address = ${d.buyerAddress}, number = ${d.number}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
       currency = ${d.currency}, net_minor = ${accept ? net : d.netMinor}, vat_minor = ${accept ? vat : d.vatMinor}, gross_minor = ${d.grossMinor},
       lines = ${d.lines}, invoice_id = ${invoiceId},
