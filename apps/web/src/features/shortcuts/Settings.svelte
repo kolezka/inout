@@ -18,8 +18,8 @@
   let shownToken = $state<{ label: string; token: string } | null>(null);
   let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", email: "", vatStatus: "vat", exemptionBasis: "", logo: "" });
   let logoError = $state("");
-  // The API takes up to 200 000 characters of data URI; ~150 KB of image stays under that once base64-encoded.
-  const LOGO_MAX_BYTES = 150_000;
+  // Base64 grows the file by 4/3; this keeps the data URI under the server limit of 200000 characters.
+  const LOGO_MAX_BYTES = 140_000;
   function pickLogo(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
@@ -31,7 +31,7 @@
       return;
     }
     if (file.size > LOGO_MAX_BYTES) {
-      logoError = `Logo jest za duże (${Math.round(file.size / 1024)} KB). Maksymalnie 150 KB.`;
+      logoError = `Logo jest za duże (${Math.round(file.size / 1024)} KB). Maksymalnie 140 KB.`;
       return;
     }
     const reader = new FileReader();
@@ -150,7 +150,7 @@
                 <div class="split" style="align-items:center"><img src={seller.logo} alt="Logo firmy" style="max-height:40px;max-width:160px;object-fit:contain" data-testid="seller-logo-preview" /><button type="button" class="textbtn" onclick={() => (seller.logo = "")}>Usuń logo</button></div>
               {/if}
               <input id="slogo" type="file" accept="image/png,image/jpeg,image/webp" onchange={pickLogo} data-testid="seller-logo" />
-              {#if logoError}<p class="error" role="alert">{logoError}</p>{:else}<span class="footnote sec">PNG, JPEG lub WebP do 150 KB. Pokazują je szablony z galerii; zapisz dane, aby zmiana trafiła na nowe faktury.</span>{/if}
+              {#if logoError}<p class="error" role="alert">{logoError}</p>{:else}<span class="footnote sec">PNG, JPEG lub WebP do 140 KB. Pokazują je szablony z galerii; zapisz dane, aby zmiana trafiła na nowe faktury.</span>{/if}
             </div>
           </div>
           <div class="sform-f">
