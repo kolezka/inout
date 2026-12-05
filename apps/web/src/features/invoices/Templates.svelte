@@ -21,6 +21,40 @@
       error = errorText(e);
     }
   }
+
+  // Gallery: ready-made designs, each previewed with the sample invoice through the editor's preview flow.
+  let gallery = $state<{ slug: string; name: string; description: string; token: string }[]>([]);
+  let added = $state("");
+  async function loadGallery() {
+    try {
+      const items = (await get("/invoicing/templates/gallery")).gallery;
+      gallery = items.map((g: any) => ({ ...g, token: "" }));
+      for (const g of gallery) {
+        const full = await get(`/invoicing/templates/gallery/${g.slug}`);
+        g.token = (await post("/invoicing/templates/preview", { html: full.html, language: "pl" })).frameToken;
+      }
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+  $effect(() => {
+    loadGallery();
+  });
+
+  async function addFromGallery(g: { slug: string }, language: "pl" | "en") {
+    busy = true;
+    error = "";
+    added = "";
+    try {
+      const t = await post(`/invoicing/templates/gallery/${g.slug}`, { language });
+      added = `Dodano szablon „${t.name}”.`;
+      await load();
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
   $effect(() => {
     load();
   });
@@ -152,6 +186,7 @@
   <div class="wrap">
     <h1 class="large-title">Szablony faktur</h1>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if added}<p class="notice" role="status">{added}</p>{/if}
     <section>
       <div class="group" data-testid="template-list">
         {#each list as t (t.id)}
@@ -168,5 +203,27 @@
       </div>
       <div class="group-f">Każdy język ma własny domyślny szablon, używany przy wystawianiu faktur w tym języku. Wystawiona faktura zachowuje wygląd z dnia wystawienia, nawet gdy szablon się zmieni.</div>
     </section>
+    {#if gallery.length}
+      <section class="mt">
+        <h2 class="title3">Galeria</h2>
+        <p class="footnote sec">Gotowe wzory. Dodany wzór trafia na listę jako Twój szablon: możesz go edytować i ustawić jako domyślny.</p>
+        <div class="tpl-gallery" data-testid="template-gallery">
+          {#each gallery as g (g.slug)}
+            <div class="card tpl-card">
+              <!-- Scaled-down A4 sample; sandboxed like the editor preview. -->
+              <div class="tpl-thumb">{#if g.token}<iframe title="Podgląd: {g.name}" sandbox="" tabindex="-1" src="/api/v1/invoicing/templates/preview/{g.token}"></iframe>{/if}</div>
+              <div class="tpl-card-b">
+                <strong>{g.name}</strong>
+                <span class="footnote sec">{g.description}</span>
+                <div class="actions">
+                  <button class="btn secondary" disabled={busy} onclick={() => addFromGallery(g, "pl")} data-testid="gallery-add-pl">Dodaj (PL)</button>
+                  <button class="btn secondary" disabled={busy} onclick={() => addFromGallery(g, "en")} data-testid="gallery-add-en">Dodaj (EN)</button>
+                </div>
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
   </div>
 {/if}
