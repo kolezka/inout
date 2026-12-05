@@ -22,9 +22,12 @@ RUN apt-get update \
      && apt-get update && apt-get install -y --no-install-recommends postgresql-client-18) \
  && rm -rf /var/lib/apt/lists/*
 # Invoice PDFs: headless Chromium plus fonts covering Polish diacritics. poppler-utils reads text from received PDFs.
+# Inter, JetBrains Mono and EB Garamond serve the gallery templates; Geist is not packaged in Debian, so it is vendored.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation2 poppler-utils \
+ && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation2 fonts-inter fonts-jetbrains-mono fonts-ebgaramond fontconfig poppler-utils \
  && rm -rf /var/lib/apt/lists/*
+COPY assets/fonts/geist /usr/local/share/fonts/geist
+RUN fc-cache -f
 ENV CHROME_PATH=/usr/bin/chromium
 RUN groupadd --system --gid 10001 inout && useradd --system --uid 10001 --gid inout --home-dir /app --shell /usr/sbin/nologin inout
 WORKDIR /app
