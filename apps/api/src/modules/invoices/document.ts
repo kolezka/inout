@@ -12,6 +12,8 @@ export interface PartySnapshot {
   countryCode: string;
   bankAccount?: string;
   email?: string;
+  /** Sellers only; a data:image URI. Absent on snapshots taken before logos existed (no logo shown). */
+  logo?: string;
   vatStatus?: "vat" | "exempt";
   exemptionBasis?: string;
   /** Buyers only; absent on snapshots taken before foreign buyers existed (read as domestic). */
@@ -81,6 +83,7 @@ export const LABELS = {
     amountDue: "Do zapłaty",
     amountRefund: "Do zwrotu",
     bankAccount: "Rachunek",
+    transferTitle: "Tytuł przelewu",
     notes: "Uwagi",
     fx: "Kurs NBP",
     fxTable: "tabela",
@@ -115,6 +118,7 @@ export const LABELS = {
     amountDue: "Amount due",
     amountRefund: "Amount to refund",
     bankAccount: "Bank account",
+    transferTitle: "Payment reference",
     notes: "Notes",
     fx: "NBP exchange rate",
     fxTable: "table",
@@ -192,9 +196,11 @@ export function documentView(d: DocumentInput) {
     dueDate: d.dueDate,
     placeOfIssue: d.placeOfIssue,
     paymentMethod: L.pay[d.paymentMethod] ?? d.paymentMethod,
+    // What to put in the transfer title; only when there is an account to pay into.
+    transferTitle: d.paymentMethod === "transfer" && d.seller.bankAccount ? (d.number ?? L.draftHeading) : "",
     notes: d.notes,
     // A seller invoicing abroad shows its NIP with the PL prefix, as its EU VAT number.
-    seller: { ...partyView(d.seller, abroad ? `PL${sellerNip}` : sellerNip, abroad ? L.euVat : L.nip), exempt: d.seller.vatStatus === "exempt" && !allRates.every(isOutOfScopeRate), exemptionBasis: d.seller.exemptionBasis ?? "" },
+    seller: { ...partyView(d.seller, abroad ? `PL${sellerNip}` : sellerNip, abroad ? L.euVat : L.nip), exempt: d.seller.vatStatus === "exempt" && !allRates.every(isOutOfScopeRate), exemptionBasis: d.seller.exemptionBasis ?? "", logo: d.seller.logo ?? "" },
     buyer: { ...partyView(d.buyer, displayTaxId({ ...d.buyer, kind: buyerKind }), buyerKind === "domestic" ? L.nip : buyerKind === "eu" ? L.euVat : L.foreignId), kind: buyerKind },
     lines: d.totals.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit: l.unit, unitNetPrice: l.unitNetPrice, vatRate: f.rate(l.vatRate), net: f.money(l.netMinor) })),
     rates: rates(d.totals.byRate),

@@ -14,6 +14,17 @@ import { storePreview, takePreview } from "./preview-store.ts";
 // Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
 const DOCUMENT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'";
 
+const LOGO_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const LOGO_MAX = 200_000;
+// Same rule as the seller_profile check: a raster data URI or nothing. SVG can carry script.
+function sellerLogo(o: Record<string, unknown>): string {
+  const v = o.logo;
+  if (v === undefined || v === null || v === "") return "";
+  if (typeof v !== "string" || !LOGO_RE.test(v)) throw fail("validation_failed", "logo must be a PNG, JPEG or WebP data URI", 400, { field: "logo" });
+  if (v.length > LOGO_MAX) throw fail("validation_failed", "logo is too large", 400, { field: "logo" });
+  return v;
+}
+
 function party(o: Record<string, unknown>) {
   const nip = normalizeNip(str(o, "nip", { max: 20 })!).toUpperCase().replace(/^PL/, "");
   if (!isValidNip(nip)) throw fail("validation_failed", "Invalid NIP checksum", 400, { field: "nip" });
@@ -96,7 +107,7 @@ export function invoiceRoutes() {
     const [s] = await c.get("deps").db`select * from seller_profile where id = 1`;
     return c.json({
       seller: s
-        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, confirmedAt: s.confirmed_at }
+        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
         : null,
       environment: c.get("deps").config.ksefEnvironment,
     });
@@ -110,13 +121,14 @@ export function invoiceRoutes() {
     const basis = str(o, "exemptionBasis", { max: 256, optional: true }) ?? "";
     if (vatStatus === "exempt" && !basis) throw fail("validation_failed", "Exemption basis is required", 400, { field: "exemptionBasis" });
     const bank = (str(o, "bankAccount", { max: 40, optional: true }) ?? "").replace(/\s/g, "");
+    const logo = sellerLogo(o);
     // Any edit clears the owner confirmation, so production stays blocked until re-confirmed.
     await c.get("deps").db`
-      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, email, vat_status, exemption_basis, confirmed_at)
-      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${p.email}, ${vatStatus}, ${basis}, null)
+      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, email, vat_status, exemption_basis, logo, confirmed_at)
+      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
       on conflict (id) do update set name = excluded.name, nip = excluded.nip, address_line1 = excluded.address_line1, address_line2 = excluded.address_line2,
         bank_account = excluded.bank_account, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
-        confirmed_at = null, updated_at = now()`;
+        logo = excluded.logo, confirmed_at = null, updated_at = now()`;
     return c.json({ ok: true });
   });
 
