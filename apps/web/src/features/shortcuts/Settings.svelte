@@ -8,6 +8,7 @@
   import Templates from "../invoices/Templates.svelte";
   import { ask } from "../../lib/confirm.ts";
   import SystemSettings from "./SystemSettings.svelte";
+  import AgentTokens from "./AgentTokens.svelte";
   let { parts = [], go, onLogout }: { parts?: string[]; go: (hash: string) => void; onLogout: () => void } = $props();
   const showCategories = $derived(parts[0] === "categories");
   const showTemplates = $derived(parts[0] === "templates");
@@ -115,6 +116,7 @@
       <span class="snav-h">Aplikacja</span>
       <a href="#settings" onclick={(e) => jump(e, "s-wpisy")}>Wpisy</a>
       <a href="#settings" onclick={(e) => jump(e, "s-urzadzenia")}>Urządzenia</a>
+      <a href="#settings" onclick={(e) => jump(e, "s-agenci")}>Agenci AI</a>
       <a href="#settings" onclick={(e) => jump(e, "s-konto")}>Konto</a>
       <span class="snav-h">System</span>
       <a href="#settings" onclick={(e) => jump(e, "s-ai")}>Połączenie z AI</a>
@@ -214,6 +216,8 @@
         </div>
         <p class="group-f">Instrukcja: ios/README.md.</p>
       </section>
+
+      <AgentTokens />
 
       <section class="sset" id="s-konto">
         <h3 class="title3">Konto</h3>
