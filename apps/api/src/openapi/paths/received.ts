@@ -66,7 +66,8 @@ export const received: ModuleSpec = {
       {
         version,
         supplierName: text(256),
-        supplierTaxId: { ...text(60), description: "NIP or EU VAT number; normalized." },
+        supplierTaxId: { ...text(60), description: "NIP, EU VAT number, or another tax id together with supplierCountry; normalized." },
+        supplierCountry: { ...text(2), description: "ISO country code. Required when supplierTaxId is neither a NIP nor an EU VAT number (e.g. a US EIN)." },
         number: text(100),
         issueDate: nullable(ref("Date")),
         dueDate: nullable(ref("Date")),

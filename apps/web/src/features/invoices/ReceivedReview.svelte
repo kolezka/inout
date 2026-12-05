@@ -11,6 +11,7 @@
   // Server field names of the counterparty.
   const nameKey = $derived(issued ? "buyerName" : "supplierName");
   const taxKey = $derived(issued ? "buyerTaxId" : "supplierTaxId");
+  const countryKey = $derived(issued ? "buyerCountry" : "supplierCountry");
 
   type Line = { name: string; net: string; vatRate: string; gross: string };
   type Form = {
@@ -20,7 +21,7 @@
   const LABELS: Record<string, string> = {
     supplierName: "Nazwa", supplierTaxId: "NIP / VAT ID", number: "Numer faktury", issueDate: "Data wystawienia", dueDate: "Termin płatności",
     currency: "Waluta", netMinor: "Netto", vatMinor: "VAT", grossMinor: "Do zapłaty", bankAccount: "Rachunek dostawcy", categoryId: "Kategoria", scope: "Zakres", lines: "Pozycje",
-    buyerName: "Nazwa nabywcy", buyerTaxId: "NIP nabywcy", buyerCountry: "Kraj nabywcy", buyerAddress: "Adres", saleDate: "Data sprzedaży",
+    supplierCountry: "Kraj dostawcy", buyerName: "Nazwa nabywcy", buyerTaxId: "NIP nabywcy", buyerCountry: "Kraj nabywcy", buyerAddress: "Adres", saleDate: "Data sprzedaży",
   };
   const ERRORS: Record<string, string> = {
     ai_disabled: "Odczyt AI jest wyłączony. Uzupełnij pola na podstawie dokumentu.",
@@ -49,7 +50,7 @@
   function fill(i: any) {
     inv = i;
     form = {
-      supplierName: i[nameKey] ?? "", supplierTaxId: i[taxKey] ?? "", country: i.buyerCountry ?? "", address: i.buyerAddress ?? "", number: i.number ?? "", issueDate: i.issueDate ?? "", saleDate: i.saleDate ?? "", dueDate: i.dueDate ?? "",
+      supplierName: i[nameKey] ?? "", supplierTaxId: i[taxKey] ?? "", country: i[countryKey] ?? "", address: i.buyerAddress ?? "", number: i.number ?? "", issueDate: i.issueDate ?? "", saleDate: i.saleDate ?? "", dueDate: i.dueDate ?? "",
       currency: i.currency ?? "PLN", net: amount(i.netMinor), vat: amount(i.vatMinor), gross: amount(i.grossMinor), bankAccount: i.bankAccount ?? "",
       categoryId: i.categoryId ?? "", scope: i.scope ?? "business",
       lines: (i.lines ?? []).map((l: any) => ({ name: l.name ?? "", net: amount(l.netMinor), vatRate: l.vatRate ?? "", gross: amount(l.grossMinor) })),
@@ -90,11 +91,12 @@
   const isPdf = $derived(inv?.fileMime === "application/pdf");
   const fileUrl = $derived(`/api/v1${api}/${id}/file`);
   // A NIP or an EU VAT number carries its country; any other tax id (e.g. a US EIN), or none for a buyer abroad, needs one typed in.
+  // A received invoice may have no supplier tax id at all, so only a foreign id asks for the country there.
   const needsCountry = $derived.by(() => {
-    if (!issued || !form) return false;
-    if (badField === "buyerCountry") return true;
+    if (!form) return false;
+    if (badField === countryKey) return true;
     const t = form.supplierTaxId.replace(/[\s-]/g, "").toUpperCase();
-    if (!t) return true;
+    if (!t) return issued;
     if (/^(PL)?\d{10}$/.test(t)) return false;
     return !(EU_VAT_PREFIXES as readonly string[]).includes(t.slice(0, 2));
   });
@@ -124,6 +126,7 @@
       version: inv.version,
       supplierName: f.supplierName.trim() || null,
       supplierTaxId: f.supplierTaxId.trim() || null,
+      supplierCountry: needsCountry ? f.country.trim().toUpperCase() || null : null,
       number: f.number.trim() || null,
       issueDate: f.issueDate || null,
       dueDate: f.dueDate || null,
@@ -248,10 +251,10 @@
           <div class="group">
             <div class="row" class:low={low.has(nameKey)} class:bad={badField === nameKey}><label for="rs-name">Nazwa</label><input id="rs-name" bind:value={form.supplierName} data-testid="rs-supplierName" /></div>
             {#if reason(nameKey)}<p class="why">{reason(nameKey)}</p>{/if}
-            <div class="row" class:low={low.has(taxKey)} class:bad={badField === taxKey || badField === "buyerCountry"}><label for="rs-nip">{issued ? "NIP nabywcy" : "NIP / VAT ID"}</label><input id="rs-nip" bind:value={form.supplierTaxId} placeholder="np. 1234567890, DE123456789" data-testid="rs-supplierTaxId" />{#if foreign}<span class="badge b-gray">Zagraniczny</span>{/if}</div>
+            <div class="row" class:low={low.has(taxKey)} class:bad={badField === taxKey || badField === countryKey}><label for="rs-nip">{issued ? "NIP nabywcy" : "NIP / VAT ID"}</label><input id="rs-nip" bind:value={form.supplierTaxId} placeholder="np. 1234567890, DE123456789" data-testid="rs-supplierTaxId" />{#if foreign}<span class="badge b-gray">Zagraniczny</span>{/if}</div>
             {#if reason(taxKey)}<p class="why">{reason(taxKey)}</p>{/if}
             {#if needsCountry}
-              <div class="row" class:bad={badField === "buyerCountry"}><label for="rs-country">Kraj nabywcy</label><input id="rs-country" bind:value={form.country} maxlength="2" placeholder="np. US" autocapitalize="characters" data-testid="rs-buyerCountry" /></div>
+              <div class="row" class:bad={badField === countryKey}><label for="rs-country">{issued ? "Kraj nabywcy" : "Kraj dostawcy"}</label><input id="rs-country" bind:value={form.country} maxlength="2" placeholder="np. US" autocapitalize="characters" data-testid={`rs-${countryKey}`} /></div>
               <p class="why hint">Dwuliterowy kod kraju, potrzebny dla numeru spoza UE.</p>
             {/if}
             {#if issued}
