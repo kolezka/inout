@@ -119,9 +119,9 @@ export function normalizeBankAccount(input: string): { value: string; valid: boo
   return { value: s, valid: rem === 1 };
 }
 
-/** The tax id as stored: NIP plain, EU VAT number with its prefix, other ids as typed. */
-export function normalizeSupplierTaxId(input: string): { value: string; countryCode: string } {
-  const t = parseTaxId(input);
+/** The tax id as stored: NIP plain, EU VAT number with its prefix, other ids as typed (these need `country`). */
+export function normalizeSupplierTaxId(input: string, country?: string): { value: string; countryCode: string } {
+  const t = parseTaxId(input, country);
   return { value: t.kind === "eu" ? `${t.vatPrefix}${t.taxId}` : t.taxId, countryCode: t.countryCode };
 }
 

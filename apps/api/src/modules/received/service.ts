@@ -331,6 +331,7 @@ export interface ReviewInput {
   version: number;
   supplierName: string | null;
   supplierTaxId: string | null;
+  supplierCountry: string | null;
   number: string | null;
   issueDate: string | null;
   dueDate: string | null;
@@ -374,12 +375,19 @@ export function parseReview(body: unknown, rates: readonly string[] = RECEIVED_V
   if (!(RECEIVED_CURRENCIES as readonly string[]).includes(currency)) throw fail("unsupported_currency", "currency must be PLN, EUR or USD", 400, { field: "currency" });
   const scope = (o.scope ?? "business") as string;
   if (scope !== "personal" && scope !== "business") throw bad("scope", "scope must be personal or business");
+  const givenCountry = optText(o, "supplierCountry", 2)?.toUpperCase() ?? null;
+  if (givenCountry && !/^[A-Z]{2}$/.test(givenCountry)) throw bad("supplierCountry", "supplierCountry must be a two-letter ISO code");
   let supplierTaxId = optText(o, "supplierTaxId", 60);
+  let supplierCountry: string | null = null;
   if (supplierTaxId) {
     try {
-      supplierTaxId = normalizeSupplierTaxId(supplierTaxId).value;
+      const t = normalizeSupplierTaxId(supplierTaxId, givenCountry ?? undefined);
+      supplierTaxId = t.value;
+      supplierCountry = t.countryCode;
     } catch (e) {
       if (!(e instanceof TaxIdError)) throw e;
+      // A tax id that is neither a NIP nor an EU VAT number (e.g. a US EIN) is valid once its country is known.
+      if (!givenCountry) throw bad("supplierCountry", "supplierCountry is required for a tax id that is not a NIP or an EU VAT number");
       throw bad("supplierTaxId", "supplierTaxId is not a valid NIP or EU VAT number");
     }
   }
@@ -408,6 +416,7 @@ export function parseReview(body: unknown, rates: readonly string[] = RECEIVED_V
     version: o.version,
     supplierName: optText(o, "supplierName", 256),
     supplierTaxId,
+    supplierCountry,
     number: optText(o, "number", 100),
     issueDate,
     dueDate,
@@ -438,9 +447,8 @@ export async function saveReview(db: Db, id: string, d: ReviewInput, accept: boo
       const [c] = await tx`select direction, archived_at from categories where id = ${d.categoryId}`;
       if (!c || c.direction !== "expense") throw bad("categoryId", "categoryId must be an expense category");
     }
-    const country = d.supplierTaxId ? normalizeSupplierTaxId(d.supplierTaxId).countryCode : null;
     await tx`update received_invoices set
-      supplier_name = ${d.supplierName}, supplier_tax_id = ${d.supplierTaxId}, supplier_country = ${country},
+      supplier_name = ${d.supplierName}, supplier_tax_id = ${d.supplierTaxId}, supplier_country = ${d.supplierCountry},
       number = ${d.number}, issue_date = ${d.issueDate}, due_date = ${d.dueDate}, currency = ${d.currency},
       net_minor = ${d.netMinor}, vat_minor = ${d.vatMinor}, gross_minor = ${d.grossMinor}, lines = ${d.lines},
       bank_account = ${d.bankAccount}, category_id = ${d.categoryId}, scope = ${d.scope}, paid_on = ${d.paidOn},

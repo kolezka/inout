@@ -70,6 +70,7 @@ const reviewBody = (inv: any, over: Record<string, unknown> = {}) => ({
   version: inv.version,
   supplierName: inv.supplierName,
   supplierTaxId: inv.supplierTaxId,
+  supplierCountry: inv.supplierCountry,
   number: inv.number,
   issueDate: inv.issueDate,
   dueDate: inv.dueDate,
@@ -259,6 +260,27 @@ describe("review", () => {
     expect(invoice.supplierTaxId).toBe("DE123456789");
     expect(invoice.supplierCountry).toBe("DE");
     expect(invoice.currency).toBe("EUR");
+  });
+
+  test("a supplier outside the EU is accepted with its country, as the review form sends it", async () => {
+    raw = answer({ supplierTaxId: f("12-3456789"), currency: f("USD") });
+    const { invoice } = await uploaded();
+    const url = `/api/v1/invoicing/received/${invoice.id}/accept`;
+    const missing = await c.post(url, reviewBody(invoice, { supplierTaxId: "12-3456789", supplierName: "Vendor Inc." }));
+    expect(missing.status).toBe(400);
+    expect(missing.body.error.details.field).toBe("supplierCountry");
+    const badCountry = await c.post(url, reviewBody(invoice, { supplierTaxId: "12-3456789", supplierCountry: "USA" }));
+    expect(badCountry.body.error.details.field).toBe("supplierCountry");
+    // A country does not turn a Polish NIP with a bad checksum into a foreign id.
+    const badNip = await c.post(url, reviewBody(invoice, { supplierTaxId: "PL1234567890", supplierCountry: "US" }));
+    expect(badNip.body.error.details.field).toBe("supplierTaxId");
+    const ok = await c.post(url, reviewBody(invoice, { supplierTaxId: "12-3456789", supplierCountry: "us", supplierName: "Vendor Inc." }));
+    expect(ok.status).toBe(200);
+    expect(ok.body.invoice).toMatchObject({ status: "accepted", supplierTaxId: "12-3456789", supplierCountry: "US" });
+    // Saving again after accept round-trips the stored foreign id.
+    const again = await c.put(`/api/v1/invoicing/received/${invoice.id}`, reviewBody(ok.body.invoice));
+    expect(again.status).toBe(200);
+    expect(again.body.invoice).toMatchObject({ supplierTaxId: "12-3456789", supplierCountry: "US" });
   });
 
   test("a known supplier's category is suggested from earlier accepted invoices", async () => {
