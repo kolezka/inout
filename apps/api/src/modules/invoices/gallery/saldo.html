@@ -1,0 +1,50 @@
+<!doctype html><html lang="{{language}}"><head><meta charset="utf-8"><title>{{title}} {{#isDraft}}{{labels.draftTitle}}{{/isDraft}}{{^isDraft}}{{number}}{{/isDraft}}</title>
+<style>
+@page{size:A4;margin:16mm}
+:root{--ink:#191c1f;--mute:#75808a;--card:#f4f5f7;--line:#e8eaed;--blue:#0666eb}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:9.5pt/1.5 Inter,"Helvetica Neue",Arial,sans-serif;font-feature-settings:"tnum","cv11";-webkit-print-color-adjust:exact;print-color-adjust:exact}
+@media screen{body{padding:16mm}}
+.banner{background:#fff1f0;color:#c0262d;border-radius:12px;padding:10px 14px;margin-bottom:20px;font-weight:600}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}
+.pill{display:inline-block;background:var(--ink);color:#fff;border-radius:999px;padding:5px 12px;font-weight:600;font-size:8.5pt}
+.no{color:var(--mute);font-weight:500}
+.hero .l{color:var(--mute);font-weight:500}
+.hero .v{display:block;font-size:34pt;font-weight:700;letter-spacing:-.035em;line-height:1.1;margin:4px 0 6px}
+.hero .s{color:var(--mute)}.hero .s b{color:var(--ink);font-weight:600}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:28px 0}
+.card{background:var(--card);border-radius:16px;padding:16px 18px}
+.card h2{margin:0 0 6px;font-size:8.5pt;font-weight:500;color:var(--mute)}
+.card strong{display:block;font-size:10.5pt;font-weight:600;margin-bottom:2px}
+.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:28px}
+.facts div{border-top:1px solid var(--line);padding-top:8px}.k{display:block;color:var(--mute);font-size:8.5pt}
+table{width:100%;border-collapse:collapse;margin:0 0 16px}
+th{text-align:left;font-weight:500;color:var(--mute);font-size:8.5pt;padding:0 0 8px;border-bottom:1px solid var(--line)}
+td{padding:10px 0;border-bottom:1px solid var(--line);vertical-align:top}
+th+th,td+td{padding-left:12px}
+.n,th.n,.rates th:not(:first-child){text-align:right;white-space:nowrap}
+tr{break-inside:avoid}.sum td{font-weight:700;border-bottom:0}
+.sumcard{background:var(--card);border-radius:16px;padding:6px 18px 2px;margin-left:auto;width:60%;break-inside:avoid}
+.sumcard table{margin:0}.sumcard td,.sumcard th{border-color:#e2e4e8}
+.corr{border:1px solid var(--line);border-radius:16px;padding:14px 18px;margin-bottom:20px}.corr p{margin:0}
+h3{font-size:10pt;font-weight:600;margin:18px 0 8px}
+.foot{margin-top:24px;color:var(--mute)}.foot p{margin:0 0 4px}.foot strong{color:var(--ink)}
+.logo{display:block;max-height:40px;max-width:160px;object-fit:contain;margin-bottom:12px}
+</style></head><body>
+{{#banner}}<div class="banner">{{banner}}</div>{{/banner}}
+<div class="top"><span>{{#seller.logo}}<img class="logo" src="{{seller.logo}}" alt="">{{/seller.logo}}<span class="pill">{{title}}</span></span><span class="no">{{#isDraft}}{{labels.draftHeading}}{{/isDraft}}{{^isDraft}}{{number}}{{/isDraft}}</span></div>
+<div class="hero"><span class="l">{{amountDue.label}}</span><span class="v">{{amountDue.value}}</span>
+<span class="s">{{labels.dueDate}} <b>{{dueDate}}</b>, {{paymentMethod}}{{#seller.bankAccount}} · {{seller.bankAccount}}{{/seller.bankAccount}}{{#transferTitle}}<br>{{labels.transferTitle}}: <b>{{transferTitle}}</b>{{/transferTitle}}</span></div>
+<div class="cards">
+{{#seller}}<div class="card"><h2>{{labels.seller}}</h2><strong>{{name}}</strong>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}<br>{{taxIdLabel}} {{taxId}}{{#email}}<br>{{email}}{{/email}}</div>{{/seller}}
+{{#buyer}}<div class="card"><h2>{{labels.buyer}}</h2><strong>{{name}}</strong>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}{{#country}}<br>{{country}}{{/country}}<br>{{taxIdLabel}} {{taxId}}</div>{{/buyer}}
+</div>
+<div class="facts"><div><span class="k">{{labels.issueDate}}</span>{{issueDate}}{{#placeOfIssue}}, {{placeOfIssue}}{{/placeOfIssue}}</div><div><span class="k">{{labels.saleDate}}</span>{{saleDate}}</div><div><span class="k">{{labels.dueDate}}</span>{{dueDate}}</div></div>
+{{#correction}}<div class="corr"><p>{{labels.correctionOf}} <strong>{{originalNumber}}</strong> {{labels.correctionDated}} {{originalIssueDate}}<br>{{labels.correctionReason}}: {{reason}}</p></div><h3>{{labels.before}}</h3>{{{tables.before}}}<h3>{{labels.after}}</h3>{{/correction}}
+<table><thead><tr><th>{{labels.th.name}}</th><th class="n">{{labels.th.qty}}</th><th class="n">{{labels.th.price}}</th><th class="n">{{labels.th.vat}}</th><th class="n">{{labels.th.net}}</th></tr></thead>
+<tbody>{{#lines}}<tr><td>{{name}}</td><td class="n">{{quantity}} {{unit}}</td><td class="n">{{unitNetPrice}}</td><td class="n">{{vatRate}}</td><td class="n">{{net}}</td></tr>{{/lines}}</tbody></table>
+<div class="sumcard"><table><thead><tr><th>{{labels.th.rate}}</th><th class="n">{{labels.th.netSum}}</th><th class="n">{{labels.th.vat}}</th><th class="n">{{labels.th.gross}}</th></tr></thead>
+<tbody>{{#rates}}<tr><td>{{rate}}</td><td class="n">{{net}}</td><td class="n">{{vat}}</td><td class="n">{{gross}}</td></tr>{{/rates}}<tr class="sum"><td>{{labels.th.total}}</td><td class="n">{{totals.net}}</td><td class="n">{{totals.vat}}</td><td class="n">{{totals.gross}}</td></tr></tbody></table></div>
+{{#correction}}<h3>{{labels.difference}}</h3>{{{tables.delta}}}{{/correction}}
+<div class="foot">{{#reverseCharge}}<p><strong>{{reverseCharge}}</strong></p>{{/reverseCharge}}{{#seller.exempt}}<p>{{labels.exemptNote}}: {{seller.exemptionBasis}}</p>{{/seller.exempt}}{{#fx}}<p>{{fx.text}}</p>{{/fx}}{{#notes}}<p>{{notes}}</p>{{/notes}}</div>
+</body></html>

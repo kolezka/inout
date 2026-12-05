@@ -4,6 +4,7 @@ import { compileTemplate, renderTemplate, TemplateError, type Compiled } from ".
 import { BUILTIN_TEMPLATE, BUILTIN_TEMPLATE_EN, documentView, type DocumentInput } from "./document.ts";
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import type { PdfRenderer } from "./pdf.ts";
+import { galleryPreset } from "./gallery.ts";
 
 type Tx = any;
 
@@ -283,4 +284,14 @@ export async function resolveTemplate(tx: Tx, templateId: string | null, languag
     : await tx`select v.id, v.html from invoice_templates t join invoice_template_versions v on v.template_id = t.id where t.is_default and t.language = ${language} order by v.version desc limit 1`;
   if (!r) return { versionId: null, compiled: undefined };
   return { versionId: r.id, compiled: compileTemplate(r.html) };
+}
+
+/** Copies a gallery design into the owner's templates; a taken name gets " 2", " 3"... */
+export async function installGalleryTemplate(db: Db, slug: string, language: DocLanguage, pdf?: PdfRenderer) {
+  const p = galleryPreset(slug);
+  const base = language === "en" ? `${p.name} (EN)` : p.name;
+  const taken = new Set((await db`select lower(name) as n from invoice_templates`).map((r: any) => r.n as string));
+  let name = base;
+  for (let i = 2; taken.has(name.toLowerCase()); i++) name = `${base} ${i}`;
+  return createTemplate(db, name, p.html, pdf, language);
 }

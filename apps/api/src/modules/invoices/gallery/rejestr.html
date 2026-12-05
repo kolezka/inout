@@ -1,0 +1,69 @@
+<!doctype html><html lang="{{language}}"><head><meta charset="utf-8"><title>{{title}} {{#isDraft}}{{labels.draftTitle}}{{/isDraft}}{{^isDraft}}{{number}}{{/isDraft}}</title>
+<style>
+@page{size:A4;margin:14mm}
+:root{--ink:#1f2328;--mute:#5b636d;--rule:#d5d9de;--accent:#0f5c56;--tint:#eef5f4}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:9.5pt/1.45 Inter,"Helvetica Neue",Helvetica,Arial,sans-serif;font-variant-numeric:tabular-nums}
+@media screen{body{padding:14mm}}
+.banner{border:1.5px dashed #b42318;color:#b42318;padding:6px 10px;margin-bottom:14px;font-weight:700}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;padding-bottom:14px;border-bottom:2px solid var(--ink)}
+.from strong{font-size:12pt;display:block;margin-bottom:2px}.from{color:var(--mute)}.from strong{color:var(--ink)}
+.doc{text-align:right}.doc h1{margin:0;font-size:10pt;font-weight:600;color:var(--accent)}
+.doc .no{font:600 18pt/1.2 "JetBrains Mono","SF Mono",Menlo,Consolas,monospace;letter-spacing:-.01em}
+.meta{display:grid;grid-template-columns:repeat(3,1fr);border-bottom:1px solid var(--rule)}
+.meta div{padding:8px 0}.meta div+div{padding-left:12px;border-left:1px solid var(--rule)}
+.k{display:block;color:var(--mute);font-size:8pt}
+.parties{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:18px 0}
+.parties h2{margin:0 0 4px;font-size:8pt;font-weight:600;color:var(--mute)}
+.parties strong{font-size:10.5pt}
+table{width:100%;border-collapse:collapse;margin:0 0 12px}
+th{font-size:8pt;font-weight:600;color:var(--mute);text-align:left;padding:6px 6px;border-bottom:1px solid var(--ink)}
+td{padding:6px;border-bottom:1px solid var(--rule);vertical-align:top}
+.n,th.n{text-align:right;white-space:nowrap}
+tr{break-inside:avoid}
+.bottom{display:grid;grid-template-columns:1fr 1fr;gap:24px;align-items:start;break-inside:avoid}
+.rates td,.rates th{padding:4px 6px}.sum td{font-weight:600;border-bottom:0;border-top:1px solid var(--ink)}
+.due{background:var(--tint);border-left:3px solid var(--accent);padding:12px 14px}
+.due .v{display:block;font:600 16pt/1.2 "JetBrains Mono","SF Mono",Menlo,Consolas,monospace}
+.due p{margin:6px 0 0;color:var(--mute)}
+.corr{border:1px solid var(--rule);padding:10px 12px;margin:0 0 16px}.corr p{margin:0 0 8px}
+h3{font-size:8pt;font-weight:600;color:var(--mute);margin:12px 0 4px}
+.notes{margin-top:18px;padding-top:10px;border-top:1px solid var(--rule);color:var(--mute)}.notes p{margin:0 0 4px}
+.notes strong{color:var(--ink)}
+.rates th:not(:first-child){text-align:right}
+.logo{display:block;max-height:40px;max-width:160px;object-fit:contain;margin-bottom:12px}
+</style></head><body>
+{{#banner}}<div class="banner">{{banner}}</div>{{/banner}}
+<header>
+  {{#seller}}<div class="from">{{#seller.logo}}<img class="logo" src="{{seller.logo}}" alt="">{{/seller.logo}}<strong>{{name}}</strong>{{#email}}{{email}}{{/email}}</div>{{/seller}}
+  <div class="doc"><h1>{{title}}</h1><div class="no">{{#isDraft}}{{labels.draftHeading}}{{/isDraft}}{{^isDraft}}{{number}}{{/isDraft}}</div></div>
+</header>
+<div class="meta">
+  <div><span class="k">{{labels.issueDate}}</span>{{issueDate}}{{#placeOfIssue}}, {{placeOfIssue}}{{/placeOfIssue}}</div>
+  <div><span class="k">{{labels.saleDate}}</span>{{saleDate}}</div>
+  <div><span class="k">{{labels.dueDate}}</span>{{dueDate}}, {{paymentMethod}}</div>
+</div>
+<div class="parties">
+  {{#seller}}<section><h2>{{labels.seller}}</h2><strong>{{name}}</strong><br>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}<br>{{taxIdLabel}}: {{taxId}}</section>{{/seller}}
+  {{#buyer}}<section><h2>{{labels.buyer}}</h2><strong>{{name}}</strong><br>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}{{#country}}<br>{{country}}{{/country}}<br>{{taxIdLabel}}: {{taxId}}</section>{{/buyer}}
+</div>
+{{#correction}}<div class="corr"><p>{{labels.correctionOf}} <strong>{{originalNumber}}</strong> {{labels.correctionDated}} {{originalIssueDate}}. {{labels.correctionReason}}: {{reason}}</p>
+<h3>{{labels.before}}</h3>{{{tables.before}}}</div><h3>{{labels.after}}</h3>{{/correction}}
+<table><thead><tr><th>{{labels.th.no}}</th><th>{{labels.th.name}}</th><th class="n">{{labels.th.qty}}</th><th>{{labels.th.unit}}</th><th class="n">{{labels.th.price}}</th><th class="n">{{labels.th.vat}}</th><th class="n">{{labels.th.net}}</th></tr></thead>
+<tbody>{{#lines}}<tr><td>{{@index}}</td><td>{{name}}</td><td class="n">{{quantity}}</td><td>{{unit}}</td><td class="n">{{unitNetPrice}}</td><td class="n">{{vatRate}}</td><td class="n">{{net}}</td></tr>{{/lines}}</tbody></table>
+<div class="bottom">
+  <div>
+    <table class="rates"><thead><tr><th>{{labels.th.rate}}</th><th class="n">{{labels.th.netSum}}</th><th class="n">{{labels.th.vat}}</th><th class="n">{{labels.th.gross}}</th></tr></thead>
+    <tbody>{{#rates}}<tr><td>{{rate}}</td><td class="n">{{net}}</td><td class="n">{{vat}}</td><td class="n">{{gross}}</td></tr>{{/rates}}<tr class="sum"><td>{{labels.th.total}}</td><td class="n">{{totals.net}}</td><td class="n">{{totals.vat}}</td><td class="n">{{totals.gross}}</td></tr></tbody></table>
+    {{#correction}}<h3>{{labels.difference}}</h3>{{{tables.delta}}}{{/correction}}
+  </div>
+  <div class="due">{{amountDue.label}}<span class="v">{{amountDue.value}}</span>
+    <p>{{labels.dueDate}}: {{dueDate}}{{#seller.bankAccount}}<br>{{labels.bankAccount}}: {{seller.bankAccount}}{{/seller.bankAccount}}{{#transferTitle}}<br>{{labels.transferTitle}}: {{transferTitle}}{{/transferTitle}}</p></div>
+</div>
+<div class="notes">
+  {{#reverseCharge}}<p><strong>{{reverseCharge}}</strong></p>{{/reverseCharge}}
+  {{#seller.exempt}}<p>{{labels.exemptNote}}: {{seller.exemptionBasis}}</p>{{/seller.exempt}}
+  {{#fx}}<p>{{fx.text}}</p>{{/fx}}
+  {{#notes}}<p>{{labels.notes}}: {{notes}}</p>{{/notes}}
+</div>
+</body></html>

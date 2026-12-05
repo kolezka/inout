@@ -8,7 +8,8 @@ import { manualFx } from "./nbp.ts";
 import { addPayment, buildPreview, createDraft, deleteDraft, importedNoDocument, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
-import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
+import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
+import { GALLERY, galleryPreset } from "./gallery.ts";
 import { storePreview, takePreview } from "./preview-store.ts";
 
 // Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
@@ -233,6 +234,16 @@ export function invoiceRoutes() {
   });
 
   r.get("/templates", async (c) => c.json({ templates: await listTemplates(c.get("deps").db) }));
+
+  // Ready-made designs; adding one copies it into the owner's templates.
+  r.get("/templates/gallery", (c) => c.json({ gallery: GALLERY.map(({ slug, name, description }) => ({ slug, name, description })) }));
+
+  r.get("/templates/gallery/:slug", (c) => c.json(galleryPreset(c.req.param("slug"))));
+
+  r.post("/templates/gallery/:slug", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    return c.json(await installGalleryTemplate(c.get("deps").db, c.req.param("slug"), templateLanguage(o), c.get("deps").pdf), 201);
+  });
 
   r.get("/templates/:id", async (c) => c.json(await getTemplate(c.get("deps").db, templateIdParam(c.req.param("id")))));
 
