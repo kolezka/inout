@@ -95,4 +95,10 @@ export const securitySchemes = {
     bearerFormat: "dev_…",
     description: "Device credential created in Devices. It can only create entries through `POST /shortcuts/transactions`.",
   },
+  agent: {
+    type: "http",
+    scheme: "bearer",
+    bearerFormat: "agt_…",
+    description: "Agent token created in Settings. It can only call the read-only MCP endpoint `POST /mcp`.",
+  },
 };

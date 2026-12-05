@@ -19,6 +19,7 @@ import { MAX_FILE } from "./modules/received/service.ts";
 import type { Context } from "hono";
 import { log } from "./log.ts";
 import { docsRoutes } from "./openapi/routes.ts";
+import { agentRoutes, mcpRoutes } from "./modules/mcp/routes.ts";
 
 const MAX_BODY = 256 * 1024;
 const EXPECTED_MIGRATIONS = readdirSync(join(import.meta.dir, "..", "..", "..", "db", "migrations")).filter((f) => /^\d{3}_.+\.sql$/.test(f));
@@ -95,6 +96,8 @@ export function createApp(deps: Deps) {
   api.route("/insights", insightsRoutes());
   api.route("/assistant", assistantRoutes());
   api.route("/settings", settingsRoutes());
+  api.route("/agents", agentRoutes());
+  api.route("/mcp", mcpRoutes());
   api.route("/", ledgerRoutes());
   app.route("/api/v1", api);
   app.route("/api", docsRoutes());
