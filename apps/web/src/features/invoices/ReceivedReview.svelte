@@ -89,12 +89,13 @@
   const category = $derived(categories.find((c) => c.id === history?.categoryId));
   const isPdf = $derived(inv?.fileMime === "application/pdf");
   const fileUrl = $derived(`/api/v1${api}/${id}/file`);
-  // A NIP or an EU VAT number carries its country; any other tax id (e.g. a US EIN) needs one typed in.
+  // A NIP or an EU VAT number carries its country; any other tax id (e.g. a US EIN), or none for a buyer abroad, needs one typed in.
   const needsCountry = $derived.by(() => {
     if (!issued || !form) return false;
     if (badField === "buyerCountry") return true;
     const t = form.supplierTaxId.replace(/[\s-]/g, "").toUpperCase();
-    if (!t || /^(PL)?\d{10}$/.test(t)) return false;
+    if (!t) return true;
+    if (/^(PL)?\d{10}$/.test(t)) return false;
     return !(EU_VAT_PREFIXES as readonly string[]).includes(t.slice(0, 2));
   });
   const foreign = $derived(/^[A-Z]{2}/.test(form?.supplierTaxId.trim().toUpperCase() ?? "") && !form!.supplierTaxId.trim().toUpperCase().startsWith("PL"));

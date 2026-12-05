@@ -66,8 +66,8 @@ export const issued: ModuleSpec = {
       {
         version,
         buyerName: text(256),
-        buyerTaxId: { ...text(60), description: "NIP or EU VAT number; normalized. Required to accept." },
-        buyerCountry: { ...text(2), description: "Country of a foreign tax id; read from its prefix when omitted." },
+        buyerTaxId: { ...text(60), description: "NIP, EU VAT number or a foreign tax id; normalized. Required to accept for a Polish buyer; optional for a buyer abroad." },
+        buyerCountry: { ...text(2), description: "Country of a foreign tax id, read from its prefix when omitted. Required to accept a buyer without a tax id." },
         buyerAddress: text(512),
         number: text(100),
         issueDate: nullable(ref("Date")),

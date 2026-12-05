@@ -401,4 +401,25 @@ describe("foreign buyer outside the EU", () => {
     const buyer = (await c.get("/api/v1/invoicing/buyers")).body.buyers.find((x: any) => x.id === detail.buyerId);
     expect(buyer).toMatchObject({ countryCode: "US", name: "Client Inc." });
   });
+
+  test("a buyer abroad may have no tax id; a Polish one still needs a NIP", async () => {
+    const inv = await uploaded();
+    const polish = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { buyerTaxId: null, buyerCountry: "PL" }));
+    expect(polish.status).toBe(400);
+    expect(polish.body.error.details.field).toBe("buyerTaxId");
+    const noCountry = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { buyerTaxId: null, buyerCountry: null }));
+    expect(noCountry.status).toBe(400);
+    expect(noCountry.body.error.details.field).toBe("buyerTaxId");
+
+    const ok = await c.post(`${BASE}/${inv.id}/accept`, reviewBody(inv, { buyerTaxId: "", buyerCountry: "us", buyerName: "No Id LLC", currency: "USD" }));
+    expect(ok.status).toBe(200);
+    expect(ok.body.invoice).toMatchObject({ buyerTaxId: null, buyerCountry: "US" });
+    const detail = (await c.get(`/api/v1/invoicing/invoices/${ok.body.invoice.invoiceId}`)).body;
+    const buyer = (await c.get("/api/v1/invoicing/buyers")).body.buyers.find((x: any) => x.id === detail.buyerId);
+    expect(buyer).toMatchObject({ kind: "foreign", countryCode: "US", taxId: "", nip: null, name: "No Id LLC" });
+
+    // The same buyer without a tax id is found again by name and country, not added twice.
+    const again = await accepted({ buyerTaxId: null, buyerCountry: "US", buyerName: "No Id LLC", currency: "USD" });
+    expect((await c.get(`/api/v1/invoicing/invoices/${again.invoiceId}`)).body.buyerId).toBe(detail.buyerId);
+  });
 });
