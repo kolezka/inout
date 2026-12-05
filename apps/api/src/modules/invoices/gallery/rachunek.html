@@ -1,0 +1,64 @@
+<!doctype html><html lang="{{language}}"><head><meta charset="utf-8"><title>{{title}} {{#isDraft}}{{labels.draftTitle}}{{/isDraft}}{{^isDraft}}{{number}}{{/isDraft}}</title>
+<style>
+@page{size:A4;margin:16mm 16mm 14mm}
+:root{--ink:#2a2723;--mute:#6b645b;--rule:#e2ddd5;--paper:#faf7f2;--accent:#9a3b1e}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:10pt/1.5 Inter,"Avenir Next","Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums lining-nums}
+@media screen{body{padding:16mm}}
+.serif,h1,h2{font-family:"EB Garamond","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;font-weight:600}
+.banner{background:#fdecea;color:#8a1c12;padding:8px 12px;margin-bottom:16px;font-weight:600;border-radius:4px}
+.top{display:grid;grid-template-columns:1.2fr 1fr;gap:32px;align-items:start;margin-bottom:28px}
+h1{font-size:22pt;line-height:1.15;margin:0 0 4px}
+.no{font-size:12pt;color:var(--mute)}
+.dates{margin:14px 0 0;color:var(--mute)}.dates b{color:var(--ink);font-weight:500}
+.pay{background:var(--paper);border-radius:8px;padding:16px 18px}
+.pay .l{color:var(--mute)}.pay .v{display:block;font:600 22pt/1.2 "EB Garamond","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;color:var(--accent);margin:2px 0 10px}
+.pay dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:2px 12px}.pay dt{color:var(--mute)}.pay dd{margin:0;word-break:break-word}
+.parties{display:grid;grid-template-columns:1fr 1fr;gap:32px;padding:16px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);margin-bottom:20px}
+h2{font-size:11pt;margin:0 0 4px}
+table{width:100%;border-collapse:collapse;margin:0 0 14px}
+th{font-weight:500;color:var(--mute);text-align:left;padding:0 6px 6px;border-bottom:1px solid var(--ink)}
+td{padding:8px 6px;border-bottom:1px solid var(--rule);vertical-align:top}
+.n{text-align:right;white-space:nowrap}tr{break-inside:avoid}
+.totals{margin-left:auto;width:62%;break-inside:avoid}.sum td{font-weight:600;border-bottom:0;border-top:1px solid var(--ink)}
+.corr{background:var(--paper);border-radius:8px;padding:14px 16px;margin-bottom:20px}.corr p{margin:0}
+h3{font:600 10.5pt/1.3 "EB Garamond","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;margin:14px 0 6px}
+.foot{margin-top:24px;color:var(--mute)}.foot p{margin:0 0 4px}.foot strong{color:var(--ink)}
+.rates th:not(:first-child){text-align:right}
+.logo{display:block;max-height:40px;max-width:160px;object-fit:contain;margin-bottom:12px}
+</style></head><body>
+{{#banner}}<div class="banner">{{banner}}</div>{{/banner}}
+<div class="top">
+  <div>
+    {{#seller.logo}}<img class="logo" src="{{seller.logo}}" alt="">{{/seller.logo}}
+    <h1>{{title}}</h1>
+    <div class="no">{{#isDraft}}{{labels.draftHeading}}{{/isDraft}}{{^isDraft}}{{labels.numberPrefix}} {{number}}{{/isDraft}}</div>
+    <p class="dates">{{labels.issueDate}}: <b>{{issueDate}}</b>{{#placeOfIssue}}, {{placeOfIssue}}{{/placeOfIssue}}<br>{{labels.saleDate}}: <b>{{saleDate}}</b></p>
+  </div>
+  <div class="pay">
+    <span class="l">{{amountDue.label}}</span><span class="v">{{amountDue.value}}</span>
+    <dl><dt>{{labels.dueDate}}</dt><dd>{{dueDate}}, {{paymentMethod}}</dd>
+    {{#seller.bankAccount}}<dt>{{labels.bankAccount}}</dt><dd>{{seller.bankAccount}}</dd>{{/seller.bankAccount}}
+    {{#transferTitle}}<dt>{{labels.transferTitle}}</dt><dd>{{transferTitle}}</dd>{{/transferTitle}}</dl>
+  </div>
+</div>
+<div class="parties">
+  {{#seller}}<section><h2>{{labels.seller}}</h2>{{name}}<br>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}<br>{{taxIdLabel}}: {{taxId}}{{#email}}<br>{{email}}{{/email}}</section>{{/seller}}
+  {{#buyer}}<section><h2>{{labels.buyer}}</h2>{{name}}<br>{{addressLine1}}{{#addressLine2}}<br>{{addressLine2}}{{/addressLine2}}{{#country}}<br>{{country}}{{/country}}<br>{{taxIdLabel}}: {{taxId}}</section>{{/buyer}}
+</div>
+{{#correction}}<div class="corr"><p>{{labels.correctionOf}} <strong>{{originalNumber}}</strong> {{labels.correctionDated}} {{originalIssueDate}}.<br>{{labels.correctionReason}}: {{reason}}</p></div>
+<h3>{{labels.before}}</h3>{{{tables.before}}}<h3>{{labels.after}}</h3>{{/correction}}
+<table><thead><tr><th>{{labels.th.no}}</th><th>{{labels.th.name}}</th><th class="n">{{labels.th.qty}}</th><th>{{labels.th.unit}}</th><th class="n">{{labels.th.price}}</th><th class="n">{{labels.th.vat}}</th><th class="n">{{labels.th.net}}</th></tr></thead>
+<tbody>{{#lines}}<tr><td>{{@index}}</td><td>{{name}}</td><td class="n">{{quantity}}</td><td>{{unit}}</td><td class="n">{{unitNetPrice}}</td><td class="n">{{vatRate}}</td><td class="n">{{net}}</td></tr>{{/lines}}</tbody></table>
+<div class="totals">
+<table><thead><tr><th>{{labels.th.rate}}</th><th class="n">{{labels.th.netSum}}</th><th class="n">{{labels.th.vat}}</th><th class="n">{{labels.th.gross}}</th></tr></thead>
+<tbody>{{#rates}}<tr><td>{{rate}}</td><td class="n">{{net}}</td><td class="n">{{vat}}</td><td class="n">{{gross}}</td></tr>{{/rates}}<tr class="sum"><td>{{labels.th.total}}</td><td class="n">{{totals.net}}</td><td class="n">{{totals.vat}}</td><td class="n">{{totals.gross}}</td></tr></tbody></table>
+{{#correction}}<h3>{{labels.difference}}</h3>{{{tables.delta}}}{{/correction}}
+</div>
+<div class="foot">
+  {{#reverseCharge}}<p><strong>{{reverseCharge}}</strong></p>{{/reverseCharge}}
+  {{#seller.exempt}}<p>{{labels.exemptNote}}: {{seller.exemptionBasis}}</p>{{/seller.exempt}}
+  {{#fx}}<p>{{fx.text}}</p>{{/fx}}
+  {{#notes}}<p>{{notes}}</p>{{/notes}}
+</div>
+</body></html>

@@ -19,6 +19,8 @@ const templateId = {
   schema: { anyOf: [ref("Uuid"), { type: "string", enum: ["builtin", "builtin-en"] }] },
 };
 
+const gallerySlug = { name: "slug", in: "path", required: true, schema: { type: "string", enum: ["rejestr", "rachunek", "saldo", "wyciag", "kontrast"] } };
+
 const lineInput = object(
   {
     name: str(256, { minLength: 1 }),
@@ -128,6 +130,7 @@ export const invoices: ModuleSpec = {
       email: { type: "string" },
       vatStatus: { type: "string", enum: ["vat", "exempt"] },
       exemptionBasis: { type: "string" },
+      logo: { type: "string", description: "PNG, JPEG or WebP data URI, or empty." },
       confirmedAt: nullable(ref("Instant")),
     }),
     Buyer: object({
@@ -217,6 +220,7 @@ export const invoices: ModuleSpec = {
       versionId: { ...nullable(ref("Uuid")), description: "Null for built-in templates." },
       updatedAt: ref("Instant"),
     }),
+    GalleryTemplate: object({ slug: { type: "string" }, name: { type: "string" }, description: { type: "string" } }),
     InvoiceTemplateDetail: { allOf: [ref("InvoiceTemplate"), object({ html: { type: "string" } })] },
     KsefSubmission: object(
       {
@@ -300,8 +304,9 @@ export const invoices: ModuleSpec = {
               bankAccount: str(40, { description: "Whitespace is removed." }),
               vatStatus: { type: "string", enum: ["vat", "exempt"] },
               exemptionBasis: str(256, { description: "Required when vatStatus is exempt." }),
+              logo: str(200000, { description: "`data:image/(png|jpeg|webp);base64,...`; SVG and URLs are refused. Empty or omitted removes the logo." }),
             },
-            ["addressLine2", "email", "bankAccount", "exemptionBasis"],
+            ["addressLine2", "email", "bankAccount", "exemptionBasis", "logo"],
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
@@ -556,6 +561,32 @@ export const invoices: ModuleSpec = {
         operationId: "createInvoiceTemplate",
         requestBody: jsonBody(object({ ...templateFields, language: { ...language, default: "pl" } }, ["language"])),
         responses: { 201: jsonResponse(ref("InvoiceTemplateDetail"), "Created"), ...errors(400, 401, 403, 409) },
+      },
+    },
+    "/invoicing/templates/gallery": {
+      get: {
+        tags,
+        summary: "List ready-made template designs",
+        operationId: "listInvoiceTemplateGallery",
+        responses: { 200: jsonResponse(object({ gallery: arrayOf(ref("GalleryTemplate")) })), ...errors(401) },
+      },
+    },
+    "/invoicing/templates/gallery/{slug}": {
+      get: {
+        tags,
+        summary: "Get a ready-made template design with its source",
+        operationId: "getInvoiceTemplateGalleryItem",
+        parameters: [gallerySlug],
+        responses: { 200: jsonResponse({ allOf: [ref("GalleryTemplate"), object({ html: { type: "string" } })] }), ...errors(401, 404) },
+      },
+      post: {
+        tags,
+        summary: "Add a ready-made design to the owner's templates",
+        description: "Creates a template named after the design, with ` (EN)` for English; a taken name gets ` 2`, ` 3`...",
+        operationId: "installInvoiceTemplateGalleryItem",
+        parameters: [gallerySlug],
+        requestBody: jsonBody(object({ language: { ...language, default: "pl" } }, ["language"])),
+        responses: { 201: jsonResponse(ref("InvoiceTemplateDetail"), "Created"), ...errors(400, 401, 403, 404, 409) },
       },
     },
     "/invoicing/templates/{id}": {

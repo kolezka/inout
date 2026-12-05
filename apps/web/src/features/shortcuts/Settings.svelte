@@ -16,7 +16,29 @@
   let shortcut = $state<{ url: string | null; host: string }>({ url: null, host: "" });
   let label = $state("iPhone");
   let shownToken = $state<{ label: string; token: string } | null>(null);
-  let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", email: "", vatStatus: "vat", exemptionBasis: "" });
+  let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", email: "", vatStatus: "vat", exemptionBasis: "", logo: "" });
+  let logoError = $state("");
+  // Base64 grows the file by 4/3; this keeps the data URI under the server limit of 200000 characters.
+  const LOGO_MAX_BYTES = 140_000;
+  function pickLogo(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    logoError = "";
+    if (!file) return;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      logoError = "Logo musi być plikiem PNG, JPEG lub WebP.";
+      return;
+    }
+    if (file.size > LOGO_MAX_BYTES) {
+      logoError = `Logo jest za duże (${Math.round(file.size / 1024)} KB). Maksymalnie 140 KB.`;
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => (seller.logo = String(reader.result));
+    reader.onerror = () => (logoError = "Nie udało się wczytać pliku.");
+    reader.readAsDataURL(file);
+  }
   let sellerConfirmed = $state<string | null>(null);
   let env = $state("test");
   let error = $state("");
@@ -122,6 +144,14 @@
             <div class="sf"><label for="sa1">Adres</label><input id="sa1" bind:value={seller.addressLine1} required /></div>
             <div class="sf"><label for="sa2">Adres c.d.</label><input id="sa2" bind:value={seller.addressLine2} /></div>
             <div class="sf full"><label for="sb">Konto bankowe</label><input id="sb" bind:value={seller.bankAccount} /></div>
+            <div class="sf full">
+              <label for="slogo">Logo</label>
+              {#if seller.logo}
+                <div class="split" style="align-items:center"><img src={seller.logo} alt="Logo firmy" style="max-height:40px;max-width:160px;object-fit:contain" data-testid="seller-logo-preview" /><button type="button" class="textbtn" onclick={() => (seller.logo = "")}>Usuń logo</button></div>
+              {/if}
+              <input id="slogo" type="file" accept="image/png,image/jpeg,image/webp" onchange={pickLogo} data-testid="seller-logo" />
+              {#if logoError}<p class="error" role="alert">{logoError}</p>{:else}<span class="footnote sec">PNG, JPEG lub WebP do 140 KB. Pokazują je szablony z galerii; zapisz dane, aby zmiana trafiła na nowe faktury.</span>{/if}
+            </div>
           </div>
           <div class="sform-f">
             <span class="footnote sec">{sellerConfirmed ? "Dane potwierdzone." : "Produkcja KSeF jest zablokowana do czasu potwierdzenia danych."} Zmiana danych nie zmienia wystawionych faktur.</span>

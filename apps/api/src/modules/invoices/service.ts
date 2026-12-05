@@ -197,7 +197,7 @@ export async function deleteDraft(db: Db, id: string) {
 }
 
 function sellerSnap(s: any): PartySnapshot {
-  return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis };
+  return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, ...(s.logo ? { logo: s.logo } : {}) };
 }
 // Domestic snapshots keep exactly the old shape, so documents and XML of Polish buyers do not change.
 function buyerSnap(b: any): PartySnapshot {
