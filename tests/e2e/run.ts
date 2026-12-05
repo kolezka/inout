@@ -707,6 +707,31 @@ try {
     await page.waitFor("document.querySelector('[data-testid=sys-retention]')?.value === '30'");
   });
 
+  await step("settings: create an agent token, call MCP with it, revoke it", async () => {
+    await page.viewport(390, 844, true);
+    await page.click(".tabbar .tab", "Ustawienia");
+    await page.waitFor("!!document.querySelector('[data-testid=add-agent]')");
+    await page.click("[data-testid=add-agent]");
+    await page.waitFor("/agt_[A-Za-z0-9_-]{40,}/.test(document.querySelector('[data-testid=agent-token]')?.textContent ?? '')");
+    await page.eval("document.querySelector('[data-testid=agent-token]').scrollIntoView({ block: 'start' })");
+    await layoutCheck(page, 390);
+    await page.screenshot(join(ART, "agent-token-390.png"));
+    const token = await page.eval<string>("document.querySelector('[data-testid=agent-token] .token').textContent.trim()");
+    const call = (t: string) =>
+      page.eval<any>(
+        `fetch('/api/v1/mcp', { method: 'POST', headers: { authorization: 'Bearer ${t}', 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }).then(async (r) => ({ status: r.status, body: await r.json() }))`,
+      );
+    const ok = await call(token);
+    if (ok.status !== 200 || !ok.body.result?.tools?.length) throw new Error(`mcp call ${JSON.stringify(ok)}`);
+    await page.eval("[...document.querySelectorAll('[data-testid=agent-row]')][0].querySelector('button').click()");
+    await page.click("[data-testid=confirm-ok]");
+    await page.waitFor("document.querySelector('[data-testid=agent-row]')?.textContent.includes('Odwołany')");
+    const gone = await call(token);
+    if (gone.status !== 401) throw new Error(`revoked token answered ${gone.status}`);
+    await page.click("[data-testid=agent-token] .textbtn", "Gotowe");
+    await page.viewport(1280, 860, false);
+  });
+
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
     const screens: [string, string][] = [["Pulpit", "home"], ["Wpisy", "entries"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
     for (const dark of [false, true]) {
