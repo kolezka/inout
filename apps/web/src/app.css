@@ -538,3 +538,5 @@ main:has(.fab) { padding-bottom: calc(env(safe-area-inset-bottom) + 136px); }
 .bank-new label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .bank-prev { display: flex; gap: 8px; align-items: center; }
 .bank-prev .grow { min-width: 0; flex: 1; }
+.bank-conn { display: flex; gap: 12px; align-items: center; }
+.bank-conn .grow { min-width: 0; flex: 1; }

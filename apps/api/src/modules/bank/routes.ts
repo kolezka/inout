@@ -5,6 +5,7 @@ import { fail, obj, oneOf, str, uuid } from "../../../../../packages/contracts/s
 import { SCOPES } from "../../../../../packages/domain/src/ledger.ts";
 import { MAX_FILE, rawFile } from "../../uploads.ts";
 import { sourceOf } from "../invoices/events.ts";
+import { finishConnection, listAspsps, listConnections, startConnection, syncConnection } from "./sync.ts";
 import { createAccount, createFromRow, eachItem, ignoreRow, importFile, listAccounts, markTransfer, matchRow, reviewCount, reviewQueue, settleFromRow } from "./service.ts";
 
 const PROVIDERS = ["revolut", "wise", "millennium", "other"] as const;
@@ -60,6 +61,37 @@ export function bankRoutes() {
     const res = await importFile(c.get("deps"), id, bytes, dryRun);
     return c.json(res, dryRun ? 200 : 201);
   });
+
+  const nowOf = (c: { get(k: "deps"): Env["Variables"]["deps"] }) => c.get("deps").config.now?.() ?? new Date();
+  const country = (v: unknown, field: string) => {
+    const s = typeof v === "string" ? v.trim().toUpperCase() : "";
+    if (!/^[A-Z]{2}$/.test(s)) throw fail("validation_failed", `${field} must be a 2-letter country code`, 400, { field });
+    return s;
+  };
+
+  r.get("/connections", async (c) => c.json(await listConnections(c.get("deps"), nowOf(c))));
+  r.get("/aspsps", async (c) => c.json({ aspsps: await listAspsps(c.get("deps"), country(c.req.query("country"), "country")) }));
+
+  r.post("/connections", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    const aspspName = str(o, "aspspName", { min: 1, max: 200 })!;
+    const res = await startConnection(c.get("deps"), { aspspName, aspspCountry: country(o.aspspCountry, "aspspCountry"), psuType: oneOf(o, "psuType", ["personal", "business"] as const, "personal") }, nowOf(c));
+    return c.json(res, 201);
+  });
+
+  // The bank sends the browser to /bank/callback (the web app), which posts here with the session cookie.
+  r.post("/connections/callback", async (c) => {
+    const o = obj(await c.req.json().catch(() => null));
+    const state = str(o, "state", { min: 1, max: 200 })!;
+    const res = await finishConnection(
+      c.get("deps"),
+      { state, code: str(o, "code", { max: 2000, optional: true }) ?? null, error: str(o, "error", { max: 200, optional: true }) ?? null, errorDescription: str(o, "errorDescription", { max: 1000, optional: true }) ?? null },
+      nowOf(c),
+    );
+    return c.json(res);
+  });
+
+  r.post("/connections/:id/sync", async (c) => c.json(await syncConnection(c.get("deps"), uuid(c.req.param("id"), "id"), nowOf(c))));
 
   r.get("/review", async (c) => c.json(await reviewQueue(c.get("deps").db)));
   r.get("/review/count", async (c) => c.json({ count: await reviewCount(c.get("deps").db) }));

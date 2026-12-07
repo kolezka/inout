@@ -12,6 +12,7 @@ import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
+import type { EnableBankingApi } from "../../apps/api/src/modules/bank/enable-banking.ts";
 import type { ChatRequest, ExtractRequest, InsightsProvider, RawExtraction } from "../../integrations/ai/provider.ts";
 
 setQuiet(true);
@@ -168,7 +169,28 @@ const fakeAi: InsightsProvider = {
 };
 const extractSeen: ExtractRequest[] = [];
 const IMPORTED_BUYER_NIP = generateSyntheticNip();
-const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
+// Stands in for Enable Banking: the consent URL is our own /bank/callback, as if the bank had sent the browser back.
+const bankApi: EnableBankingApi = {
+  async aspsps(country) {
+    return [{ name: "Mock Bank e2e", country, psu_types: ["personal", "business"], maximum_consent_validity: 90 * 86400 }];
+  },
+  async startAuth(b) {
+    return { url: `${b.redirect_url}?code=e2e-code&state=${encodeURIComponent(b.state)}` };
+  },
+  async createSession() {
+    return {
+      session_id: "e2e-session",
+      accounts: [{ uid: "e2e-uid", identification_hash: "e2e-hash", name: "Konto e2e", currency: "PLN" }],
+      aspsp: { name: "Mock Bank e2e", country: "PL" },
+      access: { valid_until: new Date(Date.now() + 90 * 86400_000).toISOString() },
+    };
+  },
+  async transactions(_uid, q) {
+    const t = { entry_reference: "e2e-sync-1", transaction_amount: { currency: "PLN", amount: "21.37" }, credit_debit_indicator: "DBIT" as const, status: "BOOK", booking_date: q.dateTo, creditor: { name: "Sklep sync e2e" } };
+    return { transactions: [t], continuation_key: null };
+  },
+};
+const app = createApp({ db, pdf, bankApi, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
 const page = browser.page;
@@ -761,6 +783,28 @@ try {
     await page.fill("[data-testid=sys-retention]", "");
     await page.click("[data-testid=sys-save]");
     await page.waitFor("document.querySelector('[data-testid=sys-retention]')?.value === '30'");
+  });
+
+  await step("bank sync: connect through the consent redirect, sync, and the row waits for review", async () => {
+    await page.goto(`${ORIGIN}/#entries/import`);
+    await page.waitFor("document.querySelector('[data-testid=bank-connect-aspsp]')?.value === 'Mock Bank e2e'");
+    await page.click("[data-testid=bank-connect-start]");
+    await page.waitFor("location.pathname === '/' && location.hash === '#entries/import' && !!document.querySelector('[data-testid=bank-connect-note]')?.textContent.includes('Połączono Mock Bank e2e: konta 1')");
+    await page.waitFor("document.querySelector('[data-testid=bank-connection-status]')?.textContent.trim() === 'Aktywne'");
+    await page.click("[data-testid=bank-sync]");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-connect-note]')?.textContent.includes('nowe transakcje 1')");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-connection]')?.textContent.includes('Ostatnia synchronizacja') && !document.querySelector('[data-testid=bank-connection]').textContent.includes('jeszcze nie')");
+    const rows = await db`select b.external_id, b.status, b.amount_minor from bank_transactions b join bank_accounts a on a.id = b.bank_account_id where a.connection_id is not null`;
+    const got = JSON.stringify(rows.map((r: any) => [r.external_id, r.status, Number(r.amount_minor)]));
+    if (got !== '[["e2e-sync-1","new",-2137]]') throw new Error(`synced rows: ${got}`);
+    // Leaving and reopening the screen must not replay the already used callback.
+    await page.eval("(location.hash = '#entries', 1)");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-import]')");
+    await page.eval("(location.hash = '#entries/import', 1)");
+    await page.waitFor("document.querySelector('[data-testid=bank-connection-status]')?.textContent.trim() === 'Aktywne'");
+    await Bun.sleep(300);
+    const err = await page.eval<string | null>("document.querySelector('[data-testid=bank-connect-error]')?.textContent ?? null");
+    if (err !== null) throw new Error(`callback replayed on reopen: ${err}`);
   });
 
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
