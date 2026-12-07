@@ -14,7 +14,7 @@
 
   let buyers = $state<any[]>([]);
   let seller = $state<any>(null);
-  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
+  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
   let version = $state(0);
   let preview = $state<any>(null);
   let error = $state("");
@@ -80,7 +80,7 @@
         const inv = await get(`/invoicing/invoices/${id}`);
         version = inv.version;
         isCorrection = inv.kind === "correction";
-        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", lines: inv.lines.map((l: any) => ({ ...l })), templateId: inv.templateId ?? "" };
+        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", splitPayment: !!inv.splitPayment, saleKind: inv.saleKind ?? "service", lines: inv.lines.map((l: any) => ({ ...l })), templateId: inv.templateId ?? "" };
       } else if (correctionOf) {
         isCorrection = true;
         d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate })) };
@@ -122,9 +122,9 @@
     e.preventDefault();
     busy = true;
     error = "";
-    // Corrections inherit currency and language; an empty language means the buyer's default.
-    const { currency, language, ...rest } = d;
-    const body = isCorrection ? rest : { ...rest, currency, ...(language ? { language } : {}) };
+    // Corrections inherit currency, language, split payment and sale kind; an empty language means the buyer's default.
+    const { currency, language, splitPayment, saleKind, ...rest } = d;
+    const body = isCorrection ? rest : { ...rest, currency, splitPayment, saleKind, ...(language ? { language } : {}) };
     try {
       if (id) {
         await put(`/invoicing/invoices/${id}`, { ...body, version });
@@ -233,6 +233,18 @@
         {/if}
       </div>
     </section>
+    {#if !isCorrection}
+      <section>
+        <div class="group-h">Inne</div>
+        <div class="group">
+          <div class="row"><label for="mpp">Mechanizm podzielonej płatności</label><input id="mpp" type="checkbox" bind:checked={d.splitPayment} data-testid="invoice-split-payment" /></div>
+          <div class="row">
+            <label for="sk">Rodzaj sprzedaży</label>
+            <select id="sk" bind:value={d.saleKind} data-testid="invoice-sale-kind"><option value="service">Usługa</option><option value="goods">Towar</option></select>
+          </div>
+        </div>
+      </section>
+    {/if}
     {#if correctionOf || d.correctionReason}
       <section>
         <div class="group-h">Przyczyna korekty</div>
