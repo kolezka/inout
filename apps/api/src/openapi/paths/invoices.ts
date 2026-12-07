@@ -28,8 +28,12 @@ const lineInput = object(
     quantity: { type: "string", description: "Positive decimal, up to 6 fraction digits.", example: "1.5" },
     unitNetPrice: { type: "string", description: "Non-negative decimal, up to 8 fraction digits.", example: "1500.00" },
     vatRate: ref("VatRate"),
+    lumpSumRate: {
+      ...nullable(ref("LumpSumRate")),
+      description: "Ryczałt rate. Omitted on a new invoice: the seller's default when the seller is on lump_sum. Null: no rate. Corrections take the lines as sent.",
+    },
   },
-  ["unit"],
+  ["unit", "lumpSumRate"],
 );
 
 const draftFields: Record<string, Schema> = {
@@ -82,6 +86,8 @@ export const invoices: ModuleSpec = {
   schemas: {
     VatRate: { type: "string", enum: [...SUPPORTED_VAT_RATES], description: "`np I`: service outside Poland. `np II`: B2B service to an EU taxable person. `zw` only for VAT-exempt sellers." },
     SettlementStatus: { type: "string", enum: ["unpaid", "partially_paid", "paid", "nothing_due"] },
+    LumpSumRate: { type: "string", enum: ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"], description: "Ryczałt od przychodów ewidencjonowanych, percent. Not sent to KSeF and not printed by built-in templates." },
+    IncomeTaxForm: { type: "string", enum: ["none", "lump_sum", "scale", "linear"] },
     InvoiceLineInput: lineInput,
     InvoiceLine: object(
       {
@@ -90,11 +96,12 @@ export const invoices: ModuleSpec = {
         quantity: { type: "string" },
         unitNetPrice: { type: "string" },
         vatRate: ref("VatRate"),
+        lumpSumRate: { ...ref("LumpSumRate"), description: "Present only when the line has a rate." },
         netMinor: ref("AmountMinor"),
         vatMinor: { type: "integer", description: "Invoice detail only. For display: the invoice VAT is computed per rate, so line amounts may not add up to it exactly." },
         grossMinor: { type: "integer", description: "Invoice detail only." },
       },
-      ["vatMinor", "grossMinor"],
+      ["lumpSumRate", "vatMinor", "grossMinor"],
     ),
     InvoiceRateTotal: object({ vatRate: ref("VatRate"), netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } }),
     InvoiceTotals: object(
@@ -140,6 +147,8 @@ export const invoices: ModuleSpec = {
       bankName: { type: "string" },
       swift: { type: "string" },
       signatoryName: { type: "string" },
+      incomeTaxForm: ref("IncomeTaxForm"),
+      lumpSumRate: { ...nullable(ref("LumpSumRate")), description: "Default rate for new lines; set only when incomeTaxForm is lump_sum." },
       email: { type: "string" },
       vatStatus: { type: "string", enum: ["vat", "exempt"] },
       exemptionBasis: { type: "string" },
@@ -213,6 +222,10 @@ export const invoices: ModuleSpec = {
       pln: {
         ...nullable(object({ netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } })),
         description: "Totals in grosze at the frozen `fx` rate, rounded half up. Null when `fx` is null. Used for both the VAT and the PIT rate.",
+      },
+      lumpSumTaxMinor: {
+        ...nullable({ type: "integer" }),
+        description: "Estimated ryczałt in PLN grosze: each line's net (in PLN at `fx` for a foreign invoice) times its rate, rounded half away from zero per line. Null when no line has a rate, for corrections, and for a foreign invoice without `fx`.",
       },
       amountInWords: { type: "string", description: "Amount due in words in the invoice language, e.g. `dziewięć tysięcy sto sześćdziesiąt sześć USD 66/100`. Corrections use their amount due; a negative amount starts with `minus`.", example: "nine thousand one hundred sixty-six USD 66/100" },
       lines: arrayOf(ref("InvoiceLine")),
@@ -331,11 +344,13 @@ export const invoices: ModuleSpec = {
               bankName: str(100),
               swift: { ...str(11, { description: "BIC, 8 or 11 characters; upper-cased." }), pattern: "^[A-Za-z]{6}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?$" },
               signatoryName: str(100, { description: "Printed under Podpisy." }),
+              incomeTaxForm: { ...ref("IncomeTaxForm"), description: "Defaults to none." },
+              lumpSumRate: { ...nullable(ref("LumpSumRate")), description: "Kept only when incomeTaxForm is lump_sum." },
               vatStatus: { type: "string", enum: ["vat", "exempt"] },
               exemptionBasis: str(256, { description: "Required when vatStatus is exempt." }),
               logo: str(200000, { description: "`data:image/(png|jpeg|webp);base64,...`; SVG and URLs are refused. Empty or omitted removes the logo." }),
             },
-            ["addressLine2", "email", "bankAccount", "bankName", "swift", "signatoryName", "exemptionBasis", "logo"],
+            ["addressLine2", "email", "bankAccount", "bankName", "swift", "signatoryName", "incomeTaxForm", "lumpSumRate", "exemptionBasis", "logo"],
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },

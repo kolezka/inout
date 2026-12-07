@@ -12,6 +12,7 @@ import {
   numberingPeriod,
   settlement,
   totalsFromLines,
+  lumpSumTaxMinor,
   type ComputedLine,
   type InvoiceTotals,
   type LineInput,
@@ -81,7 +82,7 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     placeOfIssue: get("placeOfIssue").slice(0, 100),
     paymentMethod: pm,
     notes,
-    lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? "") })),
+    lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? ""), lumpSumRate: lumpSumRateInput(l?.lumpSumRate) })),
     templateId: o.templateId ? uuid(o.templateId, "templateId") : null,
   };
   if (o.currency !== undefined && o.currency !== null) {
@@ -109,21 +110,27 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
   return d;
 }
 
+// undefined (omitted) lets a new draft take the seller's default rate; null or "" means no rate.
+function lumpSumRateInput(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  return v === null || v === "" ? null : String(v);
+}
+
 async function loadLines(tx: Db, invoiceId: string): Promise<ComputedLine[]> {
-  const rows = await tx`select name, unit, quantity::text as quantity, unit_net_price::text as unit_net_price, vat_rate, net_minor from invoice_lines where invoice_id = ${invoiceId} order by position`;
+  const rows = await tx`select name, unit, quantity::text as quantity, unit_net_price::text as unit_net_price, vat_rate, net_minor, lump_sum_rate from invoice_lines where invoice_id = ${invoiceId} order by position`;
   // Only an imported invoice can have no lines: none of the lines read from its file had a usable amount and rate.
   if (!rows.length) return [];
   // Re-normalise numeric text (postgres pads to column scale) via the domain parser.
   return rule(() =>
-    computeLines(rows.map((r: any) => ({ name: r.name, unit: r.unit, quantity: r.quantity, unitNetPrice: r.unit_net_price, vatRate: r.vat_rate }))).lines,
+    computeLines(rows.map((r: any) => ({ name: r.name, unit: r.unit, quantity: r.quantity, unitNetPrice: r.unit_net_price, vatRate: r.vat_rate, lumpSumRate: r.lump_sum_rate }))).lines,
   );
 }
 
 async function writeLines(tx: Db, invoiceId: string, lines: ComputedLine[]) {
   await tx`delete from invoice_lines where invoice_id = ${invoiceId}`;
   for (const [i, l] of lines.entries()) {
-    await tx`insert into invoice_lines (invoice_id, position, name, unit, quantity, unit_net_price, vat_rate, net_minor)
-      values (${invoiceId}, ${i + 1}, ${l.name}, ${l.unit}, ${l.quantity}, ${l.unitNetPrice}, ${l.vatRate}, ${l.netMinor})`;
+    await tx`insert into invoice_lines (invoice_id, position, name, unit, quantity, unit_net_price, vat_rate, net_minor, lump_sum_rate)
+      values (${invoiceId}, ${i + 1}, ${l.name}, ${l.unit}, ${l.quantity}, ${l.unitNetPrice}, ${l.vatRate}, ${l.netMinor}, ${l.lumpSumRate ?? null})`;
   }
 }
 
@@ -175,8 +182,14 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?
       splitPayment = orig.split_payment;
       saleKind = orig.sale_kind;
     }
+    let lines = d.lines;
+    if (!correctedId) {
+      const [seller] = await tx`select income_tax_form, lump_sum_rate from seller_profile where id = 1`;
+      const fallback = seller?.income_tax_form === "lump_sum" ? (seller.lump_sum_rate ?? null) : null;
+      lines = lines.map((l) => (l.lumpSumRate === undefined ? { ...l, lumpSumRate: fallback } : l));
+    }
     const s = await seriesFor(tx, d.kind, env);
-    const totals = rule(() => computeLines(d.lines));
+    const totals = rule(() => computeLines(lines));
     draftRules(totals, currency, b.kind);
     const [inv] = await tx`
       insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind)
@@ -529,8 +542,10 @@ export async function invoiceDetail(db: Db, id: string) {
     // Per-line VAT is for display; the invoice VAT is computed per rate, so these may not add up to it exactly.
     lines: lines.map((l) => {
       const one = totalsFromLines([l]);
-      return { name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, netMinor: l.netMinor, vatMinor: one.vatMinor, grossMinor: one.grossMinor };
+      return { name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, ...(l.lumpSumRate ? { lumpSumRate: l.lumpSumRate } : {}), netMinor: l.netMinor, vatMinor: one.vatMinor, grossMinor: one.grossMinor };
     }),
+    // Estimate only, for VAT invoices; a foreign invoice needs its rate, which is set at issue.
+    lumpSumTaxMinor: inv.kind === "vat" && (inv.currency === "PLN" || fx) ? lumpSumTaxMinor(lines, inv.currency === "PLN" ? null : fx!.rate) : null,
     totals,
     sellerSnapshot: inv.seller_snapshot,
     buyerSnapshot: inv.buyer_snapshot,
@@ -564,7 +579,7 @@ export async function duplicateInvoice(db: Db, id: string, today: string): Promi
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
     notes: inv.notes,
-    lines: lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate })),
+    lines: lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? null })),
     templateId: inv.template_id,
     currency: inv.currency,
     language: inv.language,

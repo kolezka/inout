@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/contracts/src/index.ts";
-import { computeLines, InvoiceRuleError, isIsoDate, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
+import { computeLines, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATES, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
@@ -124,7 +124,7 @@ export function invoiceRoutes() {
     const [s] = await c.get("deps").db`select * from seller_profile where id = 1`;
     return c.json({
       seller: s
-        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, bankName: s.bank_name, swift: s.swift, signatoryName: s.signatory_name, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
+        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, bankName: s.bank_name, swift: s.swift, signatoryName: s.signatory_name, incomeTaxForm: s.income_tax_form, lumpSumRate: s.lump_sum_rate ?? null, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
         : null,
       environment: c.get("deps").config.ksefEnvironment,
     });
@@ -142,13 +142,19 @@ export function invoiceRoutes() {
     const swift = (str(o, "swift", { max: 11, optional: true }) ?? "").toUpperCase();
     if (swift && !/^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$/.test(swift)) throw fail("validation_failed", "swift must be an 8 or 11 character BIC", 400, { field: "swift" });
     const signatoryName = str(o, "signatoryName", { max: 100, optional: true }) ?? "";
+    const incomeTaxForm = String(o.incomeTaxForm ?? "none");
+    if (!["none", "lump_sum", "scale", "linear"].includes(incomeTaxForm)) throw fail("validation_failed", "incomeTaxForm must be none, lump_sum, scale or linear", 400, { field: "incomeTaxForm" });
+    const rawRate = o.lumpSumRate ?? null;
+    if (rawRate !== null && rawRate !== "" && !isLumpSumRate(rawRate)) throw fail("validation_failed", `lumpSumRate must be one of ${LUMP_SUM_RATES.join(", ")}`, 400, { field: "lumpSumRate" });
+    // A default rate only applies to ryczałt.
+    const lumpSumRate = incomeTaxForm === "lump_sum" && rawRate ? rawRate : null;
     const logo = sellerLogo(o);
     // Any edit clears the owner confirmation, so production stays blocked until re-confirmed.
     await c.get("deps").db`
-      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, bank_name, swift, signatory_name, email, vat_status, exemption_basis, logo, confirmed_at)
-      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${bankName}, ${swift}, ${signatoryName}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
+      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, bank_name, swift, signatory_name, income_tax_form, lump_sum_rate, email, vat_status, exemption_basis, logo, confirmed_at)
+      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${bankName}, ${swift}, ${signatoryName}, ${incomeTaxForm}, ${lumpSumRate}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
       on conflict (id) do update set name = excluded.name, nip = excluded.nip, address_line1 = excluded.address_line1, address_line2 = excluded.address_line2,
-        bank_account = excluded.bank_account, bank_name = excluded.bank_name, swift = excluded.swift, signatory_name = excluded.signatory_name, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
+        bank_account = excluded.bank_account, bank_name = excluded.bank_name, swift = excluded.swift, signatory_name = excluded.signatory_name, income_tax_form = excluded.income_tax_form, lump_sum_rate = excluded.lump_sum_rate, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
         logo = excluded.logo, confirmed_at = null, updated_at = now()`;
     return c.json({ ok: true });
   });

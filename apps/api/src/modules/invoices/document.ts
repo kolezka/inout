@@ -216,7 +216,7 @@ export function documentView(d: DocumentInput) {
     // A seller invoicing abroad shows its NIP with the PL prefix, as its EU VAT number.
     seller: { ...partyView(d.seller, abroad ? `PL${sellerNip}` : sellerNip, abroad ? L.euVat : L.nip), exempt: d.seller.vatStatus === "exempt" && !allRates.every(isOutOfScopeRate), exemptionBasis: d.seller.exemptionBasis ?? "", logo: d.seller.logo ?? "" },
     buyer: { ...partyView(d.buyer, displayTaxId({ ...d.buyer, kind: buyerKind }), buyerKind === "domestic" ? L.nip : buyerKind === "eu" ? L.euVat : L.foreignId), kind: buyerKind },
-    lines: d.totals.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit: l.unit, unitNetPrice: l.unitNetPrice, vatRate: f.rate(l.vatRate), net: f.money(l.netMinor) })),
+    lines: d.totals.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit: l.unit, unitNetPrice: l.unitNetPrice, vatRate: f.rate(l.vatRate), net: f.money(l.netMinor), ...(l.lumpSumRate ? { lumpSumRate: `${l.lumpSumRate}%` } : {}) })),
     rates: rates(d.totals.byRate),
     totals: amounts(d.totals),
     amountDue: { label: due >= 0 ? L.amountDue : L.amountRefund, value: f.money(Math.abs(due)) },
