@@ -135,3 +135,9 @@ const MESSAGES: Record<string, string> = {
   fx_unavailable: "Nie udało się pobrać kursu NBP. Wpisz kurs ręcznie i spróbuj ponownie.",
   ksef_original_not_accepted: "Najpierw wyślij do KSeF fakturę korygowaną i poczekaj na jej przyjęcie.",
 };
+
+/** NBP rate with the Polish decimal comma: "4.0176" gives "4,0176". */
+export const fxRateText = (rate: string): string => rate.replace(".", ",");
+
+/** "2026-11-27" gives "27.11.2026". */
+export const plDate = (iso: string): string => iso.split("-").reverse().join(".");

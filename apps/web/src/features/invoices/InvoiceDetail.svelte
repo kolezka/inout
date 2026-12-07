@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post, del, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure } from "../../lib/api.ts";
+  import { get, post, del, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
@@ -281,6 +281,7 @@
       {/if}
 
       <div class="g2">
+        <div>
         <section class="card" style="margin-top:0">
           <h2 class="card-h">Dane faktury</h2>
           <dl class="desc" style="border:0;border-radius:0">
@@ -288,12 +289,31 @@
             <div><dt>Pozycje</dt><dd>{#each inv.lines as l}<span style="display:block">{l.name || "Bez nazwy"} · {l.quantity} {l.unit} × {l.unitNetPrice} {cur === "PLN" ? "zł" : cur} · VAT {l.vatRate === "zw" ? "zw." : l.vatRate.startsWith("np") ? l.vatRate : `${l.vatRate}%`}</span>{/each}</dd></div>
             <div><dt>Netto / VAT</dt><dd class="num">{money(inv.totals?.netMinor)} / {money(inv.totals?.vatMinor)}</dd></div>
             <div><dt>Brutto</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
+            {#if inv.amountInWords}<div><dt>Słownie</dt><dd data-testid="invoice-amount-words">{inv.amountInWords}</dd></div>{/if}
+            {#if inv.pln}
+              <div><dt>VAT w PLN</dt><dd class="num" data-testid="invoice-vat-pln">{pln(inv.pln.netMinor)}</dd></div>
+              <div><dt>PIT w PLN</dt><dd class="num" data-testid="invoice-pit-pln">{pln(inv.pln.netMinor)}</dd></div>
+            {/if}
             {#if foreign || inv.language === "en"}<div><dt>Waluta / język</dt><dd>{cur} · {inv.language === "en" ? "angielski" : "polski"}</dd></div>{/if}
             {#if inv.fx}<div><dt>Kurs NBP</dt><dd class="num" data-testid="invoice-fx">{inv.fx.rate} PLN · tabela {inv.fx.tableNo} z {inv.fx.date}</dd></div>{/if}
             <div><dt>Wystawiona</dt><dd class="num">{inv.issueDate}</dd></div>
             <div><dt>Termin płatności</dt><dd class="num">{inv.dueDate}</dd></div>
           </dl>
         </section>
+        {#if inv.fx}
+          <section class="card mt" data-testid="fx-card">
+            <h2 class="card-h">Kurs walut</h2>
+            <div class="card-b g2">
+              {#each [["VAT", "fx-vat"], ["PIT", "fx-pit"]] as [kind, testid]}
+                <div data-testid={testid}>
+                  <div>Kurs {kind} waluty {cur}: <b class="num">{fxRateText(inv.fx.rate)}</b></div>
+                  <div class="footnote sec">Tabela kursów średnich NBP nr {inv.fx.tableNo} z dnia {plDate(inv.fx.date)}</div>
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
+        </div>
 
         <div>
           {#if inv.status !== "draft" && inv.settlement}

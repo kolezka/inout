@@ -1,4 +1,4 @@
-import { arrayOf, errors, jsonBody, jsonResponse, nullable, object, pathId, ref, type ModuleSpec, type Schema } from "../common.ts";
+import { arrayOf, errors, jsonBody, jsonResponse, nullable, object, pathId, query, ref, type ModuleSpec, type Schema } from "../common.ts";
 import { SUPPORTED_VAT_RATES } from "../../../../../packages/domain/src/invoices.ts";
 import { INVOICE_CURRENCIES } from "../../../../../packages/domain/src/money.ts";
 
@@ -195,6 +195,11 @@ export const invoices: ModuleSpec = {
       currency: { type: "string", enum: [...INVOICE_CURRENCIES, "EUR"], description: "EUR only on imported invoices." },
       language,
       fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
+      pln: {
+        ...nullable(object({ netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } })),
+        description: "Totals in grosze at the frozen `fx` rate, rounded half up. Null when `fx` is null. Used for both the VAT and the PIT rate.",
+      },
+      amountInWords: { type: "string", description: "Amount due in words in the invoice language, e.g. `dziewięć tysięcy sto sześćdziesiąt sześć USD 66/100`. Corrections use their amount due; a negative amount starts with `minus`.", example: "nine thousand one hundred sixty-six USD 66/100" },
       lines: arrayOf(ref("InvoiceLine")),
       totals: { ...ref("InvoiceTotals"), description: "Live totals for drafts; the frozen snapshot once issued." },
       sellerSnapshot: { ...nullable(ref("PartySnapshot")), description: "Set at issue." },
@@ -310,6 +315,20 @@ export const invoices: ModuleSpec = {
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
+      },
+    },
+    "/invoicing/fx-preview": {
+      get: {
+        tags,
+        summary: "Preview the NBP rate for invoice dates",
+        description: "The NBP table A mid rate the issue step would use: the last table before the earlier of sale and issue date. 503 `fx_unavailable` when NBP cannot answer.",
+        operationId: "previewFx",
+        parameters: [
+          { ...query("currency", { type: "string", enum: INVOICE_CURRENCIES.filter((c) => c !== "PLN") }), required: true },
+          { ...query("saleDate", ref("Date")), required: true },
+          { ...query("issueDate", ref("Date")), required: true },
+        ],
+        responses: { 200: jsonResponse(ref("InvoiceFx")), ...errors(400, 401, 503) },
       },
     },
     "/invoicing/buyers": {

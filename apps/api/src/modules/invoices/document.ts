@@ -1,4 +1,5 @@
 import { formatMoney } from "../../../../../packages/domain/src/money.ts";
+import { amountInWords } from "../../../../../packages/domain/src/words.ts";
 import type { InvoiceTotals, RateTotal } from "../../../../../packages/domain/src/invoices.ts";
 import { isOutOfScopeRate } from "../../../../../packages/domain/src/invoices.ts";
 import { displayTaxId, type BuyerKind, type DocLanguage } from "../../../../../packages/domain/src/parties.ts";
@@ -206,6 +207,7 @@ export function documentView(d: DocumentInput) {
     rates: rates(d.totals.byRate),
     totals: amounts(d.totals),
     amountDue: { label: due >= 0 ? L.amountDue : L.amountRefund, value: f.money(Math.abs(due)) },
+    amountInWords: amountInWords(Math.abs(due), currency, lang),
     reverseCharge: reverseCharge ? L.reverseCharge : "",
     fx: d.fx ? { rate: d.fx.rate, tableNo: d.fx.tableNo, date: d.fx.date, text: `${L.fx}: 1 ${currency} = ${lang === "pl" ? d.fx.rate.replace(".", ",") : d.fx.rate} PLN, ${L.fxTable} ${d.fx.tableNo} (${d.fx.date})` } : null,
     correction: d.correction

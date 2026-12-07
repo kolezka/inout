@@ -18,7 +18,8 @@ import {
   type RateTotal,
   type VatRate,
 } from "../../../../../packages/domain/src/invoices.ts";
-import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
+import { minorToDecimalString, toPlnMinor } from "../../../../../packages/domain/src/money.ts";
+import { amountInWords } from "../../../../../packages/domain/src/words.ts";
 import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
@@ -469,6 +470,10 @@ export async function invoiceDetail(db: Db, id: string) {
     from invoice_payments p join transactions t on t.id = p.transaction_id where p.invoice_id = ${id} order by t.occurred_at`;
   const corrections = await db`select id, number, status, amount_due_minor from invoices where corrected_invoice_id = ${id} order by created_at`;
   const settle = inv.status === "issued" && inv.kind === "vat" ? await settlementOf(db, id) : null;
+  const totals = inv.status === "issued" ? inv.totals_snapshot : liveTotals;
+  const fx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : null;
+  // A draft correction has no stored amount due yet; its live delta is the same figure the issue step will store.
+  const amountDue = inv.amount_due_minor != null ? Number(inv.amount_due_minor) : inv.kind === "correction" ? correctionDelta(await currentStateOf(db, inv.corrected_invoice_id), liveTotals).grossMinor : totals.grossMinor;
   return {
     id: inv.id,
     kind: inv.kind,
@@ -490,9 +495,11 @@ export async function invoiceDetail(db: Db, id: string) {
     notes: inv.notes,
     currency: inv.currency,
     language: inv.language,
-    fx: inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no, date: isoDate(inv.fx_date) } : null,
+    fx,
+    pln: fx ? { netMinor: toPlnMinor(totals.netMinor, fx.rate), vatMinor: toPlnMinor(totals.vatMinor, fx.rate), grossMinor: toPlnMinor(totals.grossMinor, fx.rate) } : null,
+    amountInWords: amountInWords(amountDue, inv.currency, inv.language),
     lines: lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, netMinor: l.netMinor })),
-    totals: inv.status === "issued" ? inv.totals_snapshot : liveTotals,
+    totals,
     sellerSnapshot: inv.seller_snapshot,
     buyerSnapshot: inv.buyer_snapshot,
     documentSha256: inv.document_sha256,

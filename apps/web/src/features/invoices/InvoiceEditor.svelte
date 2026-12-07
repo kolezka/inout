@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { get, post, put, del, money, errorText, ApiFailure } from "../../lib/api.ts";
+  import { get, post, put, del, money, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { parseTaxId } from "../../../../../packages/domain/src/parties.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
@@ -45,6 +45,29 @@
   $effect(() => {
     // Switching to a foreign currency drops rates it cannot use.
     if (d.currency !== "PLN") for (const l of d.lines) if (!FOREIGN_RATES.includes(l.vatRate)) l.vatRate = "np I";
+  });
+
+  // The rate the issue step would freeze for these dates. Corrections repeat the original rate, so no preview.
+  let fxPreview = $state<{ rate: string; tableNo: string; date: string } | null>(null);
+  let fxPreviewFailed = $state(false);
+  $effect(() => {
+    const { currency, saleDate, issueDate } = d;
+    fxPreview = null;
+    fxPreviewFailed = false;
+    if (isCorrection || currency === "PLN" || !saleDate || !issueDate) return;
+    let stale = false;
+    const t = setTimeout(async () => {
+      try {
+        const r = await get(`/invoicing/fx-preview?currency=${encodeURIComponent(currency)}&saleDate=${saleDate}&issueDate=${issueDate}`);
+        if (!stale) fxPreview = r;
+      } catch {
+        if (!stale) fxPreviewFailed = true;
+      }
+    }, 400);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
   });
 
   onMount(async () => {
@@ -187,7 +210,10 @@
             </select>
           </div>
         </div>
-        {#if d.currency !== "PLN"}<p class="group-f">Faktura w {d.currency} może mieć tylko stawki np I (usługa poza UE) lub np II (nabywca z UE, odwrotne obciążenie). Kurs NBP zostanie pobrany przy wystawieniu.</p>{/if}
+        {#if d.currency !== "PLN"}<p class="group-f">Faktura w {d.currency} może mieć tylko stawki np I (usługa poza UE) lub np II (nabywca z UE, odwrotne obciążenie). Kurs NBP zostanie zamrożony przy wystawieniu.</p>
+          {#if fxPreview}<p class="group-f" data-testid="fx-preview">Kurs NBP {d.currency}: {fxRateText(fxPreview.rate)} PLN (tabela {fxPreview.tableNo}, z {plDate(fxPreview.date)})</p>
+          {:else if fxPreviewFailed}<p class="group-f" data-testid="fx-preview-failed">Nie udało się teraz pobrać kursu NBP. Spróbujemy ponownie przy wystawieniu.</p>{/if}
+        {/if}
       </section>
     {/if}
     <section>

@@ -2,10 +2,11 @@ import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/contracts/src/index.ts";
-import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
+import { computeLines, InvoiceRuleError, isIsoDate, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
-import { addPayment, buildPreview, createDraft, deleteDraft, importedNoDocument, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
+import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, importedNoDocument, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -102,6 +103,21 @@ export function invoiceRoutes() {
       if (e instanceof InvoiceRuleError) throw fail("validation_failed", e.message, 400, e.field ? { field: e.field } : undefined);
       throw e;
     }
+  });
+
+  // The NBP rate the issue step would use for these dates; the editor shows it before issue.
+  r.get("/fx-preview", async (c) => {
+    const currency = c.req.query("currency");
+    if (!isInvoiceCurrency(currency) || currency === "PLN") throw fail("validation_failed", "currency must be a supported foreign currency", 400, { field: "currency" });
+    const dates: Record<string, string> = {};
+    for (const k of ["saleDate", "issueDate"]) {
+      const v = c.req.query(k);
+      if (!isIsoDate(v)) throw fail("validation_failed", `${k} must be YYYY-MM-DD`, 400, { field: k });
+      dates[k] = v;
+    }
+    const fx = c.get("deps").fx;
+    if (!fx) throw fail("fx_unavailable", "No exchange-rate source configured", 503);
+    return c.json(await fx(currency, fxReferenceDate(dates.saleDate!, dates.issueDate!)));
   });
 
   r.get("/seller", async (c) => {
