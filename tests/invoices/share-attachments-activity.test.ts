@@ -223,6 +223,29 @@ describe("attachments", () => {
   });
 });
 
+describe("deleting a draft", () => {
+  test("a draft is deleted and then 404; an issued invoice is refused and kept", async () => {
+    const id = await draft();
+    const del = await c.del(`${API}/invoices/${id}`);
+    expect(del.status).toBe(200);
+    expect(del.body).toEqual({ ok: true });
+    expect((await c.get(`${API}/invoices/${id}`)).status).toBe(404);
+    const issuedId = await issued();
+    const refused = await c.del(`${API}/invoices/${issuedId}`);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error.code).toBe("invoice_frozen");
+    expect((await ctx.db`select status from invoices where id = ${issuedId}`)[0]?.status).toBe("issued");
+  });
+
+  test("a deleted draft takes its attachments and events with it", async () => {
+    const id = await draft();
+    expect((await attach(id, PDF, "a.pdf")).status).toBe(201);
+    expect((await c.del(`${API}/invoices/${id}`)).status).toBe(200);
+    expect((await ctx.db`select count(*)::int as n from invoice_attachments where invoice_id = ${id}`)[0].n).toBe(0);
+    expect((await ctx.db`select count(*)::int as n from invoice_events where invoice_id = ${id}`)[0].n).toBe(0);
+  });
+});
+
 describe("activity", () => {
   test("events with source, newest first", async () => {
     const id = await issued();
