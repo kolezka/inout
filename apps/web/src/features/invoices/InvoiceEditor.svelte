@@ -14,6 +14,9 @@
 
   let buyers = $state<any[]>([]);
   let seller = $state<any>(null);
+  const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"];
+  // Also shown when a line already has a rate, so it stays editable after the seller changes tax form.
+  const showLumpSum = $derived(seller?.incomeTaxForm === "lump_sum" || d.lines.some((l: any) => l.lumpSumRate));
   let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
   let version = $state(0);
   let preview = $state<any>(null);
@@ -76,14 +79,16 @@
       buyers = b.buyers;
       templates = t.templates.filter((x: any) => !x.builtin);
       seller = s.seller;
+      // A new draft starts with the seller's default ryczałt rate; the editor then always sends the rate it shows.
+      if (!id && !correctionOf && seller?.incomeTaxForm === "lump_sum") d.lines = d.lines.map((l: any) => ({ ...l, lumpSumRate: seller.lumpSumRate ?? "" }));
       if (id) {
         const inv = await get(`/invoicing/invoices/${id}`);
         version = inv.version;
         isCorrection = inv.kind === "correction";
-        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", splitPayment: !!inv.splitPayment, saleKind: inv.saleKind ?? "service", lines: inv.lines.map((l: any) => ({ ...l })), templateId: inv.templateId ?? "" };
+        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", splitPayment: !!inv.splitPayment, saleKind: inv.saleKind ?? "service", lines: inv.lines.map((l: any) => ({ ...l, lumpSumRate: l.lumpSumRate ?? "" })), templateId: inv.templateId ?? "" };
       } else if (correctionOf) {
         isCorrection = true;
-        d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate })) };
+        d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? "" })) };
       }
     } catch (e) {
       error = errorText(e);
@@ -264,11 +269,17 @@
             <label for="v{i}">VAT</label>
             <select id="v{i}" bind:value={l.vatRate} data-testid="line-rate">{#each rates as r}<option value={r}>{rateLabel(r)}</option>{/each}</select>
           </div>
+          {#if showLumpSum}
+            <div class="row">
+              <label for="lr{i}">Ryczałt</label>
+              <select id="lr{i}" bind:value={l.lumpSumRate} data-testid="line-lump-sum-rate"><option value="">Brak</option>{#each LUMP_SUM_RATES as r}<option value={r}>{r.replace(".", ",")}%</option>{/each}</select>
+            </div>
+          {/if}
           {#if d.lines.length > 1}<button type="button" class="row textbtn" style="color:var(--bad)" onclick={() => d.lines.splice(i, 1)}>Usuń pozycję</button>{/if}
         </div>
       </section>
     {/each}
-    <button type="button" class="btn secondary block dashed" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: d.currency === "PLN" ? "23" : "np I" })}>Dodaj pozycję</button>
+    <button type="button" class="btn secondary block dashed" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: d.currency === "PLN" ? "23" : "np I", ...(seller?.incomeTaxForm === "lump_sum" ? { lumpSumRate: seller.lumpSumRate ?? "" } : {}) })}>Dodaj pozycję</button>
     <section>
       <div class="group-h">Podsumowanie (liczone przez serwer)</div>
       <div class="group" data-testid="preview">

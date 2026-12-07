@@ -150,6 +150,7 @@
     new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Europe/Warsaw" }).format(new Date(iso));
   const sellerInfo = $derived(inv?.sellerSnapshot ?? liveSeller);
   // An issued correction holds the delta as its totals; the lines table sums the state after correction.
+  const hasLumpSum = $derived(!!inv?.lines?.some((l: any) => l.lumpSumRate));
   const linesTotal = $derived(inv?.totals?.after ?? inv?.totals ?? { netMinor: 0, vatMinor: 0, grossMinor: 0 });
   const SETTLE: Record<string, string> = { unpaid: "Nieopłacona", partially_paid: "Opłacona częściowo", paid: "Opłacona", nothing_due: "Brak należności" };
   const today = warsawDay(new Date());
@@ -337,7 +338,7 @@
             <h2 class="card-h">Pozycje{#if inv.kind === "correction"}<span class="footnote sec" style="font-weight:400">stan po korekcie</span>{/if}</h2>
             <div style="overflow-x:auto">
               <table class="lines" data-testid="lines">
-                <thead><tr><th>Nazwa produktu</th><th class="num">Ilość</th><th>J.m.</th><th class="num">Cena netto</th><th class="num">Wartość netto</th><th class="num">VAT</th><th class="num">Kwota VAT</th><th class="num">Wartość brutto</th></tr></thead>
+                <thead><tr><th>Nazwa produktu</th><th class="num">Ilość</th><th>J.m.</th><th class="num">Cena netto</th><th class="num">Wartość netto</th><th class="num">VAT</th>{#if hasLumpSum}<th class="num">Ryczałt</th>{/if}<th class="num">Kwota VAT</th><th class="num">Wartość brutto</th></tr></thead>
                 <tbody>
                   {#each inv.lines as l}
                     <tr>
@@ -347,13 +348,14 @@
                       <td class="num">{l.unitNetPrice.replace(".", ",")} {cur === "PLN" ? "zł" : cur}</td>
                       <td class="num">{money(l.netMinor)}</td>
                       <td class="num">{rateText(l.vatRate)}</td>
+                      {#if hasLumpSum}<td class="num" data-testid="line-lump-sum-rate">{l.lumpSumRate ? `${l.lumpSumRate.replace(".", ",")}%` : ""}</td>{/if}
                       <td class="num">{money(l.vatMinor)}</td>
                       <td class="num">{money(l.grossMinor)}</td>
                     </tr>
                   {/each}
                 </tbody>
                 <tfoot>
-                  <tr data-testid="lines-total"><td colspan="4"><b>Razem</b></td><td class="num">{money(linesTotal.netMinor)}</td><td></td><td class="num">{money(linesTotal.vatMinor)}</td><td class="num">{money(linesTotal.grossMinor)}</td></tr>
+                  <tr data-testid="lines-total"><td colspan="4"><b>Razem</b></td><td class="num">{money(linesTotal.netMinor)}</td><td></td>{#if hasLumpSum}<td></td>{/if}<td class="num">{money(linesTotal.vatMinor)}</td><td class="num">{money(linesTotal.grossMinor)}</td></tr>
                 </tfoot>
               </table>
             </div>
@@ -375,6 +377,7 @@
               {#if inv.settlement}<div><dt>Zapłacono</dt><dd class="num" data-testid="summary-paid">{money(inv.settlement.paidMinor)}</dd></div>{/if}
               {#if inv.amountInWords}<div><dt>Słownie</dt><dd data-testid="invoice-amount-words">{inv.amountInWords}</dd></div>{/if}
               {#if inv.settlement}<div><dt>Pozostało do zapłaty</dt><dd class="num" data-testid="summary-remaining"><b>{money(remaining)}</b></dd></div>{/if}
+              {#if inv.lumpSumTaxMinor != null}<div><dt>Ryczałt do zapłaty (PLN, szacunek)</dt><dd class="num" data-testid="summary-lump-sum">{pln(inv.lumpSumTaxMinor)}</dd></div>{/if}
             </dl>
           </section>
 

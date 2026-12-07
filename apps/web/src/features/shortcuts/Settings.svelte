@@ -16,7 +16,8 @@
   let shortcut = $state<{ url: string | null; host: string }>({ url: null, host: "" });
   let label = $state("iPhone");
   let shownToken = $state<{ label: string; token: string } | null>(null);
-  let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", bankName: "", swift: "", signatoryName: "", email: "", vatStatus: "vat", exemptionBasis: "", logo: "" });
+  const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"];
+  let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", bankName: "", swift: "", signatoryName: "", incomeTaxForm: "none", lumpSumRate: "", email: "", vatStatus: "vat", exemptionBasis: "", logo: "" });
   let logoError = $state("");
   // Base64 grows the file by 4/3; this keeps the data URI under the server limit of 200000 characters.
   const LOGO_MAX_BYTES = 140_000;
@@ -146,6 +147,18 @@
             <div class="sf full"><label for="sb">Konto bankowe</label><input id="sb" bind:value={seller.bankAccount} /></div>
             <div class="sf"><label for="sbn">Nazwa banku</label><input id="sbn" bind:value={seller.bankName} maxlength="100" data-testid="seller-bank-name" /></div>
             <div class="sf"><label for="ssw">SWIFT</label><input id="ssw" bind:value={seller.swift} maxlength="11" autocapitalize="characters" data-testid="seller-swift" /></div>
+            <div class="sf">
+              <label for="stf">Forma opodatkowania</label>
+              <select id="stf" bind:value={seller.incomeTaxForm} data-testid="seller-tax-form">
+                <option value="none">Nie podano</option><option value="lump_sum">Ryczałt</option><option value="scale">Skala podatkowa</option><option value="linear">Podatek liniowy</option>
+              </select>
+            </div>
+            {#if seller.incomeTaxForm === "lump_sum"}
+              <div class="sf">
+                <label for="slr">Domyślna stawka ryczałtu</label>
+                <select id="slr" bind:value={seller.lumpSumRate} data-testid="seller-lump-sum-rate"><option value="">Brak</option>{#each LUMP_SUM_RATES as r}<option value={r}>{r.replace(".", ",")}%</option>{/each}</select>
+              </div>
+            {/if}
             <div class="sf full"><label for="ssig">Osoba upoważniona do wystawienia</label><input id="ssig" bind:value={seller.signatoryName} maxlength="100" data-testid="seller-signatory" /></div>
             <div class="sf full">
               <label for="slogo">Logo</label>
