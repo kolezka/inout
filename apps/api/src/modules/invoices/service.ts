@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { recordEvent, listEvents, type EventSource } from "./events.ts";
 import type { Db } from "../../db.ts";
 import { fail, uuid } from "../../../../../packages/contracts/src/index.ts";
 import {
@@ -12,13 +13,15 @@ import {
   numberingPeriod,
   settlement,
   totalsFromLines,
+  lumpSumTaxMinor,
   type ComputedLine,
   type InvoiceTotals,
   type LineInput,
   type RateTotal,
   type VatRate,
 } from "../../../../../packages/domain/src/invoices.ts";
-import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
+import { minorToDecimalString, toPlnMinor } from "../../../../../packages/domain/src/money.ts";
+import { amountInWords } from "../../../../../packages/domain/src/words.ts";
 import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
@@ -53,7 +56,12 @@ export interface DraftInput {
   currency?: InvoiceCurrency;
   /** Omitted: the buyer's language. */
   language?: DocLanguage;
+  /** Omitted: off / service on a new draft, the original's on a correction. */
+  splitPayment?: boolean;
+  saleKind?: SaleKind;
 }
+
+export type SaleKind = "service" | "goods";
 
 export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
   const get = (k: string) => (typeof o?.[k] === "string" ? o[k].trim() : "");
@@ -75,7 +83,7 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     placeOfIssue: get("placeOfIssue").slice(0, 100),
     paymentMethod: pm,
     notes,
-    lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? "") })),
+    lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? ""), lumpSumRate: lumpSumRateInput(l?.lumpSumRate) })),
     templateId: o.templateId ? uuid(o.templateId, "templateId") : null,
   };
   if (o.currency !== undefined && o.currency !== null) {
@@ -86,6 +94,14 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     if (o.language !== "pl" && o.language !== "en") throw fail("validation_failed", "language must be pl or en", 400, { field: "language" });
     d.language = o.language;
   }
+  if (o.splitPayment !== undefined && o.splitPayment !== null) {
+    if (typeof o.splitPayment !== "boolean") throw fail("validation_failed", "splitPayment must be true or false", 400, { field: "splitPayment" });
+    d.splitPayment = o.splitPayment;
+  }
+  if (o.saleKind !== undefined && o.saleKind !== null) {
+    if (o.saleKind !== "service" && o.saleKind !== "goods") throw fail("validation_failed", "saleKind must be service or goods", 400, { field: "saleKind" });
+    d.saleKind = o.saleKind;
+  }
   if (kind === "correction") {
     const r = get("correctionReason");
     if (!r || r.length > 500) throw fail("validation_failed", "Correction reason is required", 400, { field: "correctionReason" });
@@ -95,21 +111,27 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
   return d;
 }
 
+// undefined (omitted) lets a new draft take the seller's default rate; null or "" means no rate.
+function lumpSumRateInput(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  return v === null || v === "" ? null : String(v);
+}
+
 async function loadLines(tx: Db, invoiceId: string): Promise<ComputedLine[]> {
-  const rows = await tx`select name, unit, quantity::text as quantity, unit_net_price::text as unit_net_price, vat_rate, net_minor from invoice_lines where invoice_id = ${invoiceId} order by position`;
+  const rows = await tx`select name, unit, quantity::text as quantity, unit_net_price::text as unit_net_price, vat_rate, net_minor, lump_sum_rate from invoice_lines where invoice_id = ${invoiceId} order by position`;
   // Only an imported invoice can have no lines: none of the lines read from its file had a usable amount and rate.
   if (!rows.length) return [];
   // Re-normalise numeric text (postgres pads to column scale) via the domain parser.
   return rule(() =>
-    computeLines(rows.map((r: any) => ({ name: r.name, unit: r.unit, quantity: r.quantity, unitNetPrice: r.unit_net_price, vatRate: r.vat_rate }))).lines,
+    computeLines(rows.map((r: any) => ({ name: r.name, unit: r.unit, quantity: r.quantity, unitNetPrice: r.unit_net_price, vatRate: r.vat_rate, lumpSumRate: r.lump_sum_rate }))).lines,
   );
 }
 
 async function writeLines(tx: Db, invoiceId: string, lines: ComputedLine[]) {
   await tx`delete from invoice_lines where invoice_id = ${invoiceId}`;
   for (const [i, l] of lines.entries()) {
-    await tx`insert into invoice_lines (invoice_id, position, name, unit, quantity, unit_net_price, vat_rate, net_minor)
-      values (${invoiceId}, ${i + 1}, ${l.name}, ${l.unit}, ${l.quantity}, ${l.unitNetPrice}, ${l.vatRate}, ${l.netMinor})`;
+    await tx`insert into invoice_lines (invoice_id, position, name, unit, quantity, unit_net_price, vat_rate, net_minor, lump_sum_rate)
+      values (${invoiceId}, ${i + 1}, ${l.name}, ${l.unit}, ${l.quantity}, ${l.unitNetPrice}, ${l.vatRate}, ${l.netMinor}, ${l.lumpSumRate ?? null})`;
   }
 }
 
@@ -137,14 +159,24 @@ async function templateRef(tx: any, templateId: string | null | undefined): Prom
   return t.id;
 }
 
-export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?: string) {
+export interface CreateOptions {
+  source: EventSource;
+  correctedId?: string;
+  /** The invoice this one copies; it gets a "duplicated" event in the same transaction. */
+  duplicatedFrom?: string;
+}
+
+export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: CreateOptions) {
+  const correctedId = opts.correctedId;
   return db.begin(async (tx) => {
     const [b] = await tx`select id, kind, language from buyers where id = ${d.buyerId} and archived_at is null`;
     if (!b) throw fail("validation_failed", "Unknown buyer", 400, { field: "buyerId" });
     let currency: string = d.currency ?? "PLN";
     let language: string = d.language ?? b.language;
+    let splitPayment = d.splitPayment ?? false;
+    let saleKind: SaleKind = d.saleKind ?? "service";
     if (correctedId) {
-      const [orig] = await tx`select kind, status, origin, buyer_id, environment, currency, language from invoices where id = ${correctedId} for update`;
+      const [orig] = await tx`select kind, status, origin, buyer_id, environment, currency, language, split_payment, sale_kind from invoices where id = ${correctedId} for update`;
       if (!orig || orig.status !== "issued") throw fail("validation_failed", "Only issued invoices can be corrected", 400);
       if (orig.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app; correct it where it was issued", 422);
       if (orig.kind !== "vat") throw fail("invoice_type_unsupported", "Correct the original invoice, not a correction", 422);
@@ -152,24 +184,36 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?
       if (orig.environment !== env) throw fail("validation_failed", "Original invoice belongs to another environment", 400);
       if (d.currency && d.currency !== orig.currency) throw fail("invoice_type_unsupported", "Changing the currency by correction is not supported", 422);
       if (d.language && d.language !== orig.language) throw fail("invoice_type_unsupported", "A correction uses the language of the original invoice", 422);
+      if ((d.splitPayment !== undefined && d.splitPayment !== orig.split_payment) || (d.saleKind && d.saleKind !== orig.sale_kind))
+        throw fail("invoice_type_unsupported", "A correction keeps the split payment and sale kind of the original invoice", 422);
       currency = orig.currency;
       language = orig.language;
+      splitPayment = orig.split_payment;
+      saleKind = orig.sale_kind;
+    }
+    let lines = d.lines;
+    if (!correctedId) {
+      const [seller] = await tx`select income_tax_form, lump_sum_rate from seller_profile where id = 1`;
+      const fallback = seller?.income_tax_form === "lump_sum" ? (seller.lump_sum_rate ?? null) : null;
+      lines = lines.map((l) => (l.lumpSumRate === undefined ? { ...l, lumpSumRate: fallback } : l));
     }
     const s = await seriesFor(tx, d.kind, env);
-    const totals = rule(() => computeLines(d.lines));
+    const totals = rule(() => computeLines(lines));
     draftRules(totals, currency, b.kind);
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
+    await recordEvent(tx, inv.id, "created", opts.source);
+    if (opts.duplicatedFrom) await recordEvent(tx, opts.duplicatedFrom, "duplicated", opts.source);
     return inv.id as string;
   });
 }
 
 export async function updateDraft(db: Db, id: string, version: number, d: DraftInput) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select status, version, kind, currency, language, buyer_id from invoices where id = ${id} for update`;
+    const [inv] = await tx`select status, version, kind, currency, language, buyer_id, split_payment, sale_kind from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status !== "draft") throw fail("invoice_frozen", "Issued invoices cannot be changed; create a correction", 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
@@ -178,12 +222,16 @@ export async function updateDraft(db: Db, id: string, version: number, d: DraftI
     const isKor = inv.kind === "correction";
     if (isKor && ((d.currency && d.currency !== inv.currency) || (d.language && d.language !== inv.language)))
       throw fail("invoice_type_unsupported", "A correction keeps the currency and language of the original invoice", 422);
+    if (isKor && ((d.splitPayment !== undefined && d.splitPayment !== inv.split_payment) || (d.saleKind && d.saleKind !== inv.sale_kind)))
+      throw fail("invoice_type_unsupported", "A correction keeps the split payment and sale kind of the original invoice", 422);
+    const splitPayment = isKor ? inv.split_payment : (d.splitPayment ?? inv.split_payment);
+    const saleKind = isKor ? inv.sale_kind : (d.saleKind ?? inv.sale_kind);
     const currency = isKor ? inv.currency : (d.currency ?? inv.currency);
     // Changing the buyer without naming a language follows the new buyer's default.
     const language = isKor ? inv.language : (d.language ?? (d.buyerId !== inv.buyer_id ? b.language : inv.language));
     const totals = rule(() => computeLines(d.lines));
     draftRules(totals, currency, b.kind);
-    await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${currency}, language = ${language}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
+    await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${currency}, language = ${language}, split_payment = ${splitPayment}, sale_kind = ${saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
       place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
       correction_reason = ${inv.kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${await templateRef(tx, d.templateId)}, version = version + 1, updated_at = now()
       where id = ${id}`;
@@ -197,7 +245,8 @@ export async function deleteDraft(db: Db, id: string) {
 }
 
 function sellerSnap(s: any): PartySnapshot {
-  return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, ...(s.logo ? { logo: s.logo } : {}) };
+  return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, ...(s.logo ? { logo: s.logo } : {}),
+    ...(s.bank_name ? { bankName: s.bank_name } : {}), ...(s.swift ? { swift: s.swift } : {}), ...(s.signatory_name ? { signatoryName: s.signatory_name } : {}) };
 }
 // Domestic snapshots keep exactly the old shape, so documents and XML of Polish buyers do not change.
 function buyerSnap(b: any): PartySnapshot {
@@ -253,6 +302,7 @@ export async function buildPreview(db: Db, id: string) {
     environment: inv.environment,
     currency: inv.currency,
     language: inv.language,
+    splitPayment: inv.split_payment,
   }, tpl.compiled);
 }
 
@@ -269,6 +319,7 @@ export function isoDate(d: any): string {
 
 export interface IssueOptions {
   allowProduction: boolean;
+  source: EventSource;
   /** NBP lookup for non-PLN invoices. */
   fx?: FxLookup;
   /** Owner-typed rate; wins over the lookup. */
@@ -357,6 +408,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       currency: inv.currency,
       language: inv.language,
       fx,
+      splitPayment: inv.split_payment,
     }, tpl.compiled);
     const sha = createHash("sha256").update(html).digest("hex");
     await tx`update invoices set status = 'issued', number = ${number}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
@@ -364,6 +416,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
       issued_at = now(), version = version + 1, updated_at = now()
       where id = ${id}`;
+    await recordEvent(tx, id, "issued", opts.source);
     return { id, number, alreadyIssued: false };
   });
 }
@@ -389,7 +442,7 @@ export interface PaymentInput {
   newTransaction?: { amountMinor: number; occurredAt: Date; description: string };
 }
 
-export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
+export async function addPayment(db: Db, invoiceId: string, p: PaymentInput, source: EventSource) {
   if (!!p.transactionId === !!p.newTransaction) throw fail("validation_failed", "Provide either transactionId or newTransaction, not both", 400);
   return db.begin(async (tx) => {
     // Lock order: invoice, then transaction. Every allocation path follows it.
@@ -438,6 +491,7 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
     try {
       const settled = pln ? amount : p.settledMinor!;
       const [pay] = await tx`insert into invoice_payments (invoice_id, transaction_id, amount_minor, settled_minor) values (${invoiceId}, ${txRow.id}, ${amount}, ${settled}) returning id`;
+      await recordEvent(tx, invoiceId, "payment_added", source);
       return { paymentId: pay.id, transactionId: txRow.id, amountMinor: amount, settledMinor: settled, createdTransaction: !!p.newTransaction, settlement: await settlementOf(tx, invoiceId) };
     } catch (e: any) {
       if (e?.errno === "23505") throw fail("conflict", "This transaction is already linked to the invoice", 409);
@@ -446,18 +500,19 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
   });
 }
 
-export async function removePayment(db: Db, invoiceId: string, paymentId: string) {
+export async function removePayment(db: Db, invoiceId: string, paymentId: string, source: EventSource) {
   return db.begin(async (tx) => {
     await tx`select id from invoices where id = ${invoiceId} for update`;
     const rows = await tx`delete from invoice_payments where id = ${paymentId} and invoice_id = ${invoiceId} returning id`;
     if (!rows.length) throw fail("not_found", "Payment not found", 404);
+    await recordEvent(tx, invoiceId, "payment_removed", source);
     return settlementOf(tx, invoiceId);
   });
 }
 
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
-    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, u.id as source_upload_id
+    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     where i.id = ${id}`;
@@ -468,7 +523,12 @@ export async function invoiceDetail(db: Db, id: string) {
     select p.id, p.amount_minor, p.settled_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor
     from invoice_payments p join transactions t on t.id = p.transaction_id where p.invoice_id = ${id} order by t.occurred_at`;
   const corrections = await db`select id, number, status, amount_due_minor from invoices where corrected_invoice_id = ${id} order by created_at`;
+  const [share] = await db`select created_at from invoice_shares where invoice_id = ${id}`;
   const settle = inv.status === "issued" && inv.kind === "vat" ? await settlementOf(db, id) : null;
+  const totals = inv.status === "issued" ? inv.totals_snapshot : liveTotals;
+  const fx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : null;
+  // A draft correction has no stored amount due yet; its live delta is the same figure the issue step will store.
+  const amountDue = inv.amount_due_minor != null ? Number(inv.amount_due_minor) : inv.kind === "correction" ? correctionDelta(await currentStateOf(db, inv.corrected_invoice_id), liveTotals).grossMinor : totals.grossMinor;
   return {
     id: inv.id,
     kind: inv.kind,
@@ -490,9 +550,19 @@ export async function invoiceDetail(db: Db, id: string) {
     notes: inv.notes,
     currency: inv.currency,
     language: inv.language,
-    fx: inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no, date: isoDate(inv.fx_date) } : null,
-    lines: lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, netMinor: l.netMinor })),
-    totals: inv.status === "issued" ? inv.totals_snapshot : liveTotals,
+    splitPayment: inv.split_payment as boolean,
+    saleKind: inv.sale_kind as SaleKind,
+    fx,
+    pln: fx ? { netMinor: toPlnMinor(totals.netMinor, fx.rate), vatMinor: toPlnMinor(totals.vatMinor, fx.rate), grossMinor: toPlnMinor(totals.grossMinor, fx.rate) } : null,
+    amountInWords: amountInWords(amountDue, inv.currency, inv.language),
+    // Per-line VAT is for display; the invoice VAT is computed per rate, so these may not add up to it exactly.
+    lines: lines.map((l) => {
+      const one = totalsFromLines([l]);
+      return { name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, ...(l.lumpSumRate ? { lumpSumRate: l.lumpSumRate } : {}), netMinor: l.netMinor, vatMinor: one.vatMinor, grossMinor: one.grossMinor };
+    }),
+    // Estimate only, for VAT invoices; a foreign invoice needs its rate, which is set at issue.
+    lumpSumTaxMinor: inv.kind === "vat" && (inv.currency === "PLN" || fx) ? lumpSumTaxMinor(lines, inv.currency === "PLN" ? null : fx!.rate) : null,
+    totals,
     sellerSnapshot: inv.seller_snapshot,
     buyerSnapshot: inv.buyer_snapshot,
     documentSha256: inv.document_sha256,
@@ -502,8 +572,46 @@ export async function invoiceDetail(db: Db, id: string) {
     settlement: settle,
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
-    ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available },
+    ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null },
+    attachments: (await db`select id, file_name, file_mime, file_size, created_at from invoice_attachments where invoice_id = ${id} order by created_at, id`).map((a: any) => ({
+      id: a.id,
+      fileName: a.file_name,
+      mime: a.file_mime,
+      size: a.file_size,
+      createdAt: new Date(a.created_at).toISOString(),
+    })),
+    // The token itself is shown once, when the link is made; only its hash is stored.
+    share: share ? { active: true, createdAt: new Date(share.created_at).toISOString() } : { active: false, createdAt: null },
+    events: await listEvents(db, id),
   };
+}
+
+/** "Wystaw podobną": a new draft like an app-issued VAT invoice, dated today, keeping its payment term in days. */
+export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource): Promise<string> {
+  const [inv] = await db`select * from invoices where id = ${id}`;
+  if (!inv) throw fail("not_found", "Invoice not found", 404);
+  if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "A correction cannot be duplicated; duplicate the original invoice", 409);
+  if (inv.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app and cannot be duplicated", 409);
+  const lines = await loadLines(db, id);
+  const termDays = Math.round((Date.parse(isoDate(inv.due_date)) - Date.parse(isoDate(inv.issue_date))) / 86_400_000);
+  const due = new Date(`${today}T00:00:00Z`);
+  due.setUTCDate(due.getUTCDate() + termDays);
+  return createDraft(db, inv.environment, {
+    kind: "vat",
+    buyerId: inv.buyer_id,
+    issueDate: today,
+    saleDate: today,
+    dueDate: due.toISOString().slice(0, 10),
+    placeOfIssue: inv.place_of_issue,
+    paymentMethod: inv.payment_method,
+    notes: inv.notes,
+    lines: lines.map((l) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? null })),
+    templateId: inv.template_id,
+    currency: inv.currency,
+    language: inv.language,
+    splitPayment: inv.split_payment,
+    saleKind: inv.sale_kind,
+  }, { source, duplicatedFrom: id });
 }
 
 export async function listInvoices(db: Db) {

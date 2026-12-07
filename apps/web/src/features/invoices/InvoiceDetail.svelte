@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post, del, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure } from "../../lib/api.ts";
+  import { get, post, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
@@ -7,6 +7,8 @@
   let { id, correcting = false, go }: { id: string; correcting?: boolean; go: (hash: string) => void } = $props();
 
   let inv = $state<any>(null);
+  // Drafts have no seller snapshot yet; the live profile stands in for bank details and the signatory.
+  let liveSeller = $state<any>(null);
   let ksef = $state<any>(null);
   let error = $state("");
   let busy = $state(false);
@@ -24,6 +26,7 @@
     error = "";
     try {
       inv = await get(`/invoicing/invoices/${id}`);
+      liveSeller = inv.sellerSnapshot ? null : ((await get("/invoicing/seller")).seller ?? null);
       ksef = inv.status === "issued" && inv.origin !== "imported" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
     } catch (e) {
       error = errorText(e);
@@ -45,6 +48,53 @@
     } finally {
       busy = false;
     }
+  }
+
+  // The public URL is returned only when the link is made; it is not kept anywhere after this page.
+  let shareUrl = $state("");
+  let dragOver = $state(false);
+  const ATTACH_ACCEPT = "application/pdf,image/jpeg,image/png,image/webp";
+  const EVENT_LABELS: Record<string, string> = {
+    created: "Utworzono szkic",
+    issued: "Wystawiono",
+    duplicated: "Wystawiono podobną",
+    ksef_sent: "Wysłano do KSeF",
+    ksef_accepted: "KSeF przyjął",
+    ksef_rejected: "KSeF odrzucił",
+    pdf_downloaded: "Pobrano PDF",
+    html_downloaded: "Pobrano HTML",
+    payment_added: "Dodano płatność",
+    payment_removed: "Odłączono płatność",
+    share_enabled: "Włączono link publiczny",
+    share_disabled: "Wyłączono link publiczny",
+    attachment_added: "Dodano załącznik",
+    attachment_removed: "Usunięto załącznik",
+  };
+  const SOURCE_LABELS: Record<string, string> = { web: "aplikacja", api: "API", worker: "automat KSeF" };
+  const when = (iso: string) => new Date(iso).toLocaleString("pl-PL", { timeZone: "Europe/Warsaw", dateStyle: "short", timeStyle: "short" });
+  const size = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1).replace(".", ",")} MB` : `${Math.max(1, Math.round(n / 1024))} kB`);
+
+  async function addFiles(files: FileList | null | undefined) {
+    if (!files?.length) return;
+    await act(async () => {
+      for (const f of Array.from(files)) await upload(`/invoicing/invoices/${id}/attachments`, f);
+    });
+  }
+  async function removeAttachment(a: { id: string; fileName: string }) {
+    if (await ask(`Usunąć załącznik ${a.fileName}?`)) act(() => del(`/invoicing/invoices/${id}/attachments/${a.id}`));
+  }
+  async function makeShare() {
+    if (inv.share?.active && !(await ask("Wygenerować nowy link? Stary przestanie działać."))) return;
+    await act(async () => {
+      shareUrl = (await post<{ url: string }>(`/invoicing/invoices/${id}/share`, {})).url;
+    });
+  }
+  async function stopShare() {
+    if (!(await ask("Wyłączyć link publiczny?"))) return;
+    await act(async () => {
+      await del(`/invoicing/invoices/${id}/share`);
+      shareUrl = "";
+    });
   }
 
   async function issue() {
@@ -69,6 +119,23 @@
       await post(`/invoicing/invoices/${id}/issue`, { fx });
       fxForm = null;
     });
+  }
+  async function markPaid() {
+    if (foreign) return openPay("new");
+    const ok = await ask({ title: "Oznaczyć jako zapłaconą?", body: `Utworzy wpływ ${money(remaining)} z dzisiejszą datą: „Płatność ${inv.number}”.`, ok: "Oznacz jako zapłaconą" });
+    if (ok) act(() => post(`/invoicing/invoices/${id}/payments`, { newTransaction: { amountMinor: remaining, occurredAt: new Date().toISOString(), description: `Płatność ${inv.number}` } }));
+  }
+  async function duplicate() {
+    busy = true;
+    error = "";
+    try {
+      const d = await post(`/invoicing/invoices/${id}/duplicate`, {});
+      go(`invoices/${d.id}/edit`);
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = false;
+    }
   }
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
   async function removePayment(pid: string) {
@@ -124,6 +191,14 @@
     rejected: "Odrzucona przez KSeF",
     needs_reconciliation: "Wymaga sprawdzenia. Nie wysyłamy ponownie automatycznie.",
   };
+  const PAY_TEXT: Record<string, string> = { transfer: "Przelew", cash: "Gotówka", card: "Karta" };
+  const rateText = (r: string) => (r === "zw" ? "zw." : r.startsWith("np") ? r : `${r}%`);
+  const dateTimeText = (iso: string) =>
+    new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "Europe/Warsaw" }).format(new Date(iso));
+  const sellerInfo = $derived(inv?.sellerSnapshot ?? liveSeller);
+  // An issued correction holds the delta as its totals; the lines table sums the state after correction.
+  const hasLumpSum = $derived(!!inv?.lines?.some((l: any) => l.lumpSumRate));
+  const linesTotal = $derived(inv?.totals?.after ?? inv?.totals ?? { netMinor: 0, vatMinor: 0, grossMinor: 0 });
   const SETTLE: Record<string, string> = { unpaid: "Nieopłacona", partially_paid: "Opłacona częściowo", paid: "Opłacona", nothing_due: "Brak należności" };
   const today = warsawDay(new Date());
   const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
@@ -232,7 +307,9 @@
           {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
+          {#if inv.kind === "vat" && remaining > 0 && !pay}<button class="btn secondary" disabled={busy} onclick={markPaid} data-testid="mark-paid">Oznacz jako zapłaconą</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
+          {#if inv.kind === "vat"}<button class="btn secondary" disabled={busy} onclick={duplicate} data-testid="duplicate">Wystaw podobną</button>{/if}
         {/if}
       </div>
 
@@ -281,24 +358,86 @@
       {/if}
 
       <div class="g2">
-        <section class="card" style="margin-top:0">
-          <h2 class="card-h">Dane faktury</h2>
-          <dl class="desc" style="border:0;border-radius:0">
-            <div><dt>Nabywca</dt><dd>{inv.buyerName}{#if inv.buyerSnapshot?.nip}<span class="footnote sec" style="display:block">NIP {inv.buyerSnapshot.nip}</span>{:else if inv.buyerSnapshot?.taxId}<span class="footnote sec" style="display:block">{inv.buyerSnapshot.kind === "eu" ? "VAT UE" : `ID (${inv.buyerSnapshot.countryCode})`} {displayTaxId(inv.buyerSnapshot)}</span>{/if}</dd></div>
-            <div><dt>Pozycje</dt><dd>{#each inv.lines as l}<span style="display:block">{l.name || "Bez nazwy"} · {l.quantity} {l.unit} × {l.unitNetPrice} {cur === "PLN" ? "zł" : cur} · VAT {l.vatRate === "zw" ? "zw." : l.vatRate.startsWith("np") ? l.vatRate : `${l.vatRate}%`}</span>{/each}</dd></div>
-            <div><dt>Netto / VAT</dt><dd class="num">{money(inv.totals?.netMinor)} / {money(inv.totals?.vatMinor)}</dd></div>
-            <div><dt>Brutto</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
-            {#if foreign || inv.language === "en"}<div><dt>Waluta / język</dt><dd>{cur} · {inv.language === "en" ? "angielski" : "polski"}</dd></div>{/if}
-            {#if inv.fx}<div><dt>Kurs NBP</dt><dd class="num" data-testid="invoice-fx">{inv.fx.rate} PLN · tabela {inv.fx.tableNo} z {inv.fx.date}</dd></div>{/if}
-            <div><dt>Wystawiona</dt><dd class="num">{inv.issueDate}</dd></div>
-            <div><dt>Termin płatności</dt><dd class="num">{inv.dueDate}</dd></div>
-          </dl>
-        </section>
+        <div>
+          <section class="card" style="margin-top:0" data-testid="client-card">
+            <h2 class="card-h">Klient</h2>
+            <dl class="desc" style="border:0;border-radius:0">
+              <div><dt>Nazwa</dt><dd>{inv.buyerName}</dd></div>
+              {#if inv.buyerSnapshot}
+                {#if inv.buyerSnapshot.addressLine1 || inv.buyerSnapshot.addressLine2}<div><dt>Adres</dt><dd>{inv.buyerSnapshot.addressLine1}{#if inv.buyerSnapshot.addressLine2}<span style="display:block">{inv.buyerSnapshot.addressLine2}</span>{/if}</dd></div>{/if}
+                {#if inv.buyerSnapshot.countryCode && inv.buyerSnapshot.countryCode !== "PL"}<div><dt>Kraj</dt><dd>{inv.buyerSnapshot.countryCode}</dd></div>{/if}
+                {#if inv.buyerSnapshot.nip}<div><dt>NIP</dt><dd class="num">{inv.buyerSnapshot.nip}</dd></div>
+                {:else if inv.buyerSnapshot.taxId}<div><dt>{inv.buyerSnapshot.kind === "eu" ? "VAT UE" : `ID (${inv.buyerSnapshot.countryCode})`}</dt><dd class="num">{displayTaxId(inv.buyerSnapshot)}</dd></div>{/if}
+              {/if}
+            </dl>
+          </section>
+
+          <section class="card mt" data-testid="terms-card">
+            <h2 class="card-h">Terminy{#if overdueDays}<span class="badge b-red" data-testid="overdue">PO TERMINIE</span>{/if}</h2>
+            <dl class="desc" style="border:0;border-radius:0">
+              <div><dt>Termin zapłaty</dt><dd class="num">{plDate(inv.dueDate)}</dd></div>
+              <div><dt>Data wystawienia</dt><dd class="num">{plDate(inv.issueDate)}</dd></div>
+              <div><dt>Data sprzedaży</dt><dd class="num">{plDate(inv.saleDate)}</dd></div>
+            </dl>
+          </section>
+
+          <section class="card mt" data-testid="lines-card">
+            <h2 class="card-h">Pozycje{#if inv.kind === "correction"}<span class="footnote sec" style="font-weight:400">stan po korekcie</span>{/if}</h2>
+            <div style="overflow-x:auto">
+              <table class="lines" data-testid="lines">
+                <thead><tr><th>Nazwa produktu</th><th class="num">Ilość</th><th>J.m.</th><th class="num">Cena netto</th><th class="num">Wartość netto</th><th class="num">VAT</th>{#if hasLumpSum}<th class="num">Ryczałt</th>{/if}<th class="num">Kwota VAT</th><th class="num">Wartość brutto</th></tr></thead>
+                <tbody>
+                  {#each inv.lines as l}
+                    <tr>
+                      <td>{l.name || "Bez nazwy"}</td>
+                      <td class="num">{l.quantity.replace(".", ",")}</td>
+                      <td>{l.unit}</td>
+                      <td class="num">{l.unitNetPrice.replace(".", ",")} {cur === "PLN" ? "zł" : cur}</td>
+                      <td class="num">{money(l.netMinor)}</td>
+                      <td class="num">{rateText(l.vatRate)}</td>
+                      {#if hasLumpSum}<td class="num" data-testid="line-lump-sum-rate">{l.lumpSumRate ? `${l.lumpSumRate.replace(".", ",")}%` : ""}</td>{/if}
+                      <td class="num">{money(l.vatMinor)}</td>
+                      <td class="num">{money(l.grossMinor)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+                <tfoot>
+                  <tr data-testid="lines-total"><td colspan="4"><b>Razem</b></td><td class="num">{money(linesTotal.netMinor)}</td><td></td>{#if hasLumpSum}<td></td>{/if}<td class="num">{money(linesTotal.vatMinor)}</td><td class="num">{money(linesTotal.grossMinor)}</td></tr>
+                </tfoot>
+              </table>
+            </div>
+            <dl class="desc" style="border:0;border-radius:0">
+              {#if inv.pln}
+                <div><dt>VAT w PLN</dt><dd class="num" data-testid="invoice-vat-pln">{pln(inv.pln.netMinor)}</dd></div>
+                <div><dt>PIT w PLN</dt><dd class="num" data-testid="invoice-pit-pln">{pln(inv.pln.netMinor)}</dd></div>
+              {/if}
+              <div><dt>{inv.kind === "correction" ? "Suma brutto (różnica)" : "Suma brutto"}</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
+            </dl>
+          </section>
+        </div>
 
         <div>
-          {#if inv.status !== "draft" && inv.settlement}
-            <section class="card" style="margin-top:0">
-              <h2 class="card-h">Płatności<span class="num" style="font-weight:400">pozostało <b data-testid="remaining">{money(remaining)}</b></span></h2>
+          <section class="card" style="margin-top:0" data-testid="summary-card">
+            <h2 class="card-h">Podsumowanie</h2>
+            <dl class="desc" style="border:0;border-radius:0">
+              <div><dt>Razem do zapłaty</dt><dd class="num" data-testid="summary-due">{money(inv.settlement?.amountDueMinor ?? inv.totals?.grossMinor)}</dd></div>
+              {#if inv.settlement}<div><dt>Zapłacono</dt><dd class="num" data-testid="summary-paid">{money(inv.settlement.paidMinor)}</dd></div>{/if}
+              {#if inv.amountInWords}<div><dt>Słownie</dt><dd data-testid="invoice-amount-words">{inv.amountInWords}</dd></div>{/if}
+              {#if inv.settlement}<div><dt>Pozostało do zapłaty</dt><dd class="num" data-testid="summary-remaining"><b>{money(remaining)}</b></dd></div>{/if}
+              {#if inv.lumpSumTaxMinor != null}<div><dt>Ryczałt do zapłaty (PLN, szacunek)</dt><dd class="num" data-testid="summary-lump-sum">{pln(inv.lumpSumTaxMinor)}</dd></div>{/if}
+            </dl>
+          </section>
+
+          <section class="card mt" data-testid="payment-card">
+            <h2 class="card-h">Płatności{#if inv.status !== "draft" && inv.settlement}<span class="num" style="font-weight:400">pozostało <b data-testid="remaining">{money(remaining)}</b></span>{/if}</h2>
+            <dl class="desc" style="border:0;border-radius:0">
+              <div><dt>Sposób płatności</dt><dd>{PAY_TEXT[inv.paymentMethod] ?? inv.paymentMethod}</dd></div>
+              {#if sellerInfo?.bankName}<div><dt>Nazwa banku</dt><dd data-testid="bank-name">{sellerInfo.bankName}</dd></div>{/if}
+              {#if sellerInfo?.bankAccount}<div><dt>Nr konta</dt><dd class="num">{sellerInfo.bankAccount}</dd></div>{/if}
+              {#if sellerInfo?.swift}<div><dt>SWIFT</dt><dd class="num" data-testid="bank-swift">{sellerInfo.swift}</dd></div>{/if}
+              <div><dt>Waluta</dt><dd>{cur}</dd></div>
+            </dl>
+            {#if inv.status !== "draft" && inv.settlement}
               <div data-testid="payments">
                 {#each inv.payments as p}
                   <div class="row">
@@ -309,25 +448,130 @@
                   <div class="row sec">Brak płatności.</div>
                 {/each}
               </div>
-            </section>
-          {/if}
+            {/if}
+          </section>
+
           {#if ksef}
-            <section class="card" class:mt={inv.settlement}>
+            <section class="card mt">
               <h2 class="card-h">KSeF</h2>
               <dl class="desc" style="border:0;border-radius:0" data-testid="ksef">
                 <div><dt>Status</dt><dd>{KSEF_TEXT[kstate] ?? kstate}</dd></div>
+                {#if inv.ksef?.sentAt}<div><dt>Wysłano do KSeF</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
                 {#if ksef.ksefNumber}<div><dt>Numer KSeF</dt><dd class="footnote num">{ksef.ksefNumber}</dd></div>{/if}
                 {#if ksef.statusDescription && kstate === "rejected"}<div><dt>Powód</dt><dd>{ksef.statusDescription}</dd></div>{/if}
                 {#if ksef.upoAvailable}<div><dt>UPO</dt><dd><a class="link" href="/api/v1/invoicing/invoices/{id}/ksef/upo" download>Pobierz UPO</a></dd></div>{/if}
               </dl>
             </section>
           {/if}
+
+          {#if inv.fx}
+            <section class="card mt" data-testid="fx-card">
+              <h2 class="card-h">Kurs walut</h2>
+              <div class="card-b g2">
+                {#each [["VAT", "fx-vat"], ["PIT", "fx-pit"]] as [kind, testid]}
+                  <div data-testid={testid}>
+                    <div>Kurs {kind} waluty {cur}: <b class="num">{fxRateText(inv.fx.rate)}</b></div>
+                    <div class="footnote sec">Tabela kursów średnich NBP nr {inv.fx.tableNo} z dnia {plDate(inv.fx.date)}</div>
+                  </div>
+                {/each}
+              </div>
+            </section>
+          {/if}
+
+          <section class="card mt" data-testid="other-card">
+            <h2 class="card-h">Inne</h2>
+            <dl class="desc" style="border:0;border-radius:0">
+              <div><dt>Mechanizm podzielonej płatności</dt><dd data-testid="split-payment">{inv.splitPayment ? "Tak" : "Nie"}</dd></div>
+              <div><dt>Moment obowiązku podatkowego VAT</dt><dd>w dniu sprzedaży</dd></div>
+              {#if foreign}<div><dt>Kurs waluty dla celów VAT</dt><dd>zgodny z momentem obowiązku podatkowego VAT</dd></div>{/if}
+              <div><dt>Rodzaj sprzedaży</dt><dd data-testid="sale-kind">{inv.saleKind === "goods" ? "Towar" : "Usługa"}</dd></div>
+              {#if inv.language === "en"}<div><dt>Język</dt><dd>angielski</dd></div>{/if}
+              {#if inv.fx}<div><dt>Kurs NBP</dt><dd class="num" data-testid="invoice-fx">{inv.fx.rate} PLN · tabela {inv.fx.tableNo} z {inv.fx.date}</dd></div>{/if}
+            </dl>
+          </section>
+
+          {#if sellerInfo?.signatoryName}
+            <section class="card mt" data-testid="signatures-card">
+              <h2 class="card-h">Podpisy</h2>
+              <dl class="desc" style="border:0;border-radius:0">
+                <div><dt>Sprzedawca</dt><dd data-testid="signatory">{sellerInfo.signatoryName}</dd></div>
+              </dl>
+            </section>
+          {/if}
+
           {#if (inv.corrections ?? []).length}
             <section class="card mt">
               <h2 class="card-h">Korekty</h2>
               {#each inv.corrections as k}
                 <button class="row" onclick={() => go(`invoices/${k.id}`)}><span class="grow">{k.number ?? "Szkic korekty"}</span><span class="badge b-gray">{k.status === "draft" ? "Szkic" : "Wystawiona"}</span></button>
               {/each}
+            </section>
+          {/if}
+
+          <section class="card mt" data-testid="attachments-card">
+            <h2 class="card-h">Załączniki</h2>
+            <div
+              class="card-b"
+              role="region"
+              aria-label="Upuść pliki, aby dodać załączniki"
+              data-testid="attachments-drop"
+              style={dragOver ? "outline:2px dashed var(--focus)" : ""}
+              ondragover={(e) => {
+                e.preventDefault();
+                dragOver = true;
+              }}
+              ondragleave={() => (dragOver = false)}
+              ondrop={(e) => {
+                e.preventDefault();
+                dragOver = false;
+                addFiles(e.dataTransfer?.files);
+              }}
+            >
+              {#each inv.attachments ?? [] as a (a.id)}
+                <div class="row" data-testid="attachment">
+                  <a class="grow" href="/api/v1/invoicing/invoices/{id}/attachments/{a.id}" download>{a.fileName}</a>
+                  <span class="footnote sec num">{size(a.size)}</span>
+                  <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removeAttachment(a)} data-testid="attachment-delete">Usuń</button>
+                </div>
+              {:else}
+                <p class="footnote sec" style="margin:0 0 8px">Brak załączników. Przeciągnij pliki tutaj.</p>
+              {/each}
+              <label class="btn secondary" style="display:inline-block;margin-top:8px">
+                Dodaj plik
+                <input type="file" accept={ATTACH_ACCEPT} multiple hidden disabled={busy} data-testid="attachment-input" onchange={(e) => addFiles(e.currentTarget.files)} />
+              </label>
+              <p class="footnote sec" style="margin:6px 0 0">PDF, JPEG, PNG lub WebP, do 20 MB.</p>
+            </div>
+          </section>
+
+          {#if inv.status === "issued" && !imported}
+            <section class="card mt" data-testid="share-card">
+              <h2 class="card-h">Link publiczny</h2>
+              <div class="card-b">
+                {#if shareUrl}
+                  <p style="margin:0 0 6px">Skopiuj link teraz, nie będzie pokazany ponownie:</p>
+                  <input readonly value={shareUrl} style="width:100%" data-testid="share-url" onfocus={(e) => e.currentTarget.select()} />
+                {:else if inv.share?.active}
+                  <p style="margin:0" data-testid="share-active">Link aktywny od {when(inv.share.createdAt)}.</p>
+                {:else}
+                  <p class="footnote sec" style="margin:0">Każdy z linkiem zobaczy fakturę bez logowania.</p>
+                {/if}
+                <div style="display:flex;gap:8px;margin-top:8px">
+                  <button class="btn secondary" disabled={busy} onclick={makeShare} data-testid="share-enable">{inv.share?.active ? "Wygeneruj nowy" : "Utwórz link"}</button>
+                  {#if inv.share?.active}<button class="btn secondary" disabled={busy} onclick={stopShare} data-testid="share-disable">Wyłącz</button>{/if}
+                </div>
+              </div>
+            </section>
+          {/if}
+
+          {#if (inv.events ?? []).length}
+            <section class="card mt" data-testid="activity-card">
+              <h2 class="card-h">Aktywność</h2>
+              <ul class="card-b" style="list-style:none;margin:0">
+                {#each inv.events as ev}
+                  <li data-testid="activity-event"><span class="num footnote sec">{when(ev.at)}</span> {EVENT_LABELS[ev.kind] ?? ev.kind} <span class="footnote sec">({SOURCE_LABELS[ev.source] ?? ev.source})</span></li>
+                {/each}
+              </ul>
             </section>
           {/if}
         </div>

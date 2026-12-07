@@ -1,4 +1,5 @@
 import { formatMoney } from "../../../../../packages/domain/src/money.ts";
+import { amountInWords } from "../../../../../packages/domain/src/words.ts";
 import type { InvoiceTotals, RateTotal } from "../../../../../packages/domain/src/invoices.ts";
 import { isOutOfScopeRate } from "../../../../../packages/domain/src/invoices.ts";
 import { displayTaxId, type BuyerKind, type DocLanguage } from "../../../../../packages/domain/src/parties.ts";
@@ -11,6 +12,10 @@ export interface PartySnapshot {
   addressLine2: string;
   countryCode: string;
   bankAccount?: string;
+  /** Sellers only, absent when not set (snapshots keep their old shape). */
+  bankName?: string;
+  swift?: string;
+  signatoryName?: string;
   email?: string;
   /** Sellers only; a data:image URI. Absent on snapshots taken before logos existed (no logo shown). */
   logo?: string;
@@ -45,6 +50,8 @@ export interface DocumentInput {
   currency?: string;
   language?: DocLanguage;
   fx?: FxInfo | null;
+  /** Mechanizm podzielonej płatności; printed only when set. */
+  splitPayment?: boolean;
 }
 
 /**
@@ -83,6 +90,8 @@ export const LABELS = {
     amountDue: "Do zapłaty",
     amountRefund: "Do zwrotu",
     bankAccount: "Rachunek",
+    bankName: "Bank",
+    splitPayment: "Mechanizm podzielonej płatności",
     transferTitle: "Tytuł przelewu",
     notes: "Uwagi",
     fx: "Kurs NBP",
@@ -118,6 +127,8 @@ export const LABELS = {
     amountDue: "Amount due",
     amountRefund: "Amount to refund",
     bankAccount: "Bank account",
+    bankName: "Bank",
+    splitPayment: "Split payment",
     transferTitle: "Payment reference",
     notes: "Notes",
     fx: "NBP exchange rate",
@@ -175,6 +186,8 @@ export function documentView(d: DocumentInput) {
     addressLine1: p.addressLine1,
     addressLine2: p.addressLine2,
     bankAccount: p.bankAccount ?? "",
+    bankName: p.bankName ?? "",
+    swift: p.swift ?? "",
     email: p.email ?? "",
   });
   const amounts = (t: { netMinor: number; vatMinor: number; grossMinor: number }) => ({ net: f.money(t.netMinor), vat: f.money(t.vatMinor), gross: f.money(t.grossMinor) });
@@ -199,13 +212,15 @@ export function documentView(d: DocumentInput) {
     // What to put in the transfer title; only when there is an account to pay into.
     transferTitle: d.paymentMethod === "transfer" && d.seller.bankAccount ? (d.number ?? L.draftHeading) : "",
     notes: d.notes,
+    splitPayment: d.splitPayment ? L.splitPayment : "",
     // A seller invoicing abroad shows its NIP with the PL prefix, as its EU VAT number.
     seller: { ...partyView(d.seller, abroad ? `PL${sellerNip}` : sellerNip, abroad ? L.euVat : L.nip), exempt: d.seller.vatStatus === "exempt" && !allRates.every(isOutOfScopeRate), exemptionBasis: d.seller.exemptionBasis ?? "", logo: d.seller.logo ?? "" },
     buyer: { ...partyView(d.buyer, displayTaxId({ ...d.buyer, kind: buyerKind }), buyerKind === "domestic" ? L.nip : buyerKind === "eu" ? L.euVat : L.foreignId), kind: buyerKind },
-    lines: d.totals.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit: l.unit, unitNetPrice: l.unitNetPrice, vatRate: f.rate(l.vatRate), net: f.money(l.netMinor) })),
+    lines: d.totals.lines.map((l) => ({ name: l.name, quantity: l.quantity, unit: l.unit, unitNetPrice: l.unitNetPrice, vatRate: f.rate(l.vatRate), net: f.money(l.netMinor), ...(l.lumpSumRate ? { lumpSumRate: `${l.lumpSumRate}%` } : {}) })),
     rates: rates(d.totals.byRate),
     totals: amounts(d.totals),
     amountDue: { label: due >= 0 ? L.amountDue : L.amountRefund, value: f.money(Math.abs(due)) },
+    amountInWords: amountInWords(Math.abs(due), currency, lang),
     reverseCharge: reverseCharge ? L.reverseCharge : "",
     fx: d.fx ? { rate: d.fx.rate, tableNo: d.fx.tableNo, date: d.fx.date, text: `${L.fx}: 1 ${currency} = ${lang === "pl" ? d.fx.rate.replace(".", ",") : d.fx.rate} PLN, ${L.fxTable} ${d.fx.tableNo} (${d.fx.date})` } : null,
     correction: d.correction
@@ -234,7 +249,7 @@ table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #
 <h3>Przed korektą</h3>{{{tables.before}}}
 <h3>Po korekcie</h3></section>{{/correction}}{{{tables.lines}}}{{{tables.rates}}}{{#correction}}<h3>Różnica</h3>{{{tables.delta}}}{{/correction}}{{#seller.exempt}}<p>Sprzedaż zwolniona z VAT. Podstawa: {{seller.exemptionBasis}}</p>{{/seller.exempt}}{{#reverseCharge}}<p><strong>{{reverseCharge}}</strong></p>{{/reverseCharge}}
 <p><strong>{{amountDue.label}}: {{amountDue.value}}</strong></p>{{#fx}}<p>{{fx.text}}</p>{{/fx}}
-{{#seller.bankAccount}}<p>Rachunek: {{seller.bankAccount}}</p>{{/seller.bankAccount}}{{#notes}}<p>Uwagi: {{notes}}</p>{{/notes}}
+{{#seller.bankAccount}}<p>Rachunek: {{seller.bankAccount}}</p>{{/seller.bankAccount}}{{#seller.bankName}}<p>Bank: {{seller.bankName}}</p>{{/seller.bankName}}{{#seller.swift}}<p>SWIFT: {{seller.swift}}</p>{{/seller.swift}}{{#splitPayment}}<p>{{splitPayment}}</p>{{/splitPayment}}{{#notes}}<p>Uwagi: {{notes}}</p>{{/notes}}
 </body></html>`;
 
 /** Built-in English template. Same structure as the Polish one, every text from `labels`. */
@@ -249,7 +264,7 @@ table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #
 <h3>{{labels.before}}</h3>{{{tables.before}}}
 <h3>{{labels.after}}</h3></section>{{/correction}}{{{tables.lines}}}{{{tables.rates}}}{{#correction}}<h3>{{labels.difference}}</h3>{{{tables.delta}}}{{/correction}}{{#seller.exempt}}<p>{{labels.exemptNote}}: {{seller.exemptionBasis}}</p>{{/seller.exempt}}{{#reverseCharge}}<p><strong>{{reverseCharge}}</strong></p>{{/reverseCharge}}
 <p><strong>{{amountDue.label}}: {{amountDue.value}}</strong></p>{{#fx}}<p>{{fx.text}}</p>{{/fx}}
-{{#seller.bankAccount}}<p>{{labels.bankAccount}}: {{seller.bankAccount}}</p>{{/seller.bankAccount}}{{#notes}}<p>{{labels.notes}}: {{notes}}</p>{{/notes}}
+{{#seller.bankAccount}}<p>{{labels.bankAccount}}: {{seller.bankAccount}}</p>{{/seller.bankAccount}}{{#seller.bankName}}<p>{{labels.bankName}}: {{seller.bankName}}</p>{{/seller.bankName}}{{#seller.swift}}<p>SWIFT: {{seller.swift}}</p>{{/seller.swift}}{{#splitPayment}}<p>{{splitPayment}}</p>{{/splitPayment}}{{#notes}}<p>{{labels.notes}}: {{notes}}</p>{{/notes}}
 </body></html>`;
 
 const builtinCompiled: Record<DocLanguage, Compiled> = { pl: compileTemplate(BUILTIN_TEMPLATE), en: compileTemplate(BUILTIN_TEMPLATE_EN) };

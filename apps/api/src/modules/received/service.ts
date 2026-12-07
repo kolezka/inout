@@ -29,28 +29,18 @@ import type { ExtractRequest } from "../../../../../integrations/ai/provider.ts"
 import { effective } from "../settings/service.ts";
 import { reserveAiSlot } from "../insights/routes.ts";
 import { log } from "../../log.ts";
+import { checkUpload, type UploadMime } from "../../uploads.ts";
 import { pdftotext } from "./pdf-text.ts";
 import { createImportedInvoice } from "../invoices/service.ts";
 
 export type Direction = "received" | "issued";
 
-export const MAX_FILE = 20 * 1024 * 1024;
 const MAX_TEXT = 30_000;
 /** A processing row older than this with no running job was cut off by a restart. */
 const STALE_MS = 5 * 60 * 1000;
 const MIN_EXTRACT_TIMEOUT_MS = 45_000;
 
-export type ReceivedMime = "application/pdf" | "image/jpeg" | "image/png" | "image/webp";
-
-/** Trust the bytes, not the browser's content type. */
-export function sniffMime(b: Uint8Array): ReceivedMime | null {
-  const at = (i: number, ...xs: number[]) => xs.every((x, k) => b[i + k] === x);
-  if (at(0, 0x25, 0x50, 0x44, 0x46, 0x2d)) return "application/pdf";
-  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
-  if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
-  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
-  return null;
-}
+export type ReceivedMime = UploadMime;
 
 const inflight = new Map<string, Promise<void>>();
 
@@ -195,11 +185,7 @@ export async function uploadIssued(deps: Deps, fileName: string, bytes: Uint8Arr
 }
 
 async function store(deps: Deps, fileName: string, bytes: Uint8Array, direction: Direction): Promise<string> {
-  if (!bytes.length) throw fail("validation_failed", "File is empty", 400, { field: "file" });
-  if (bytes.length > MAX_FILE) throw fail("validation_failed", "File is larger than 20 MB", 413, { field: "file" });
-  const mime = sniffMime(bytes);
-  if (!mime) throw fail("validation_failed", "Only PDF, JPEG, PNG and WebP files are accepted", 400, { field: "file" });
-  const name = fileName.replace(/[\u0000-\u001f\u007f/\\]/g, "_").trim().slice(0, 200) || "faktura";
+  const { mime, name } = checkUpload(fileName, bytes, "faktura");
   const sha = createHash("sha256").update(bytes).digest("hex");
   // Global across directions: one file is either a cost or a sale, never both.
   const [dup] = await deps.db`select id from received_invoices where file_sha256 = ${sha}`;
