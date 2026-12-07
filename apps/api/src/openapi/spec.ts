@@ -1,5 +1,6 @@
 import { commonResponses, commonSchemas, securitySchemes, type ModuleSpec, type PathItem, type Schema } from "./common.ts";
 import { assistant } from "./paths/assistant.ts";
+import { bank } from "./paths/bank.ts";
 import { auth } from "./paths/auth.ts";
 import { devices } from "./paths/devices.ts";
 import { health } from "./paths/health.ts";
@@ -10,7 +11,7 @@ import { issued } from "./paths/issued.ts";
 import { received } from "./paths/received.ts";
 import { settings } from "./paths/settings.ts";
 
-export const MODULES: ModuleSpec[] = [auth, ledger, devices, invoices, received, issued, insights, assistant, settings, health];
+export const MODULES: ModuleSpec[] = [auth, ledger, bank, devices, invoices, received, issued, insights, assistant, settings, health];
 
 function merge<T>(target: Record<string, T>, source: Record<string, T>, what: string) {
   for (const [k, v] of Object.entries(source)) {

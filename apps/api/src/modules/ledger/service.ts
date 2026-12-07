@@ -37,7 +37,7 @@ async function checkCategory(tx: Tx, categoryId: string | undefined, direction: 
 
 export async function insertTransaction(
   tx: Tx,
-  input: TransactionInput & { source: "manual" | "shortcut" | "invoice_payment"; deviceId?: string; cardAlias?: string; id?: string },
+  input: TransactionInput & { source: "manual" | "shortcut" | "invoice_payment" | "bank"; deviceId?: string; cardAlias?: string; id?: string },
 ) {
   await checkCategory(tx, input.categoryId, input.direction);
   const [row] = await tx`

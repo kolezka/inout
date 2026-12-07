@@ -521,3 +521,20 @@ main:has(.fab) { padding-bottom: calc(env(safe-area-inset-bottom) + 136px); }
 .rv-foot { display: flex; flex-direction: column; gap: 12px; }
 .rv-acts { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .rv-next { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+
+/* Bank import and review */
+.bank-row { padding: 12px 16px; border-top: 1px solid var(--split); }
+.bank-main { display: flex; gap: 12px; align-items: flex-start; }
+.bank-main .grow { min-width: 0; flex: 1; }
+.bank-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.bank-actions select, .bank-bulk select { max-width: 100%; min-height: 32px; padding: 4px 11px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); color: inherit; }
+.bank-bulk { display: flex; flex-wrap: wrap; gap: 8px; }
+.bank-bulk-create { display: flex; flex-wrap: wrap; gap: 8px; }
+.warn-text { color: var(--orange); }
+.bank-main .amt { text-align: right; white-space: nowrap; }
+.bank-acc { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.bank-new { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; padding: 12px 16px; }
+.bank-acc select, .bank-new input, .bank-new select { max-width: 100%; min-height: 32px; padding: 4px 11px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); color: inherit; }
+.bank-new label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.bank-prev { display: flex; gap: 8px; align-items: center; }
+.bank-prev .grow { min-width: 0; flex: 1; }

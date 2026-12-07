@@ -676,6 +676,62 @@ try {
     await page.waitFor("[...document.querySelectorAll('[data-testid=invoice-list] .row')].some((r) => r.textContent.includes('ZEW/1/2026') && r.textContent.includes('Wczytana'))");
   });
 
+  await step("bank import: upload a synthetic Revolut CSV, accept a match, create an entry, mark a transfer", async () => {
+    // One manual entry the card payment should match: same direction and PLN amount, within 3 days.
+    const made = await page.eval(`fetch('/api/v1/transactions', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ direction: 'expense', amountMinor: 3713, currency: 'PLN', occurredAt: '2026-11-19T12:00:00.000Z', description: 'Sklep e2e ręcznie' }) }).then((r) => r.status)`);
+    if (made !== 201) throw new Error(`manual entry not created: ${made}`);
+    const csv = [
+      "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance",
+      "CARD_PAYMENT,Current,2026-11-20 10:00:00,2026-11-20 10:00:05,Sklep e2e karta,-37.13,0.00,PLN,COMPLETED,962.87",
+      "CARD_PAYMENT,Current,2026-11-21 10:00:00,2026-11-21 10:00:05,Kawiarnia e2e,-12.00,0.00,PLN,COMPLETED,950.87",
+      "TRANSFER,Current,2026-11-22 10:00:00,2026-11-22 10:00:05,Na konto firmowe e2e,-500.00,0.00,PLN,COMPLETED,450.87",
+    ].join("\n");
+    await page.goto(`${ORIGIN}/#entries`);
+    await page.click("[data-testid=bank-import]");
+    await page.waitFor("location.hash === '#entries/import' && !!document.querySelector('[data-testid=bank-new-name]')");
+    await page.fill("[data-testid=bank-new-name]", "Revolut e2e");
+    await page.click("[data-testid=bank-new-create]");
+    await page.waitFor("document.querySelector('[data-testid=bank-account]')?.selectedOptions[0]?.textContent.includes('Revolut e2e')");
+    await page.waitFor(`(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([${JSON.stringify(csv)}], "revolut-e2e.csv", { type: "text/csv" }));
+      document.querySelector("[data-testid=bank-drop]").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await page.waitFor("document.querySelector('[data-testid=bank-preview-summary]')?.textContent.includes('Nowe: 3')");
+    if (!(await page.text("[data-testid=bank-preview-summary]")).includes("Możliwe duplikaty istniejących wpisów: 1")) throw new Error("likely duplicate not flagged");
+    await page.screenshot(join(ART, "desktop-bank-preview.png"));
+    await page.click("[data-testid=bank-confirm]");
+    await page.waitFor("document.querySelector('[data-testid=bank-result]')?.textContent.includes('Zaimportowano 3')");
+    await page.click("[data-testid=bank-go-review]");
+    await page.waitFor("location.hash === '#entries/bank' && document.querySelectorAll('[data-testid=bank-row]').length === 3");
+    const row = (title: string) => `[data-testid=bank-row][data-title='${title}']`;
+    if (!(await page.text(`${row("Sklep e2e karta")} [data-testid=bank-proposal]`)).includes("Sklep e2e ręcznie")) throw new Error("match not proposed");
+    await page.screenshot(join(ART, "desktop-bank-review.png"));
+    await page.click(`${row("Sklep e2e karta")} [data-testid=bank-accept]`);
+    await page.waitFor("document.querySelectorAll('[data-testid=bank-row]').length === 2");
+    await page.click(`${row("Kawiarnia e2e")} [data-testid=bank-create]`);
+    await page.waitFor("document.querySelectorAll('[data-testid=bank-row]').length === 1");
+    await page.click(`${row("Na konto firmowe e2e")} [data-testid=bank-transfer-manual]`);
+    await page.waitFor("!!document.querySelector('[data-testid=bank-empty]')");
+    // The match links the existing entry, the create adds one bank entry, the transfer adds nothing.
+    const bank = await page.eval(`fetch('/api/v1/transactions?month=2026-11').then((r) => r.json()).then((b) => b.transactions.filter((t) => t.source === 'bank').map((t) => t.amountMinor + ':' + t.direction))`);
+    if (JSON.stringify(bank) !== JSON.stringify(["1200:expense"])) throw new Error(`bank entries: ${JSON.stringify(bank)}`);
+    const states = (await db`select b.title, b.status, t.description from bank_transactions b left join transactions t on t.id = b.transaction_id where b.title like '%e2e%' order by b.booked_on`).map((r: any) => `${r.title}:${r.status}:${r.description ?? ""}`);
+    if (JSON.stringify(states) !== JSON.stringify(["Sklep e2e karta:matched:Sklep e2e ręcznie", "Kawiarnia e2e:created:Kawiarnia e2e", "Na konto firmowe e2e:transfer:"])) throw new Error(`bank rows: ${JSON.stringify(states)}`);
+    await page.goto(`${ORIGIN}/#home`);
+    await page.waitFor("!!document.querySelector('[data-testid=todo]')");
+    if (await page.eval("!!document.querySelector('[data-testid=bank-review]')")) throw new Error("Pulpit card shown with an empty queue");
+    // One row left waiting so the visual pass sees the Pulpit card and a review row at both widths.
+    const extra = "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance\\nCARD_PAYMENT,Current,2026-11-23 10:00:00,2026-11-23 10:00:05,Długa nazwa sprzedawcy e2e do sprawdzenia zawijania,-8.50,0.00,PLN,COMPLETED,442.37";
+    const accountId = (await db`select id from bank_accounts where name = 'Revolut e2e'`)[0].id;
+    const up = await page.eval(`fetch('/api/v1/bank/accounts/${accountId}/imports', { method: 'POST', headers: { 'content-type': 'text/csv' }, body: "${extra}" }).then((r) => r.status)`);
+    if (up !== 201) throw new Error(`second import: ${up}`);
+    await page.reload();
+    await page.waitFor("document.querySelector('[data-testid=bank-review-count]')?.textContent === '1'");
+  });
+
   await step("settings: AI connection test, turn AI off and back on, system values save and reset", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.waitFor("document.querySelector('[data-testid=ai-status]')?.textContent.trim() === 'Włączone'");
@@ -751,6 +807,15 @@ try {
         await layoutCheck(page, w);
         await visualCheck(page, `assistant ${tag}`);
         await page.screenshot(join(ART, `visual-assistant-${tag}.png`));
+        // Bank import and the full review list (one row waits since the bank step).
+        for (const [hash, ready] of [["entries/import", "[data-testid=bank-drop]"], ["entries/bank", "[data-testid=bank-row] [data-testid=bank-create]"]] as const) {
+          await page.eval(`location.hash = '${hash}', true`);
+          await page.waitFor(`!!document.querySelector('${ready}')`);
+          await Bun.sleep(150);
+          await layoutCheck(page, w);
+          await visualCheck(page, `${hash} ${tag}`);
+          await page.screenshot(join(ART, `visual-${hash.replace("/", "-")}-${tag}.png`));
+        }
         // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
         await nav("Pulpit");
         await page.click("[data-testid=add]");
