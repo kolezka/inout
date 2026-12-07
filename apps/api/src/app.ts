@@ -9,6 +9,7 @@ import { readdirSync } from "node:fs";
 import { ApiError } from "../../../packages/contracts/src/index.ts";
 import { authRoutes } from "./modules/auth/routes.ts";
 import { ledgerRoutes } from "./modules/ledger/routes.ts";
+import { bankRoutes } from "./modules/bank/routes.ts";
 import { deviceRoutes, shortcutIngestRoutes } from "./modules/shortcuts/routes.ts";
 import { invoiceRoutes } from "./modules/invoices/routes.ts";
 import { insightsRoutes } from "./modules/insights/routes.ts";
@@ -38,7 +39,7 @@ export function createApp(deps: Deps) {
   });
 
   // Enforced on the stream too, so a chunked body without Content-Length cannot bypass it.
-  // Invoice uploads and attachments are the only routes that take a file, so only they get the larger limit.
+  // Invoice uploads, attachments and bank imports are the only routes that take a file, so only they get the larger limit.
   const tooLarge = (c: Context) => c.json({ error: { code: "validation_failed", message: "Body too large" } }, 413);
   const smallBody = bodyLimit({ maxSize: MAX_BODY, onError: tooLarge });
   const fileBody = bodyLimit({ maxSize: MAX_FILE + 64 * 1024, onError: tooLarge });
@@ -98,6 +99,7 @@ export function createApp(deps: Deps) {
   api.route("/insights", insightsRoutes());
   api.route("/assistant", assistantRoutes());
   api.route("/settings", settingsRoutes());
+  api.route("/bank", bankRoutes());
   api.route("/", ledgerRoutes());
   app.route("/api/v1", api);
   app.route("/api", docsRoutes());

@@ -444,60 +444,63 @@ export interface PaymentInput {
 
 export async function addPayment(db: Db, invoiceId: string, p: PaymentInput, source: EventSource) {
   if (!!p.transactionId === !!p.newTransaction) throw fail("validation_failed", "Provide either transactionId or newTransaction, not both", 400);
-  return db.begin(async (tx) => {
-    // Lock order: invoice, then transaction. Every allocation path follows it.
-    const [inv] = await tx`select id, kind, status, number, currency from invoices where id = ${invoiceId} for update`;
-    if (!inv) throw fail("not_found", "Invoice not found", 404);
-    if (inv.status !== "issued") throw fail("validation_failed", "Payments can only be recorded for issued invoices", 400);
-    if (inv.kind !== "vat") throw fail("validation_failed", "Record payments against the original invoice", 400);
-    const s = await settlementOf(tx, invoiceId);
-    const pln = inv.currency === "PLN";
-    if (!pln && (p.settledMinor === undefined || (p.transactionId && p.amountMinor === undefined)))
-      throw fail("validation_failed", `For a ${inv.currency} invoice give both the PLN amount received and the ${inv.currency} amount it settles`, 400, { field: "settledMinor" });
-    if (pln && p.settledMinor !== undefined && p.settledMinor !== (p.amountMinor ?? p.newTransaction?.amountMinor))
-      throw fail("validation_failed", "For a PLN invoice the settled amount equals the payment", 400, { field: "settledMinor" });
-    if (!pln && p.settledMinor! > s.remainingMinor)
-      throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
+  return db.begin((tx) => addPaymentIn(tx as any, invoiceId, p, source));
+}
 
-    let txRow;
-    let amount: number;
-    if (p.newTransaction) {
-      amount = p.newTransaction.amountMinor;
-      if (pln && amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
-      const [cat] = await tx`select id from categories where code = 'sales'`;
-      txRow = await insertTransaction(tx as any, {
-        direction: "income",
-        amountMinor: amount,
-        currency: "PLN",
-        occurredAt: p.newTransaction.occurredAt,
-        categoryId: cat?.id,
-        scope: "business",
-        description: p.newTransaction.description || `Wpłata za ${inv.number}`,
-        source: "invoice_payment",
-      });
-    } else {
-      const [t] = await tx`select * from transactions where id = ${p.transactionId!} for update`;
-      if (!t) throw fail("not_found", "Transaction not found", 404);
-      if (t.voided_at) throw fail("validation_failed", "Voided transactions cannot be linked", 400);
-      if (t.direction !== "income") throw fail("validation_failed", "Only income can settle an invoice", 400);
-      const [a] = await tx`select coalesce(sum(amount_minor), 0) as s from invoice_payments where transaction_id = ${t.id}`;
-      const free = Number(t.amount_minor) - Number(a.s);
-      amount = p.amountMinor ?? Math.min(free, s.remainingMinor);
-      if (!Number.isSafeInteger(amount) || amount <= 0) throw fail("over_allocation", "Nothing left to allocate from this transaction", 409, { freeMinor: free });
-      if (amount > free) throw fail("over_allocation", "Transaction does not have that much unallocated", 409, { freeMinor: free });
-      if (pln && amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
-      txRow = t;
-    }
-    try {
-      const settled = pln ? amount : p.settledMinor!;
-      const [pay] = await tx`insert into invoice_payments (invoice_id, transaction_id, amount_minor, settled_minor) values (${invoiceId}, ${txRow.id}, ${amount}, ${settled}) returning id`;
-      await recordEvent(tx, invoiceId, "payment_added", source);
-      return { paymentId: pay.id, transactionId: txRow.id, amountMinor: amount, settledMinor: settled, createdTransaction: !!p.newTransaction, settlement: await settlementOf(tx, invoiceId) };
-    } catch (e: any) {
-      if (e?.errno === "23505") throw fail("conflict", "This transaction is already linked to the invoice", 409);
-      throw e;
-    }
-  });
+/** addPayment inside a caller's transaction, so a bank row and its payment commit together. */
+export async function addPaymentIn(tx: Db, invoiceId: string, p: PaymentInput, source: EventSource, txSource: "invoice_payment" | "bank" = "invoice_payment") {
+  // Lock order: invoice, then transaction. Every allocation path follows it.
+  const [inv] = await tx`select id, kind, status, number, currency from invoices where id = ${invoiceId} for update`;
+  if (!inv) throw fail("not_found", "Invoice not found", 404);
+  if (inv.status !== "issued") throw fail("validation_failed", "Payments can only be recorded for issued invoices", 400);
+  if (inv.kind !== "vat") throw fail("validation_failed", "Record payments against the original invoice", 400);
+  const s = await settlementOf(tx, invoiceId);
+  const pln = inv.currency === "PLN";
+  if (!pln && (p.settledMinor === undefined || (p.transactionId && p.amountMinor === undefined)))
+    throw fail("validation_failed", `For a ${inv.currency} invoice give both the PLN amount received and the ${inv.currency} amount it settles`, 400, { field: "settledMinor" });
+  if (pln && p.settledMinor !== undefined && p.settledMinor !== (p.amountMinor ?? p.newTransaction?.amountMinor))
+    throw fail("validation_failed", "For a PLN invoice the settled amount equals the payment", 400, { field: "settledMinor" });
+  if (!pln && p.settledMinor! > s.remainingMinor)
+    throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
+
+  let txRow;
+  let amount: number;
+  if (p.newTransaction) {
+    amount = p.newTransaction.amountMinor;
+    if (pln && amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
+    const [cat] = await tx`select id from categories where code = 'sales'`;
+    txRow = await insertTransaction(tx as any, {
+      direction: "income",
+      amountMinor: amount,
+      currency: "PLN",
+      occurredAt: p.newTransaction.occurredAt,
+      categoryId: cat?.id,
+      scope: "business",
+      description: p.newTransaction.description || `Wpłata za ${inv.number}`,
+      source: txSource,
+    });
+  } else {
+    const [t] = await tx`select * from transactions where id = ${p.transactionId!} for update`;
+    if (!t) throw fail("not_found", "Transaction not found", 404);
+    if (t.voided_at) throw fail("validation_failed", "Voided transactions cannot be linked", 400);
+    if (t.direction !== "income") throw fail("validation_failed", "Only income can settle an invoice", 400);
+    const [a] = await tx`select coalesce(sum(amount_minor), 0) as s from invoice_payments where transaction_id = ${t.id}`;
+    const free = Number(t.amount_minor) - Number(a.s);
+    amount = p.amountMinor ?? Math.min(free, s.remainingMinor);
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw fail("over_allocation", "Nothing left to allocate from this transaction", 409, { freeMinor: free });
+    if (amount > free) throw fail("over_allocation", "Transaction does not have that much unallocated", 409, { freeMinor: free });
+    if (pln && amount > s.remainingMinor) throw fail("over_allocation", "Payment exceeds the amount still due", 409, { remainingMinor: s.remainingMinor });
+    txRow = t;
+  }
+  try {
+    const settled = pln ? amount : p.settledMinor!;
+    const [pay] = await tx`insert into invoice_payments (invoice_id, transaction_id, amount_minor, settled_minor) values (${invoiceId}, ${txRow.id}, ${amount}, ${settled}) returning id`;
+    await recordEvent(tx, invoiceId, "payment_added", source);
+    return { paymentId: pay.id, transactionId: txRow.id, amountMinor: amount, settledMinor: settled, createdTransaction: !!p.newTransaction, settlement: await settlementOf(tx, invoiceId) };
+  } catch (e: any) {
+    if (e?.errno === "23505") throw fail("conflict", "This transaction is already linked to the invoice", 409);
+    throw e;
+  }
 }
 
 export async function removePayment(db: Db, invoiceId: string, paymentId: string, source: EventSource) {

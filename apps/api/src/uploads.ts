@@ -2,7 +2,7 @@ import type { Context } from "hono";
 import type { Env } from "./context.ts";
 import { fail } from "../../../packages/contracts/src/index.ts";
 
-/** Shared by received and issued invoice uploads and invoice attachments. */
+/** Shared by received and issued invoice uploads, invoice attachments and bank statement imports. */
 export const MAX_FILE = 20 * 1024 * 1024;
 
 export type UploadMime = "application/pdf" | "image/jpeg" | "image/png" | "image/webp";
@@ -46,7 +46,8 @@ export function isUploadPath(method: string, path: string): boolean {
   return (
     path === "/api/v1/invoicing/received" ||
     path === "/api/v1/invoicing/issued-uploads" ||
-    /^\/api\/v1\/invoicing\/invoices\/[0-9a-f-]{36}\/attachments$/i.test(path)
+    /^\/api\/v1\/invoicing\/invoices\/[0-9a-f-]{36}\/attachments$/i.test(path) ||
+    /^\/api\/v1\/bank\/accounts\/[0-9a-f-]{36}\/imports$/i.test(path)
   );
 }
 

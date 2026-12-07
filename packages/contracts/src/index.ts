@@ -22,6 +22,11 @@ export const ERROR_CODES = [
   "ai_disabled",
   "ai_unavailable",
   "fx_unavailable",
+  "bank_file_invalid",
+  "currency_mismatch",
+  "account_mismatch",
+  "bank_row_closed",
+  "match_mismatch",
   "ai_limit",
   "internal",
 ] as const;
