@@ -6,7 +6,7 @@ import { computeLines, InvoiceRuleError, isIsoDate, isValidNip, normalizeNip } f
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
-import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, importedNoDocument, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, duplicateInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -124,7 +124,7 @@ export function invoiceRoutes() {
     const [s] = await c.get("deps").db`select * from seller_profile where id = 1`;
     return c.json({
       seller: s
-        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
+        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, bankName: s.bank_name, swift: s.swift, signatoryName: s.signatory_name, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
         : null,
       environment: c.get("deps").config.ksefEnvironment,
     });
@@ -138,13 +138,17 @@ export function invoiceRoutes() {
     const basis = str(o, "exemptionBasis", { max: 256, optional: true }) ?? "";
     if (vatStatus === "exempt" && !basis) throw fail("validation_failed", "Exemption basis is required", 400, { field: "exemptionBasis" });
     const bank = (str(o, "bankAccount", { max: 40, optional: true }) ?? "").replace(/\s/g, "");
+    const bankName = str(o, "bankName", { max: 100, optional: true }) ?? "";
+    const swift = (str(o, "swift", { max: 11, optional: true }) ?? "").toUpperCase();
+    if (swift && !/^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$/.test(swift)) throw fail("validation_failed", "swift must be an 8 or 11 character BIC", 400, { field: "swift" });
+    const signatoryName = str(o, "signatoryName", { max: 100, optional: true }) ?? "";
     const logo = sellerLogo(o);
     // Any edit clears the owner confirmation, so production stays blocked until re-confirmed.
     await c.get("deps").db`
-      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, email, vat_status, exemption_basis, logo, confirmed_at)
-      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
+      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, bank_name, swift, signatory_name, email, vat_status, exemption_basis, logo, confirmed_at)
+      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${bankName}, ${swift}, ${signatoryName}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
       on conflict (id) do update set name = excluded.name, nip = excluded.nip, address_line1 = excluded.address_line1, address_line2 = excluded.address_line2,
-        bank_account = excluded.bank_account, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
+        bank_account = excluded.bank_account, bank_name = excluded.bank_name, swift = excluded.swift, signatory_name = excluded.signatory_name, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
         logo = excluded.logo, confirmed_at = null, updated_at = now()`;
     return c.json({ ok: true });
   });
@@ -212,6 +216,12 @@ export function invoiceRoutes() {
     d.buyerId = uuid(d.buyerId, "buyerId");
     const cid = await createDraft(deps.db, deps.config.ksefEnvironment, d, id);
     return c.json(await invoiceDetail(deps.db, cid), 201);
+  });
+
+  r.post("/invoices/:id/duplicate", async (c) => {
+    const db = c.get("deps").db;
+    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()));
+    return c.json(await invoiceDetail(db, id), 201);
   });
 
   r.get("/invoices/:id/preview", async (c) => {

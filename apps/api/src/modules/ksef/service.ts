@@ -49,6 +49,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     saleDate: saleDate !== issueDate ? saleDate : undefined,
     currency: inv.currency as Fa3Currency,
     reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
+    splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
     totals: sums.byRate
       .filter((r) => !isKor || r.netMinor !== 0 || r.vatMinor !== 0)

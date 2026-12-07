@@ -44,8 +44,10 @@ const draftFields: Record<string, Schema> = {
   templateId: { ...nullable(ref("Uuid")), description: "A saved template. Null or omitted renders with the default template for the invoice language." },
   currency: { type: "string", enum: [...INVOICE_CURRENCIES], description: "Omitted: PLN on a new draft, the original's on a correction. Non-PLN invoices may only use rates `np I` or `np II`." },
   language: { ...language, description: "Document language. Omitted: the buyer's language." },
+  splitPayment: { type: "boolean", description: "Mechanizm podzielonej płatności (FA(3) P_18A). Omitted: false on a new draft, the original's on a correction, which cannot change it." },
+  saleKind: { type: "string", enum: ["service", "goods"], description: "Omitted: service on a new draft, the original's on a correction, which cannot change it." },
 };
-const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language"];
+const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "saleKind"];
 const correctionReason = str(500, { minLength: 1 });
 
 const buyerInput = object(
@@ -81,14 +83,19 @@ export const invoices: ModuleSpec = {
     VatRate: { type: "string", enum: [...SUPPORTED_VAT_RATES], description: "`np I`: service outside Poland. `np II`: B2B service to an EU taxable person. `zw` only for VAT-exempt sellers." },
     SettlementStatus: { type: "string", enum: ["unpaid", "partially_paid", "paid", "nothing_due"] },
     InvoiceLineInput: lineInput,
-    InvoiceLine: object({
-      name: { type: "string" },
-      unit: { type: "string" },
-      quantity: { type: "string" },
-      unitNetPrice: { type: "string" },
-      vatRate: ref("VatRate"),
-      netMinor: ref("AmountMinor"),
-    }),
+    InvoiceLine: object(
+      {
+        name: { type: "string" },
+        unit: { type: "string" },
+        quantity: { type: "string" },
+        unitNetPrice: { type: "string" },
+        vatRate: ref("VatRate"),
+        netMinor: ref("AmountMinor"),
+        vatMinor: { type: "integer", description: "Invoice detail only. For display: the invoice VAT is computed per rate, so line amounts may not add up to it exactly." },
+        grossMinor: { type: "integer", description: "Invoice detail only." },
+      },
+      ["vatMinor", "grossMinor"],
+    ),
     InvoiceRateTotal: object({ vatRate: ref("VatRate"), netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } }),
     InvoiceTotals: object(
       {
@@ -113,13 +120,16 @@ export const invoices: ModuleSpec = {
         addressLine2: { type: "string" },
         countryCode: { type: "string" },
         bankAccount: { type: "string" },
+        bankName: { type: "string", description: "Sellers only, present when set." },
+        swift: { type: "string", description: "Sellers only, present when set." },
+        signatoryName: { type: "string", description: "Sellers only, present when set." },
         email: { type: "string" },
         vatStatus: { type: "string", enum: ["vat", "exempt"] },
         exemptionBasis: { type: "string" },
         kind: { type: "string", enum: ["domestic", "eu", "foreign"], description: "Non-domestic buyers only." },
         taxId: { type: "string" },
       },
-      ["nip", "addressLine2", "countryCode", "bankAccount", "email", "vatStatus", "exemptionBasis", "kind", "taxId"],
+      ["nip", "addressLine2", "countryCode", "bankAccount", "bankName", "swift", "signatoryName", "email", "vatStatus", "exemptionBasis", "kind", "taxId"],
     ),
     SellerProfile: object({
       name: { type: "string" },
@@ -127,6 +137,9 @@ export const invoices: ModuleSpec = {
       addressLine1: { type: "string" },
       addressLine2: { type: "string" },
       bankAccount: { type: "string" },
+      bankName: { type: "string" },
+      swift: { type: "string" },
+      signatoryName: { type: "string" },
       email: { type: "string" },
       vatStatus: { type: "string", enum: ["vat", "exempt"] },
       exemptionBasis: { type: "string" },
@@ -194,6 +207,8 @@ export const invoices: ModuleSpec = {
       notes: { type: "string" },
       currency: { type: "string", enum: [...INVOICE_CURRENCIES, "EUR"], description: "EUR only on imported invoices." },
       language,
+      splitPayment: { type: "boolean" },
+      saleKind: { type: "string", enum: ["service", "goods"] },
       fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
       pln: {
         ...nullable(object({ netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } })),
@@ -213,7 +228,13 @@ export const invoices: ModuleSpec = {
       corrections: arrayOf(
         object({ id: ref("Uuid"), number: nullable({ type: "string" }), status: { type: "string", enum: ["draft", "issued"] }, amountDueMinor: nullable({ type: "integer" }) }),
       ),
-      ksef: object({ state: ksefState, ksefNumber: nullable({ type: "string" }), upoAvailable: { type: "boolean" } }),
+      ksef: object({
+        state: ksefState,
+        ksefNumber: nullable({ type: "string" }),
+        upoAvailable: { type: "boolean" },
+        sentAt: { ...nullable(ref("Instant")), description: "When the invoice was queued for KSeF." },
+        acceptedAt: nullable(ref("Instant")),
+      }),
     }),
     InvoiceTemplate: object({
       id: { type: "string", description: "Uuid, or `builtin` / `builtin-en`." },
@@ -307,11 +328,14 @@ export const invoices: ModuleSpec = {
               addressLine2: str(200),
               email: str(200),
               bankAccount: str(40, { description: "Whitespace is removed." }),
+              bankName: str(100),
+              swift: { ...str(11, { description: "BIC, 8 or 11 characters; upper-cased." }), pattern: "^[A-Za-z]{6}[A-Za-z0-9]{2}([A-Za-z0-9]{3})?$" },
+              signatoryName: str(100, { description: "Printed under Podpisy." }),
               vatStatus: { type: "string", enum: ["vat", "exempt"] },
               exemptionBasis: str(256, { description: "Required when vatStatus is exempt." }),
               logo: str(200000, { description: "`data:image/(png|jpeg|webp);base64,...`; SVG and URLs are refused. Empty or omitted removes the logo." }),
             },
-            ["addressLine2", "email", "bankAccount", "exemptionBasis", "logo"],
+            ["addressLine2", "email", "bankAccount", "bankName", "swift", "signatoryName", "exemptionBasis", "logo"],
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
@@ -409,6 +433,17 @@ export const invoices: ModuleSpec = {
         parameters: [pathId("id", "The original invoice.")],
         requestBody: jsonBody({ allOf: [ref("InvoiceDraftInput"), object({ correctionReason })] }),
         responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 422) },
+      },
+    },
+    "/invoicing/invoices/{id}/duplicate": {
+      post: {
+        tags,
+        summary: "Create a draft like this invoice (Wystaw podobną)",
+        description:
+          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, split payment and sale kind into a new draft in the same environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
+        operationId: "duplicateInvoice",
+        parameters: [pathId("id", "The invoice to copy.")],
+        responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 404, 409) },
       },
     },
     "/invoicing/invoices/{id}/preview": {
