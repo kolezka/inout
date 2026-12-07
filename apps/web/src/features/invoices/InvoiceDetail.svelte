@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post, del, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
+  import { get, post, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
@@ -48,6 +48,53 @@
     } finally {
       busy = false;
     }
+  }
+
+  // The public URL is returned only when the link is made; it is not kept anywhere after this page.
+  let shareUrl = $state("");
+  let dragOver = $state(false);
+  const ATTACH_ACCEPT = "application/pdf,image/jpeg,image/png,image/webp";
+  const EVENT_LABELS: Record<string, string> = {
+    created: "Utworzono szkic",
+    issued: "Wystawiono",
+    duplicated: "Wystawiono podobną",
+    ksef_sent: "Wysłano do KSeF",
+    ksef_accepted: "KSeF przyjął",
+    ksef_rejected: "KSeF odrzucił",
+    pdf_downloaded: "Pobrano PDF",
+    html_downloaded: "Pobrano HTML",
+    payment_added: "Dodano płatność",
+    payment_removed: "Odłączono płatność",
+    share_enabled: "Włączono link publiczny",
+    share_disabled: "Wyłączono link publiczny",
+    attachment_added: "Dodano załącznik",
+    attachment_removed: "Usunięto załącznik",
+  };
+  const SOURCE_LABELS: Record<string, string> = { web: "aplikacja", api: "API", worker: "automat KSeF" };
+  const when = (iso: string) => new Date(iso).toLocaleString("pl-PL", { timeZone: "Europe/Warsaw", dateStyle: "short", timeStyle: "short" });
+  const size = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1).replace(".", ",")} MB` : `${Math.max(1, Math.round(n / 1024))} kB`);
+
+  async function addFiles(files: FileList | null | undefined) {
+    if (!files?.length) return;
+    await act(async () => {
+      for (const f of Array.from(files)) await upload(`/invoicing/invoices/${id}/attachments`, f);
+    });
+  }
+  async function removeAttachment(a: { id: string; fileName: string }) {
+    if (await ask(`Usunąć załącznik ${a.fileName}?`)) act(() => del(`/invoicing/invoices/${id}/attachments/${a.id}`));
+  }
+  async function makeShare() {
+    if (inv.share?.active && !(await ask("Wygenerować nowy link? Stary przestanie działać."))) return;
+    await act(async () => {
+      shareUrl = (await post<{ url: string }>(`/invoicing/invoices/${id}/share`, {})).url;
+    });
+  }
+  async function stopShare() {
+    if (!(await ask("Wyłączyć link publiczny?"))) return;
+    await act(async () => {
+      await del(`/invoicing/invoices/${id}/share`);
+      shareUrl = "";
+    });
   }
 
   async function issue() {
@@ -458,6 +505,73 @@
               {#each inv.corrections as k}
                 <button class="row" onclick={() => go(`invoices/${k.id}`)}><span class="grow">{k.number ?? "Szkic korekty"}</span><span class="badge b-gray">{k.status === "draft" ? "Szkic" : "Wystawiona"}</span></button>
               {/each}
+            </section>
+          {/if}
+
+          <section class="card mt" data-testid="attachments-card">
+            <h2 class="card-h">Załączniki</h2>
+            <div
+              class="card-b"
+              role="region"
+              aria-label="Upuść pliki, aby dodać załączniki"
+              data-testid="attachments-drop"
+              style={dragOver ? "outline:2px dashed var(--focus)" : ""}
+              ondragover={(e) => {
+                e.preventDefault();
+                dragOver = true;
+              }}
+              ondragleave={() => (dragOver = false)}
+              ondrop={(e) => {
+                e.preventDefault();
+                dragOver = false;
+                addFiles(e.dataTransfer?.files);
+              }}
+            >
+              {#each inv.attachments ?? [] as a (a.id)}
+                <div class="row" data-testid="attachment">
+                  <a class="grow" href="/api/v1/invoicing/invoices/{id}/attachments/{a.id}" download>{a.fileName}</a>
+                  <span class="footnote sec num">{size(a.size)}</span>
+                  <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removeAttachment(a)} data-testid="attachment-delete">Usuń</button>
+                </div>
+              {:else}
+                <p class="footnote sec" style="margin:0 0 8px">Brak załączników. Przeciągnij pliki tutaj.</p>
+              {/each}
+              <label class="btn secondary" style="display:inline-block;margin-top:8px">
+                Dodaj plik
+                <input type="file" accept={ATTACH_ACCEPT} multiple hidden disabled={busy} data-testid="attachment-input" onchange={(e) => addFiles(e.currentTarget.files)} />
+              </label>
+              <p class="footnote sec" style="margin:6px 0 0">PDF, JPEG, PNG lub WebP, do 20 MB.</p>
+            </div>
+          </section>
+
+          {#if inv.status === "issued" && !imported}
+            <section class="card mt" data-testid="share-card">
+              <h2 class="card-h">Link publiczny</h2>
+              <div class="card-b">
+                {#if shareUrl}
+                  <p style="margin:0 0 6px">Skopiuj link teraz, nie będzie pokazany ponownie:</p>
+                  <input readonly value={shareUrl} style="width:100%" data-testid="share-url" onfocus={(e) => e.currentTarget.select()} />
+                {:else if inv.share?.active}
+                  <p style="margin:0" data-testid="share-active">Link aktywny od {when(inv.share.createdAt)}.</p>
+                {:else}
+                  <p class="footnote sec" style="margin:0">Każdy z linkiem zobaczy fakturę bez logowania.</p>
+                {/if}
+                <div style="display:flex;gap:8px;margin-top:8px">
+                  <button class="btn secondary" disabled={busy} onclick={makeShare} data-testid="share-enable">{inv.share?.active ? "Wygeneruj nowy" : "Utwórz link"}</button>
+                  {#if inv.share?.active}<button class="btn secondary" disabled={busy} onclick={stopShare} data-testid="share-disable">Wyłącz</button>{/if}
+                </div>
+              </div>
+            </section>
+          {/if}
+
+          {#if (inv.events ?? []).length}
+            <section class="card mt" data-testid="activity-card">
+              <h2 class="card-h">Aktywność</h2>
+              <ul class="card-b" style="list-style:none;margin:0">
+                {#each inv.events as ev}
+                  <li data-testid="activity-event"><span class="num footnote sec">{when(ev.at)}</span> {EVENT_LABELS[ev.kind] ?? ev.kind} <span class="footnote sec">({SOURCE_LABELS[ev.source] ?? ev.source})</span></li>
+                {/each}
+              </ul>
             </section>
           {/if}
         </div>
