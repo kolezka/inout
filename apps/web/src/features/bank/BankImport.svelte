@@ -2,7 +2,7 @@
   import { get, post, upload, money, errorText, plDate } from "../../lib/api.ts";
   import BankConnect from "./BankConnect.svelte";
 
-  let { go, bankCallback = null }: { go: (hash: string) => void; bankCallback?: string | null } = $props();
+  let { go, takeBankCallback }: { go: (hash: string) => void; takeBankCallback: () => string | null } = $props();
 
   const PROVIDERS = [
     { id: "revolut", label: "Revolut" },
@@ -130,7 +130,7 @@
     {/if}
   </section>
 
-  <BankConnect callback={bankCallback} onChange={loadAccounts} />
+  <BankConnect callback={takeBankCallback()} onChange={loadAccounts} />
 
   <input bind:this={input} type="file" accept=".csv,.txt,.sta,.mt940,text/csv,text/plain" hidden data-testid="bank-file" onchange={(e) => picked(e.currentTarget.files)} />
   <button

@@ -797,6 +797,14 @@ try {
     const rows = await db`select b.external_id, b.status, b.amount_minor from bank_transactions b join bank_accounts a on a.id = b.bank_account_id where a.connection_id is not null`;
     const got = JSON.stringify(rows.map((r: any) => [r.external_id, r.status, Number(r.amount_minor)]));
     if (got !== '[["e2e-sync-1","new",-2137]]') throw new Error(`synced rows: ${got}`);
+    // Leaving and reopening the screen must not replay the already used callback.
+    await page.eval("(location.hash = '#entries', 1)");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-import]')");
+    await page.eval("(location.hash = '#entries/import', 1)");
+    await page.waitFor("document.querySelector('[data-testid=bank-connection-status]')?.textContent.trim() === 'Aktywne'");
+    await Bun.sleep(300);
+    const err = await page.eval<string | null>("document.querySelector('[data-testid=bank-connect-error]')?.textContent ?? null");
+    if (err !== null) throw new Error(`callback replayed on reopen: ${err}`);
   });
 
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
