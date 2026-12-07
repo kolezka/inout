@@ -15,6 +15,9 @@ x-env: &env
   DATABASE_URL: postgres://inout:${SERVICE_PASSWORD_POSTGRES}@db:5432/inout
   KSEF_ENV: ${KSEF_ENV:-test}
   KSEF_ALLOW_PRODUCTION: ${KSEF_ALLOW_PRODUCTION:-false}
+  # Bank sync through Enable Banking; leave both empty to switch it off. The key is a PEM, never stored in the database.
+  ENABLE_BANKING_APP_ID: ${ENABLE_BANKING_APP_ID:-}
+  ENABLE_BANKING_PRIVATE_KEY: ${ENABLE_BANKING_PRIVATE_KEY:-}
 
 services:
   db:

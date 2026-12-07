@@ -33,7 +33,23 @@ export const bank: ModuleSpec = {
       iban: nullable({ type: "string" }),
       currency: { type: "string", pattern: "^[A-Z]{3}$" },
       scope: ref("Scope"),
+      connectionId: { ...nullable(ref("Uuid")), description: "Enable Banking connection that syncs this account, if any." },
       archivedAt: nullable(ref("Instant")),
+    }),
+    BankConnection: object({
+      id: ref("Uuid"),
+      aspspName: { type: "string" },
+      aspspCountry: { type: "string", pattern: "^[A-Z]{2}$" },
+      psuType: { type: "string", enum: ["personal", "business"] },
+      status: {
+        type: "string",
+        enum: ["pending", "active", "reconnect_needed"],
+        description: "`pending`: waiting for the bank's consent. `reconnect_needed`: consent ended or was revoked; connect the bank again.",
+      },
+      validUntil: { ...nullable(ref("Instant")), description: "When the bank consent ends." },
+      lastSyncAt: nullable(ref("Instant")),
+      lastSyncError: nullable({ type: "string" }),
+      accounts: arrayOf(object({ id: ref("Uuid"), name: { type: "string" }, currency: { type: "string" }, syncedThrough: nullable(ref("Date")) })),
     }),
     BankTransaction: object({
       id: ref("Uuid"),
@@ -60,6 +76,70 @@ export const bank: ModuleSpec = {
     },
   },
   paths: {
+    "/bank/connections": {
+      get: {
+        tags,
+        summary: "List Enable Banking connections",
+        description: "`configured` is false when the server has no Enable Banking app id and key; the list is then empty and connecting answers 503.",
+        operationId: "listBankConnections",
+        responses: { 200: jsonResponse(object({ configured: { type: "boolean" }, connections: arrayOf(ref("BankConnection")) })), ...errors(401) },
+      },
+      post: {
+        tags,
+        summary: "Start connecting a bank",
+        description:
+          "Checks the bank against Enable Banking's list, stores a pending connection with a hash of a fresh `state` and returns the bank's consent URL. The bank sends the browser back to `/bank/callback` on the web app, which calls the callback endpoint.",
+        operationId: "startBankConnection",
+        requestBody: jsonBody(
+          object({ aspspName: { type: "string", minLength: 1, maxLength: 200 }, aspspCountry: { type: "string", pattern: "^[A-Za-z]{2}$" }, psuType: { type: "string", enum: ["personal", "business"], default: "personal" } }, ["psuType"]),
+        ),
+        responses: { 201: jsonResponse(object({ id: ref("Uuid"), url: { type: "string", format: "uri" } }), "Created"), ...errors(400, 401, 403, 503) },
+      },
+    },
+    "/bank/aspsps": {
+      get: {
+        tags,
+        summary: "Banks Enable Banking offers in a country",
+        operationId: "listBankAspsps",
+        parameters: [{ ...query("country", { type: "string", pattern: "^[A-Za-z]{2}$" }, "Two-letter country code."), required: true }],
+        responses: {
+          200: jsonResponse(object({ aspsps: arrayOf(object({ name: { type: "string" }, country: { type: "string" }, psuTypes: arrayOf({ type: "string" }), maximumConsentValidity: nullable({ type: "integer" }), beta: { type: "boolean" } })) })),
+          ...errors(400, 401, 503),
+        },
+      },
+    },
+    "/bank/connections/callback": {
+      post: {
+        tags,
+        summary: "Finish connecting a bank",
+        description:
+          "The query parameters the bank returned. An unknown, expired (30 minutes) or already used `state` is `bank_state_invalid` and nothing is sent to Enable Banking. `error` from the bank is `bank_auth_failed`. On success the accounts are attached to existing bank accounts by identification hash, then IBAN and currency, or created.",
+        operationId: "finishBankConnection",
+        requestBody: jsonBody(
+          object({ state: { type: "string", maxLength: 200 }, code: { type: "string", maxLength: 2000 }, error: { type: "string", maxLength: 200 }, errorDescription: { type: "string", maxLength: 1000 } }, ["code", "error", "errorDescription"]),
+        ),
+        responses: { 200: jsonResponse(ref("BankConnection")), ...errors(400, 401, 403, 503) },
+      },
+    },
+    "/bank/connections/{id}/sync": {
+      post: {
+        tags,
+        summary: "Sync a connection now",
+        description:
+          "Fetches booked transactions from the last synced day minus 5 days (90 days on the first run), follows `continuation_key` and stores them like a file import: the bank's `entry_reference` is the row id, otherwise the same hash and position as files. Pending rows are skipped. Lapsed or revoked consent is 409 `bank_reconnect_needed` and the connection shows `reconnect_needed`. The worker also syncs active connections every 6 hours.",
+        operationId: "syncBankConnection",
+        parameters: [pathId()],
+        responses: {
+          200: jsonResponse(
+            object({
+              connection: ref("BankConnection"),
+              accounts: arrayOf(object({ accountId: ref("Uuid"), name: { type: "string" }, imported: { type: "integer" }, alreadyImported: { type: "integer" }, fxMissing: { type: "integer" } })),
+            }),
+          ),
+          ...errors(401, 403, 404, 409, 503),
+        },
+      },
+    },
     "/bank/accounts": {
       get: { tags, summary: "List bank accounts", operationId: "listBankAccounts", responses: { 200: jsonResponse(object({ accounts: arrayOf(ref("BankAccount")) })), ...errors(401) } },
       post: {

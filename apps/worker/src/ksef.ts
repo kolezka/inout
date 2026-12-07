@@ -1,10 +1,16 @@
-// KSeF worker process. Credentials come from KSEF_SECRETS_DIR (seal-cert.pem, seal-key.pem, nip); never from the database or the repo.
+// KSeF worker process, which also runs the periodic Enable Banking sync. Credentials come from KSEF_SECRETS_DIR (seal-cert.pem, seal-key.pem, nip); never from the database or the repo.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDb } from "../../api/src/db.ts";
 import { log } from "../../api/src/log.ts";
 import { createKsefClient, type KsefClient, type KsefEnvironment, type OnlineSession, type PublicKeyCertificate } from "../../../integrations/ksef/client.ts";
 import { runOnce, type KsefGateway } from "./ksef-process.ts";
+import { createEnableBankingClient, enableBankingFromEnv, type EnableBankingConfig } from "../../api/src/modules/bank/enable-banking.ts";
+import { syncDue } from "../../api/src/modules/bank/sync.ts";
+import { nbpLookup } from "../../api/src/modules/invoices/nbp.ts";
+
+/** How often the loop looks for bank connections due a sync; each one is synced every SYNC_EVERY_MS. */
+const BANK_CHECK_MS = 10 * 60_000;
 
 export interface KsefCredentials {
   nip: string;
@@ -92,9 +98,16 @@ if (import.meta.main) {
     console.error(`KSeF credentials missing or incomplete${dir ? ` in ${dir}` : ""} (need nip, seal-cert.pem, seal-key.pem): ${(e as Error).message}`);
     process.exit(2);
   }
-  if (!creds) {
+  let bank: EnableBankingConfig | null = null;
+  try {
+    bank = enableBankingFromEnv(process.env);
+  } catch (e) {
+    console.error(`Enable Banking config: ${(e as Error).message}`);
+    process.exit(2);
+  }
+  if (!creds) log("warn", "KSeF delivery disabled: no credentials configured", { event: "worker_disabled" });
+  if (!creds && !bank) {
     // Nothing configured at all: stay up and say so, instead of crash-looping under a restart policy.
-    log("warn", "KSeF delivery disabled: no credentials configured", { event: "worker_disabled" });
     await new Promise<void>((resolve) => {
       process.on("SIGTERM", resolve);
       process.on("SIGINT", resolve);
@@ -102,15 +115,23 @@ if (import.meta.main) {
     process.exit(0);
   }
   const db = createDb(url, { max: 2 });
-  const gw = createGateway(createKsefClient({ environment: env, allowProduction }), creds);
+  const gw = creds ? createGateway(createKsefClient({ environment: env, allowProduction }), creds) : null;
+  const bankDeps = bank ? { db, fx: nbpLookup(), bankApi: createEnableBankingClient(bank) } : null;
+  let nextBankCheck = 0;
   const id = `ksef-${process.pid}`;
   let stop = false;
   process.on("SIGTERM", () => (stop = true));
   process.on("SIGINT", () => (stop = true));
-  log("info", "worker started", { event: "worker_start", env });
+  log("info", "worker started", { event: "worker_start", env, ksef: !!gw, bankSync: !!bankDeps });
   while (!stop) {
     try {
-      if (!(await runOnce(db, gw, id))) await Bun.sleep(2000);
+      if (bankDeps && Date.now() >= nextBankCheck) {
+        nextBankCheck = Date.now() + BANK_CHECK_MS;
+        for (const r of await syncDue(bankDeps, new Date())) {
+          log(r.ok ? "info" : "warn", "bank sync", { event: "bank_sync", connection: r.connectionId, ok: r.ok, error: r.error });
+        }
+      }
+      if (!gw || !(await runOnce(db, gw, id))) await Bun.sleep(2000);
     } catch (e) {
       log("error", "worker loop error", { error: String((e as Error)?.message ?? e).slice(0, 200) });
       await Bun.sleep(5000);

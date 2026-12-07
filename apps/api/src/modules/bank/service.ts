@@ -13,7 +13,7 @@ import type { EventSource } from "../invoices/events.ts";
 export const MATCH_WINDOW_DAYS = 3;
 
 export function toApiAccount(r: any) {
-  return { id: r.id, name: r.name, provider: r.provider, iban: r.iban, currency: r.currency, scope: r.scope, archivedAt: r.archived_at ? new Date(r.archived_at).toISOString() : null };
+  return { id: r.id, name: r.name, provider: r.provider, iban: r.iban, currency: r.currency, scope: r.scope, connectionId: r.connection_id ?? null, archivedAt: r.archived_at ? new Date(r.archived_at).toISOString() : null };
 }
 
 export async function listAccounts(db: Db) {
@@ -50,7 +50,7 @@ function parseFile(bytes: Uint8Array) {
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) : s);
 
 /** NBP rate per booking date, fetched once per date in a file. A failure is kept as the row's reason, never guessed. */
-async function plnFor(deps: Deps, rows: BankRow[]): Promise<Map<string, { pln: number; rate: string; table: string; date: string } | { reason: string }>> {
+async function plnFor(deps: Pick<Deps, "fx">, rows: BankRow[]): Promise<Map<string, { pln: number; rate: string; table: string; date: string } | { reason: string }>> {
   const byDate = new Map<string, Promise<{ rate: string; tableNo: string; date: string } | { reason: string }>>();
   const out = new Map();
   for (const r of rows) {
@@ -96,6 +96,16 @@ export async function importFile(deps: Deps, accountId: string, bytes: Uint8Arra
     return { format: file.format, encoding: file.encoding, newCount: fresh.length, alreadyImported: rows.length - fresh.length, rows: preview };
   }
 
+  const res = await storeRows(deps, accountId, fresh);
+  return { format: file.format, encoding: file.encoding, imported: res.imported, alreadyImported: rows.length - res.imported, fxMissing: res.fxMissing };
+}
+
+/**
+ * The shared tail of file import and bank sync: NBP conversion, then insert. Rows must carry external ids; a row whose
+ * id is already stored for the account is skipped, so overlapping files or syncs add nothing twice.
+ */
+export async function storeRows(deps: Pick<Deps, "db" | "fx">, accountId: string, fresh: BankRow[]) {
+  const db = deps.db;
   const pln = await plnFor(deps, fresh);
   let imported = 0;
   let fxMissing = 0;
@@ -115,7 +125,7 @@ export async function importFile(deps: Deps, accountId: string, bytes: Uint8Arra
       }
     }
   });
-  return { format: file.format, encoding: file.encoding, imported, alreadyImported: rows.length - imported, fxMissing };
+  return { imported, fxMissing };
 }
 
 function toApiRow(r: any) {
