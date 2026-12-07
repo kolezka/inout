@@ -133,6 +133,11 @@ const MESSAGES: Record<string, string> = {
   invoice_frozen: "Wystawionej faktury nie można zmienić. Użyj korekty.",
   seller_not_configured: "Uzupełnij dane sprzedawcy w Ustawieniach.",
   fx_unavailable: "Nie udało się pobrać kursu NBP. Wpisz kurs ręcznie i spróbuj ponownie.",
+  bank_sync_not_configured: "Synchronizacja z bankiem nie jest skonfigurowana na serwerze.",
+  bank_state_invalid: "Link powrotny z banku jest nieznany, wygasł albo został już użyty. Połącz bank jeszcze raz.",
+  bank_auth_failed: "Bank nie udzielił dostępu. Połącz bank jeszcze raz.",
+  bank_reconnect_needed: "Zgoda banku wygasła albo została cofnięta. Połącz bank ponownie.",
+  bank_provider_error: "Enable Banking nie odpowiada poprawnie. Spróbuj później.",
   ksef_original_not_accepted: "Najpierw wyślij do KSeF fakturę korygowaną i poczekaj na jej przyjęcie.",
 };
 
