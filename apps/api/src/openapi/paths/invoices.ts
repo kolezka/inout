@@ -1,4 +1,4 @@
-import { arrayOf, errors, jsonBody, jsonResponse, nullable, object, pathId, query, ref, type ModuleSpec, type Schema } from "../common.ts";
+import { PUBLIC, arrayOf, errors, jsonBody, jsonResponse, nullable, object, pathId, query, ref, type ModuleSpec, type Schema } from "../common.ts";
 import { SUPPORTED_VAT_RATES } from "../../../../../packages/domain/src/invoices.ts";
 import { INVOICE_CURRENCIES } from "../../../../../packages/domain/src/money.ts";
 
@@ -248,6 +248,27 @@ export const invoices: ModuleSpec = {
         sentAt: { ...nullable(ref("Instant")), description: "When the invoice was queued for KSeF." },
         acceptedAt: nullable(ref("Instant")),
       }),
+      attachments: arrayOf(ref("InvoiceAttachment")),
+      share: {
+        ...object({ active: { type: "boolean" }, createdAt: { ...nullable(ref("Instant")), description: "When the current link was made." } }),
+        description: "The token is never shown again after it is made; only its SHA-256 is stored.",
+      },
+      events: { ...arrayOf(ref("InvoiceEvent")), description: "Activity, newest first, at most 200." },
+    }),
+    InvoiceAttachment: object({
+      id: ref("Uuid"),
+      fileName: { type: "string" },
+      mime: { type: "string", enum: ["application/pdf", "image/jpeg", "image/png", "image/webp"] },
+      size: { type: "integer" },
+      createdAt: ref("Instant"),
+    }),
+    InvoiceEvent: object({
+      kind: {
+        type: "string",
+        enum: ["created", "issued", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed"],
+      },
+      source: { type: "string", enum: ["web", "api", "worker"], description: "web: a browser session; api: another authenticated client; worker: the KSeF worker." },
+      at: ref("Instant"),
     }),
     InvoiceTemplate: object({
       id: { type: "string", description: "Uuid, or `builtin` / `builtin-en`." },
@@ -494,6 +515,81 @@ export const invoices: ModuleSpec = {
         operationId: "getInvoicePdf",
         parameters: [pathId(), { name: "inline", in: "query", required: false, description: "`1` serves it inline instead of as an attachment.", schema: { type: "string", enum: ["1"] } }],
         responses: { 200: pdf(), ...errors(400, 401, 404, 503) },
+      },
+    },
+    "/invoicing/invoices/{id}/attachments": {
+      post: {
+        tags,
+        summary: "Attach a file to an invoice",
+        description:
+          "Any status. The raw request body is the file (PDF, JPEG, PNG or WebP, at most 20 MB, the same limits as received uploads); its type is sniffed from the bytes. Records `attachment_added`.",
+        operationId: "addInvoiceAttachment",
+        parameters: [pathId(), { name: "X-File-Name", in: "header", required: false, description: "URI-encoded original file name.", schema: { type: "string" } }],
+        requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } },
+        responses: { 201: jsonResponse(object({ attachment: ref("InvoiceAttachment") }), "Attached"), ...errors(400, 401, 403, 404, 413) },
+      },
+    },
+    "/invoicing/invoices/{id}/attachments/{attachmentId}": {
+      get: {
+        tags,
+        summary: "Download an attachment",
+        description: "Served as an attachment with an RFC 5987 file name, `X-Content-Type-Options: nosniff` and a sandboxing CSP.",
+        operationId: "getInvoiceAttachment",
+        parameters: [pathId(), pathId("attachmentId")],
+        responses: {
+          200: { description: "The file", content: { "application/pdf": { schema: { type: "string", format: "binary" } }, "image/*": { schema: { type: "string", format: "binary" } } } },
+          ...errors(400, 401, 404),
+        },
+      },
+      delete: {
+        tags,
+        summary: "Delete an attachment",
+        description: "Any status. Records `attachment_removed`.",
+        operationId: "deleteInvoiceAttachment",
+        parameters: [pathId(), pathId("attachmentId")],
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 404) },
+      },
+    },
+    "/invoicing/invoices/{id}/share": {
+      post: {
+        tags,
+        summary: "Make or replace the public link",
+        description:
+          "Issued, app-made invoices only (409 otherwise). Returns the URL once; only the SHA-256 of its token is stored. Calling it again replaces the token, so the old link stops working. Records `share_enabled`.",
+        operationId: "enableInvoiceShare",
+        parameters: [pathId()],
+        responses: { 201: jsonResponse(object({ url: { type: "string", format: "uri" } }), "Link made"), ...errors(400, 401, 403, 404, 409) },
+      },
+      delete: {
+        tags,
+        summary: "Turn the public link off",
+        description: "Idempotent. Records `share_disabled` when a link existed.",
+        operationId: "disableInvoiceShare",
+        parameters: [pathId()],
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 404) },
+      },
+    },
+    "/public/invoices/{token}": {
+      get: {
+        ...PUBLIC,
+        tags,
+        summary: "Open a shared invoice",
+        description:
+          "No session. The stored HTML document with `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy: no-referrer` and a sandboxing CSP. Unknown, disabled, malformed and non-issued tokens all answer the same 404.",
+        operationId: "getPublicInvoice",
+        parameters: [{ name: "token", in: "path", required: true, schema: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" } }],
+        responses: { 200: html(), ...errors(404) },
+      },
+    },
+    "/public/invoices/{token}/pdf": {
+      get: {
+        ...PUBLIC,
+        tags,
+        summary: "Shared invoice as PDF",
+        description: "No session. Same headers and 404 rules as the HTML.",
+        operationId: "getPublicInvoicePdf",
+        parameters: [{ name: "token", in: "path", required: true, schema: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" } }],
+        responses: { 200: pdf(), ...errors(404, 503) },
       },
     },
     "/invoicing/invoices/{id}/issue": {

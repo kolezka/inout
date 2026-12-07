@@ -11,6 +11,10 @@ import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
 import { GALLERY, galleryPreset } from "./gallery.ts";
+import { recordEvent, sourceOf } from "./events.ts";
+import { addAttachment, readAttachment, removeAttachment } from "./attachments.ts";
+import { disableShare, enableShare } from "./share.ts";
+import { contentDisposition, rawFile } from "../../uploads.ts";
 import { storePreview, takePreview } from "./preview-store.ts";
 
 // Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
@@ -192,7 +196,7 @@ export function invoiceRoutes() {
     const o = obj(await c.req.json().catch(() => null));
     const d = parseDraft(o, "vat");
     d.buyerId = uuid(d.buyerId, "buyerId");
-    const id = await createDraft(deps.db, deps.config.ksefEnvironment, d);
+    const id = await createDraft(deps.db, deps.config.ksefEnvironment, d, { source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id), 201);
   });
 
@@ -220,13 +224,13 @@ export function invoiceRoutes() {
     const id = uuid(c.req.param("id"), "id");
     const d = parseDraft(obj(await c.req.json().catch(() => null)), "correction");
     d.buyerId = uuid(d.buyerId, "buyerId");
-    const cid = await createDraft(deps.db, deps.config.ksefEnvironment, d, id);
+    const cid = await createDraft(deps.db, deps.config.ksefEnvironment, d, { source: sourceOf(c), correctedId: id });
     return c.json(await invoiceDetail(deps.db, cid), 201);
   });
 
   r.post("/invoices/:id/duplicate", async (c) => {
     const db = c.get("deps").db;
-    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()));
+    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()), sourceOf(c));
     return c.json(await invoiceDetail(db, id), 201);
   });
 
@@ -237,9 +241,11 @@ export function invoiceRoutes() {
 
   r.get("/invoices/:id/document", async (c) => {
     const id = uuid(c.req.param("id"), "id");
-    const [inv] = await c.get("deps").db`select number, origin, document_html, document_sha256 from invoices where id = ${id} and status = 'issued'`;
+    const db = c.get("deps").db;
+    const [inv] = await db`select number, origin, document_html, document_sha256 from invoices where id = ${id} and status = 'issued'`;
     if (!inv) throw fail("not_found", "Issued document not found", 404);
     if (inv.origin === "imported") throw importedNoDocument();
+    await recordEvent(db, id, "html_downloaded", sourceOf(c));
     const file = `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.html`;
     return new Response(inv.document_html, {
       headers: {
@@ -261,6 +267,8 @@ export function invoiceRoutes() {
     // Issued: rendered from the stored, hashed document, so the PDF always matches it.
     const html = await buildPreview(deps.db, id);
     const pdf = await deps.pdf.render(html);
+    // The inline preview is viewing, not a download. Recorded after rendering, so a failed render leaves no event.
+    if (c.req.query("inline") !== "1") await recordEvent(deps.db, id, "pdf_downloaded", sourceOf(c));
     const file = inv.status === "issued" ? `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.pdf` : "szkic-faktury.pdf";
     return new Response(pdf, { headers: { "content-type": "application/pdf", "content-disposition": `${c.req.query("inline") === "1" ? "inline" : "attachment"}; filename="${file}"`, "cache-control": "no-store" } });
   });
@@ -322,7 +330,7 @@ export function invoiceRoutes() {
     const id = uuid(c.req.param("id"), "id");
     const o = await c.req.json().catch(() => ({}));
     const fxManual = o && typeof o === "object" && o.fx ? manualFx(o.fx) : undefined;
-    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, manualFx: fxManual });
+    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
     return c.json({ ...res, invoice: await invoiceDetail(deps.db, id) });
   });
 
@@ -333,22 +341,55 @@ export function invoiceRoutes() {
     let res;
     if (o.newTransaction) {
       const n = obj(o.newTransaction);
-      res = await addPayment(deps.db, id, { newTransaction: { amountMinor: amount(n), occurredAt: instant(n, "occurredAt")!, description: str(n, "description", { max: 500, optional: true }) ?? "" }, settledMinor: settled(o) });
+      res = await addPayment(deps.db, id, { newTransaction: { amountMinor: amount(n), occurredAt: instant(n, "occurredAt")!, description: str(n, "description", { max: 500, optional: true }) ?? "" }, settledMinor: settled(o) }, sourceOf(c));
     } else {
-      res = await addPayment(deps.db, id, { transactionId: uuid(o.transactionId, "transactionId"), amountMinor: o.amountMinor === undefined ? undefined : amount(o), settledMinor: settled(o) });
+      res = await addPayment(deps.db, id, { transactionId: uuid(o.transactionId, "transactionId"), amountMinor: o.amountMinor === undefined ? undefined : amount(o), settledMinor: settled(o) }, sourceOf(c));
     }
     return c.json(res, 201);
   });
 
   r.delete("/invoices/:id/payments/:paymentId", async (c) => {
-    const res = await removePayment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("paymentId"), "paymentId"));
+    const res = await removePayment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("paymentId"), "paymentId"), sourceOf(c));
     return c.json({ settlement: res });
   });
 
   r.post("/invoices/:id/ksef", async (c) => {
     const deps = c.get("deps");
-    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"));
+    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c));
     return c.json(res, res.created ? 202 : 200);
+  });
+
+  r.post("/invoices/:id/attachments", async (c) => {
+    const f = await rawFile(c, "zalacznik");
+    const a = await addAttachment(c.get("deps").db, uuid(c.req.param("id"), "id"), f.name, f.bytes, sourceOf(c));
+    return c.json({ attachment: a }, 201);
+  });
+
+  r.get("/invoices/:id/attachments/:attachmentId", async (c) => {
+    const f = await readAttachment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("attachmentId"), "attachmentId"));
+    c.header("content-type", f.mime);
+    c.header("content-disposition", contentDisposition("attachment", f.name));
+    c.header("x-content-type-options", "nosniff");
+    c.header("content-security-policy", "default-src 'none'; sandbox");
+    c.header("cache-control", "private, no-store");
+    return c.body(f.data as Uint8Array<ArrayBuffer>);
+  });
+
+  r.delete("/invoices/:id/attachments/:attachmentId", async (c) => {
+    await removeAttachment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("attachmentId"), "attachmentId"), sourceOf(c));
+    return c.json({ ok: true });
+  });
+
+  r.post("/invoices/:id/share", async (c) => {
+    const deps = c.get("deps");
+    const token = await enableShare(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    // Shown once; afterwards the detail only says the link is active.
+    return c.json({ url: `${deps.config.publicOrigin}/api/v1/public/invoices/${token}` }, 201);
+  });
+
+  r.delete("/invoices/:id/share", async (c) => {
+    await disableShare(c.get("deps").db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    return c.json({ ok: true });
   });
 
   r.get("/invoices/:id/ksef", async (c) => c.json(await ksefDetail(c.get("deps").db, uuid(c.req.param("id"), "id"))));

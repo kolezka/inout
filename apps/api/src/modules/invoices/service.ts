@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { recordEvent, listEvents, type EventSource } from "./events.ts";
 import type { Db } from "../../db.ts";
 import { fail, uuid } from "../../../../../packages/contracts/src/index.ts";
 import {
@@ -158,7 +159,15 @@ async function templateRef(tx: any, templateId: string | null | undefined): Prom
   return t.id;
 }
 
-export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?: string) {
+export interface CreateOptions {
+  source: EventSource;
+  correctedId?: string;
+  /** The invoice this one copies; it gets a "duplicated" event in the same transaction. */
+  duplicatedFrom?: string;
+}
+
+export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: CreateOptions) {
+  const correctedId = opts.correctedId;
   return db.begin(async (tx) => {
     const [b] = await tx`select id, kind, language from buyers where id = ${d.buyerId} and archived_at is null`;
     if (!b) throw fail("validation_failed", "Unknown buyer", 400, { field: "buyerId" });
@@ -196,6 +205,8 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, correctedId?
       values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
+    await recordEvent(tx, inv.id, "created", opts.source);
+    if (opts.duplicatedFrom) await recordEvent(tx, opts.duplicatedFrom, "duplicated", opts.source);
     return inv.id as string;
   });
 }
@@ -308,6 +319,7 @@ export function isoDate(d: any): string {
 
 export interface IssueOptions {
   allowProduction: boolean;
+  source: EventSource;
   /** NBP lookup for non-PLN invoices. */
   fx?: FxLookup;
   /** Owner-typed rate; wins over the lookup. */
@@ -404,6 +416,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
       issued_at = now(), version = version + 1, updated_at = now()
       where id = ${id}`;
+    await recordEvent(tx, id, "issued", opts.source);
     return { id, number, alreadyIssued: false };
   });
 }
@@ -429,7 +442,7 @@ export interface PaymentInput {
   newTransaction?: { amountMinor: number; occurredAt: Date; description: string };
 }
 
-export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
+export async function addPayment(db: Db, invoiceId: string, p: PaymentInput, source: EventSource) {
   if (!!p.transactionId === !!p.newTransaction) throw fail("validation_failed", "Provide either transactionId or newTransaction, not both", 400);
   return db.begin(async (tx) => {
     // Lock order: invoice, then transaction. Every allocation path follows it.
@@ -478,6 +491,7 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
     try {
       const settled = pln ? amount : p.settledMinor!;
       const [pay] = await tx`insert into invoice_payments (invoice_id, transaction_id, amount_minor, settled_minor) values (${invoiceId}, ${txRow.id}, ${amount}, ${settled}) returning id`;
+      await recordEvent(tx, invoiceId, "payment_added", source);
       return { paymentId: pay.id, transactionId: txRow.id, amountMinor: amount, settledMinor: settled, createdTransaction: !!p.newTransaction, settlement: await settlementOf(tx, invoiceId) };
     } catch (e: any) {
       if (e?.errno === "23505") throw fail("conflict", "This transaction is already linked to the invoice", 409);
@@ -486,11 +500,12 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput) {
   });
 }
 
-export async function removePayment(db: Db, invoiceId: string, paymentId: string) {
+export async function removePayment(db: Db, invoiceId: string, paymentId: string, source: EventSource) {
   return db.begin(async (tx) => {
     await tx`select id from invoices where id = ${invoiceId} for update`;
     const rows = await tx`delete from invoice_payments where id = ${paymentId} and invoice_id = ${invoiceId} returning id`;
     if (!rows.length) throw fail("not_found", "Payment not found", 404);
+    await recordEvent(tx, invoiceId, "payment_removed", source);
     return settlementOf(tx, invoiceId);
   });
 }
@@ -508,6 +523,7 @@ export async function invoiceDetail(db: Db, id: string) {
     select p.id, p.amount_minor, p.settled_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor
     from invoice_payments p join transactions t on t.id = p.transaction_id where p.invoice_id = ${id} order by t.occurred_at`;
   const corrections = await db`select id, number, status, amount_due_minor from invoices where corrected_invoice_id = ${id} order by created_at`;
+  const [share] = await db`select created_at from invoice_shares where invoice_id = ${id}`;
   const settle = inv.status === "issued" && inv.kind === "vat" ? await settlementOf(db, id) : null;
   const totals = inv.status === "issued" ? inv.totals_snapshot : liveTotals;
   const fx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : null;
@@ -557,11 +573,21 @@ export async function invoiceDetail(db: Db, id: string) {
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
     ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null },
+    attachments: (await db`select id, file_name, file_mime, file_size, created_at from invoice_attachments where invoice_id = ${id} order by created_at, id`).map((a: any) => ({
+      id: a.id,
+      fileName: a.file_name,
+      mime: a.file_mime,
+      size: a.file_size,
+      createdAt: new Date(a.created_at).toISOString(),
+    })),
+    // The token itself is shown once, when the link is made; only its hash is stored.
+    share: share ? { active: true, createdAt: new Date(share.created_at).toISOString() } : { active: false, createdAt: null },
+    events: await listEvents(db, id),
   };
 }
 
 /** "Wystaw podobną": a new draft like an app-issued VAT invoice, dated today, keeping its payment term in days. */
-export async function duplicateInvoice(db: Db, id: string, today: string): Promise<string> {
+export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource): Promise<string> {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "A correction cannot be duplicated; duplicate the original invoice", 409);
@@ -585,7 +611,7 @@ export async function duplicateInvoice(db: Db, id: string, today: string): Promi
     language: inv.language,
     splitPayment: inv.split_payment,
     saleKind: inv.sale_kind,
-  });
+  }, { source, duplicatedFrom: id });
 }
 
 export async function listInvoices(db: Db) {

@@ -4,6 +4,7 @@ import { minorToDecimalString } from "../../../../../packages/domain/src/money.t
 import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { isoDate } from "../invoices/service.ts";
+import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
@@ -75,7 +76,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
 }
 
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
-export async function enqueueKsef(db: Db, invoiceId: string) {
+export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
@@ -107,6 +108,7 @@ export async function enqueueKsef(db: Db, invoiceId: string) {
       values (${invoiceId}, ${inv.environment}, ${"FA (3) 1-0E"}, ${xml}, ${hash}) returning id`;
     await tx`insert into jobs (queue, payload, dedupe_key) values (${KSEF_QUEUE}, ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'queued')`;
+    await recordEvent(tx, invoiceId, "ksef_sent", source);
     return { submissionId: sub.id, state: "queued", created: true };
   });
 }
