@@ -108,10 +108,13 @@ if (import.meta.main) {
   if (!creds) log("warn", "KSeF delivery disabled: no credentials configured", { event: "worker_disabled" });
   if (!creds && !bank) {
     // Nothing configured at all: stay up and say so, instead of crash-looping under a restart policy.
+    // Bun spins at 100% CPU when only signal listeners keep the loop alive.
+    const keepAlive = setInterval(() => {}, 1 << 30);
     await new Promise<void>((resolve) => {
-      process.on("SIGTERM", resolve);
-      process.on("SIGINT", resolve);
+      process.once("SIGTERM", resolve);
+      process.once("SIGINT", resolve);
     });
+    clearInterval(keepAlive);
     process.exit(0);
   }
   const db = createDb(url, { max: 2 });
