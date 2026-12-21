@@ -250,7 +250,7 @@
           </button>
           {/if}
         {:else}
-          <div class="row sec">{shown.length && active.length ? "Brak faktur dla tych filtrów." : !shown.length && list.length > ranged.length ? "Brak faktur w tym okresie." : EMPTY[filter]}</div>
+          <div class="row sec">{shown.length && active.length ? "Brak faktur dla tych filtrów." : !shown.length && (filter === "deleted" ? deletedList.length > rangedDeleted.length : list.length > ranged.length) ? "Brak faktur w tym okresie." : EMPTY[filter]}</div>
         {/each}
       </div>
       {#if filtered.length > PAGE_SIZES[0]}
