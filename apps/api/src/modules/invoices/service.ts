@@ -18,6 +18,7 @@ import {
   type InvoiceTotals,
   type LineInput,
   type RateTotal,
+  type SeriesFormat,
   type VatRate,
 } from "../../../../../packages/domain/src/invoices.ts";
 import { minorToDecimalString, toPlnMinor } from "../../../../../packages/domain/src/money.ts";
@@ -384,7 +385,7 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
 }
 
 /** Renders and stores the issued document. A first issue sets issued_at; an edit keeps it. */
-async function storeDocument(tx: Db, inv: any, number: string, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>) {
+async function storeDocument(tx: Db, inv: any, number: string, numbering: SeriesFormat, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>) {
   const buyerSnapshot = buyerSnap(p.buyer);
   const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
   const html = renderInvoiceHtml({
@@ -409,7 +410,7 @@ async function storeDocument(tx: Db, inv: any, number: string, sellerSnapshot: P
   }, tpl.compiled);
   const sha = createHash("sha256").update(html).digest("hex");
   const fx = p.fx;
-  await tx`update invoices set status = 'issued', number = ${number}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
+  await tx`update invoices set status = 'issued', number = ${number}, number_format = ${numbering.format}, number_reset = ${numbering.reset}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
     totals_snapshot = ${p.totalsSnapshot}, amount_due_minor = ${p.amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
     fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
     issued_at = coalesce(issued_at, now()), version = version + 1, updated_at = now()
@@ -445,7 +446,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       if (!taken) break;
     }
 
-    await storeDocument(tx, inv, number, sellerSnap(seller), prep);
+    await storeDocument(tx, inv, number, { format: series.format, reset: series.reset }, sellerSnap(seller), prep);
     await recordEvent(tx, id, "issued", opts.source);
     return { id, number, alreadyIssued: false };
   });
@@ -491,10 +492,11 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
     if (inv.environment === "prod" && !opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
 
-    const [series] = await tx`select format, reset from numbering_series where id = ${inv.series_id}`;
+    // The format and reset that made the number, frozen at issue; the series may have changed since.
+    const numbering: SeriesFormat = { format: inv.number_format, reset: inv.number_reset };
     const oldDate = isoDate(inv.issue_date);
     // The number stays, so the new date must belong to the same counter period and print the same date parts.
-    if (numberingPeriod(series, oldDate) !== numberingPeriod(series, d.issueDate) || formatInvoiceNumber(series, oldDate, 1) !== formatInvoiceNumber(series, d.issueDate, 1))
+    if (numberingPeriod(numbering, oldDate) !== numberingPeriod(numbering, d.issueDate) || formatInvoiceNumber(numbering, oldDate, 1) !== formatInvoiceNumber(numbering, d.issueDate, 1))
       throw fail("validation_failed", `The issue date must stay in the numbering period of ${inv.number}; issue a correction instead`, 400, { field: "issueDate" });
 
     // Payments and corrections are counted in the invoice currency; a new one would reinterpret them.
@@ -520,7 +522,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
       const paid = (await settlementOf(tx, id)).paidMinor;
       if (paid > prep.amountDue) throw fail("over_allocation", "Payments already recorded exceed the new amount due; remove a payment first", 409, { paidMinor: paid });
     }
-    await storeDocument(tx, fresh, inv.number, snap, prep);
+    await storeDocument(tx, fresh, inv.number, numbering, snap, prep);
     await tx`select set_config('inout.invoice_reedit', '', true)`;
 
     const [sub] = await tx`select id from ksef_submissions where invoice_id = ${id}`;

@@ -212,6 +212,22 @@ describe("editing an issued invoice before KSeF", () => {
     await c.put("/api/v1/invoicing/numbering/vat", { format: "TEST-FV/{NR}/{RRRR}", reset: "yearly" });
   });
 
+  test("the period check follows the format that made the number, not the series as changed since", async () => {
+    const inv = await issued();
+    expect(inv.number).toMatch(/^TEST-FV\/\d+\/2026$/);
+    expect((await c.put("/api/v1/invoicing/numbering/vat", { format: "NEW-{NR}", reset: "never" })).status).toBe(200);
+    const r = await edit(inv, { issueDate: "2027-01-02", saleDate: "2027-01-02", dueDate: "2027-01-10" });
+    expect({ status: r.status, field: r.body.error?.details?.field }).toEqual({ status: 400, field: "issueDate" });
+
+    expect((await c.put("/api/v1/invoicing/numbering/vat", { format: "M/{NR}/{MM}/{RRRR}", reset: "monthly" })).status).toBe(200);
+    const m = await issued();
+    expect((await c.put("/api/v1/invoicing/numbering/vat", { format: "Y/{NR}/{RRRR}", reset: "yearly" })).status).toBe(200);
+    const moved = await edit(m, { issueDate: "2026-06-01", saleDate: "2026-06-01", dueDate: "2026-06-10" });
+    expect({ status: moved.status, field: moved.body.error?.details?.field }).toEqual({ status: 400, field: "issueDate" });
+    expect((await edit(m, { issueDate: "2026-05-02", saleDate: "2026-05-02", dueDate: "2026-06-10" })).status).toBe(200);
+    await c.put("/api/v1/invoicing/numbering/vat", { format: "TEST-FV/{NR}/{RRRR}", reset: "yearly" });
+  });
+
   test("payments above the new amount due are refused", async () => {
     const inv = await issued();
     expect((await c.post(`/api/v1/invoicing/invoices/${inv.id}/payments`, { newTransaction: { amountMinor: 12300, occurredAt: "2026-05-12T10:00:00+02:00" } })).status).toBe(201);
