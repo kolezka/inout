@@ -52,6 +52,8 @@ export interface DocumentInput {
   fx?: FxInfo | null;
   /** Mechanizm podzielonej płatności; printed only when set. */
   splitPayment?: boolean;
+  /** Outside production, print the test-environment banner. Default true. */
+  testMarking?: boolean;
 }
 
 /**
@@ -203,7 +205,7 @@ export function documentView(d: DocumentInput) {
     isCorrection: d.kind === "correction",
     isDraft: draft,
     number: d.number ?? "",
-    banner: draft ? L.bannerDraft : d.environment !== "prod" ? L.bannerEnv(d.environment.toUpperCase()) : "",
+    banner: draft ? L.bannerDraft : d.environment !== "prod" && d.testMarking !== false ? L.bannerEnv(d.environment.toUpperCase()) : "",
     issueDate: d.issueDate,
     saleDate: d.saleDate,
     dueDate: d.dueDate,

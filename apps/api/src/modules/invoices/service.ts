@@ -270,6 +270,12 @@ function checkProfile(seller: any, totals: InvoiceTotals, currency: string, buye
     throw fail("validation_failed", "Seller profile needs the exemption legal basis", 400);
 }
 
+/** Owner setting; it changes only documents rendered from now on. */
+async function testMarking(tx: Db): Promise<boolean> {
+  const [r] = await tx`select invoice_test_marking from app_settings where id = 1`;
+  return r?.invoice_test_marking ?? true;
+}
+
 export async function buildPreview(db: Db, id: string) {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
@@ -303,6 +309,7 @@ export async function buildPreview(db: Db, id: string) {
     currency: inv.currency,
     language: inv.language,
     splitPayment: inv.split_payment,
+    testMarking: await testMarking(db),
   }, tpl.compiled);
 }
 
@@ -409,6 +416,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       language: inv.language,
       fx,
       splitPayment: inv.split_payment,
+      testMarking: await testMarking(tx),
     }, tpl.compiled);
     const sha = createHash("sha256").update(html).digest("hex");
     await tx`update invoices set status = 'issued', number = ${number}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},

@@ -18,6 +18,7 @@
   let ttl = $state("");
   let retention = $state("");
   let ios = $state("");
+  let testMarking = $state(true);
   let error = $state("");
   let saved = $state("");
   let test = $state<{ ok: boolean; text: string } | null>(null);
@@ -37,6 +38,7 @@
     ttl = str(v.app.sessionTtlHours);
     retention = str(v.app.assistantRetentionDays);
     ios = v.app.iosShortcutUrl ?? "";
+    testMarking = v.app.invoiceTestMarking;
   }
 
   async function load() {
@@ -92,6 +94,7 @@
           sessionTtlHours: num(ttl, "Długość sesji"),
           assistantRetentionDays: num(retention, "Przechowywanie rozmów"),
           iosShortcutUrl: ios.trim() || null,
+          ...(s.server.ksefEnvironment !== "prod" ? { invoiceTestMarking: testMarking } : {}),
         }),
       "Zapisano ustawienia systemu.",
     );
@@ -107,6 +110,7 @@
     sessionTtlHours: "Długość sesji: od 1 do 2160 godzin.",
     assistantRetentionDays: "Przechowywanie rozmów: od 1 do 365 dni.",
     iosShortcutUrl: "Link do skrótu musi być linkiem iCloud (https://www.icloud.com/shortcuts/…).",
+    invoiceTestMarking: "Oznaczanie faktur: wybierz tak lub nie.",
   };
   const ERRORS: Record<string, string> = {
     disabled: "AI jest wyłączone.",
@@ -229,6 +233,12 @@
           <label for="sys-ios">Link do skrótu iOS (iCloud)</label>
           <input id="sys-ios" type="url" bind:value={ios} placeholder={s.app.defaults.iosShortcutUrl ?? "https://www.icloud.com/shortcuts/…"} data-testid="sys-ios" />
         </div>
+        {#if s.server.ksefEnvironment !== "prod"}
+          <div class="sf full">
+            <label style="flex-direction:row;align-items:center;gap:8px;display:flex"><input type="checkbox" role="switch" style="width:auto;min-height:0" bind:checked={testMarking} data-testid="sys-test-marking" /> Oznaczaj faktury jako testowe</label>
+            <span class="footnote sec">Wyłączenie usuwa baner środowiska testowego z nowo wystawianych faktur i podglądów (baner „PODGLĄD SZKICU” zostaje). Wystawione faktury się nie zmieniają. Faktury nadal trafiają do KSeF {s.server.ksefEnvironment === "demo" ? "demo" : "testowego"}; numerację ustawisz w sekcji Numeracja faktur.</span>
+          </div>
+        {/if}
       </div>
       <div class="sform-f">
         <span class="footnote sec">{s.updatedAt ? `Ostatnia zmiana: ${new Date(s.updatedAt).toLocaleString("pl-PL")}` : "Używane są wartości domyślne."}</span>
