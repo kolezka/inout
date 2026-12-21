@@ -4,6 +4,7 @@ import { loggedIn, setup, type Client, type TestCtx } from "../helpers.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { sha256Base64 } from "../../integrations/ksef/fa3.ts";
 import { createImportedInvoice } from "../../apps/api/src/modules/invoices/service.ts";
+import { computeLines } from "../../packages/domain/src/invoices.ts";
 
 let ctx: TestCtx;
 let c: Client;
@@ -223,6 +224,28 @@ describe("editing an issued invoice before KSeF", () => {
   test("drafts are not edited through this endpoint", async () => {
     const d = await c.post("/api/v1/invoicing/invoices", body());
     frozen(await edit(d.body));
+  });
+});
+
+describe("corrections and a concurrent edit of the original", () => {
+  test("a correction issued while the original's edit commits starts from the edited totals", async () => {
+    const inv = await issued({ lines: [line("100.00")] });
+    const k = await c.post(`/api/v1/invoicing/invoices/${inv.id}/corrections`, { ...body(), correctionReason: "Rabat", lines: [line("80.00")] });
+    expect(k.status).toBe(201);
+    let issuing!: Promise<{ status: number; body: any }>;
+    // Stands in for the edit transaction: it holds the original and commits new totals.
+    await ctx.db.begin(async (tx) => {
+      await tx`select id from invoices where id = ${inv.id} for update`;
+      issuing = c.post(`/api/v1/invoicing/invoices/${k.body.id}/issue`, {});
+      await Bun.sleep(300);
+      const edited = computeLines([line("100.00", "2")]);
+      await tx`select set_config('inout.invoice_reedit', ${inv.id}, true)`;
+      await tx`update invoices set totals_snapshot = ${edited}, amount_due_minor = ${edited.grossMinor} where id = ${inv.id}`;
+    });
+    const r = await issuing;
+    expect(r.status).toBe(200);
+    expect(r.body.invoice.totals.before.grossMinor).toBe(24600);
+    expect(r.body.invoice.totals.delta.grossMinor).toBe(9840 - 24600);
   });
 });
 

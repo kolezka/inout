@@ -354,6 +354,8 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   const totals = totalsFromLines(await loadLines(tx, inv.id));
   const issueDate = isoDate(inv.issue_date);
   const isKor = inv.kind === "correction";
+  // Lock the original before reading its state, so a concurrent edit or correction of it cannot leave this one stale.
+  const [orig] = isKor ? await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update` : [];
   const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
   checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
 
@@ -372,7 +374,6 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   let amountDue = totals.grossMinor;
   let correction;
   if (before) {
-    const [orig] = await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update`;
     const delta = correctionDelta(before, totals);
     if (delta.byRate.every((r) => r.netMinor === 0 && r.vatMinor === 0)) throw fail("validation_failed", "Correction changes nothing", 400);
     totalsSnapshot = { before, after: totals, delta, ...delta };
@@ -483,6 +484,8 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
+    // A correction's later-correction check and its starting state both depend on the original: hold it first.
+    if (inv.corrected_invoice_id) await tx`select id from invoices where id = ${inv.corrected_invoice_id} for update`;
     const blocked = await issuedEditBlocker(tx, inv, true);
     if (blocked) throw fail("invoice_frozen", blocked, 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
