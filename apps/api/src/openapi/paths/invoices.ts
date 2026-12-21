@@ -7,6 +7,7 @@ const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string"
 const language = { type: "string", enum: ["pl", "en"] };
 const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
 const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
+const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
 const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
 const html = (description = "HTML document") => ({ description, content: { "text/html": { schema: { type: "string" } } } });
 const pdf = (description = "PDF document") => ({ description, content: { "application/pdf": { schema: { type: "string", format: "binary" } } } });
@@ -195,6 +196,16 @@ export const invoices: ModuleSpec = {
       transactionAmountMinor: ref("AmountMinor"),
     }),
     InvoiceSettlement: settlement,
+    NumberingSeries: object({
+      kind: { type: "string", enum: ["vat", "correction"] },
+      code: { type: "string", example: "FV-TEST" },
+      format: { type: "string", maxLength: 64, example: "FV/{NR}/{RRRR}", description: "Number template. Tokens `{NR}`, `{NR:n}` (zero padded to n, 1 to 9), `{RRRR}`, `{RR}`, `{MM}`; literals `A-Z a-z 0-9 / _ - .`." },
+      reset: numberingReset,
+      period: { type: "string", example: "2026", description: "Counter period of `today`: `YYYY`, `YYYY-MM` or `all`." },
+      nextNumber: { type: "integer", minimum: 1, description: "Sequence value the counter gives next in `period`." },
+      preview: { type: "string", example: "FV/8/2026", description: "Number the next invoice issued today gets; numbers already held by other invoices are skipped." },
+    }),
+    NumberingView: object({ environment, today: ref("Date"), series: arrayOf(ref("NumberingSeries")) }),
     InvoiceDetail: object({
       id: ref("Uuid"),
       kind: { type: "string", enum: ["vat", "correction"] },
@@ -375,6 +386,36 @@ export const invoices: ModuleSpec = {
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
+      },
+    },
+    "/invoicing/numbering": {
+      get: {
+        tags,
+        summary: "Get invoice numbering",
+        description: "VAT and correction series of the current KSeF environment, with the counter of today's period.",
+        operationId: "getInvoiceNumbering",
+        responses: { 200: jsonResponse(ref("NumberingView")), ...errors(401) },
+      },
+    },
+    "/invoicing/numbering/{kind}": {
+      put: {
+        tags,
+        summary: "Update a numbering series",
+        description:
+          "Changes the template and reset of the series. Issued invoices keep their numbers. `nextNumber` sets the counter of today's period; a lower value is allowed because issuing skips numbers already taken. A yearly series needs a year token, a monthly one `{MM}` and a year token.",
+        operationId: "updateInvoiceNumbering",
+        parameters: [{ name: "kind", in: "path", required: true, schema: { type: "string", enum: ["vat", "correction"] } }],
+        requestBody: jsonBody(
+          object(
+            {
+              format: { type: "string", minLength: 1, maxLength: 64, example: "FV/{NR:3}/{MM}/{RRRR}" },
+              reset: numberingReset,
+              nextNumber: { ...nullable({ type: "integer", minimum: 1, maximum: 999999999 }), description: "Omitted or null keeps the counter." },
+            },
+            ["nextNumber"],
+          ),
+        ),
+        responses: { 200: jsonResponse(ref("NumberingView")), ...errors(400, 401, 403) },
       },
     },
     "/invoicing/fx-preview": {

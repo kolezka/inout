@@ -16,6 +16,7 @@ import { addAttachment, readAttachment, removeAttachment } from "./attachments.t
 import { disableShare, enableShare } from "./share.ts";
 import { contentDisposition, rawFile } from "../../uploads.ts";
 import { storePreview, takePreview } from "./preview-store.ts";
+import { numberingView, parseNumberingInput, SERIES_KINDS, updateNumbering, type SeriesKind } from "./numbering.ts";
 
 // Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
 const DOCUMENT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'";
@@ -161,6 +162,20 @@ export function invoiceRoutes() {
         bank_account = excluded.bank_account, bank_name = excluded.bank_name, swift = excluded.swift, signatory_name = excluded.signatory_name, income_tax_form = excluded.income_tax_form, lump_sum_rate = excluded.lump_sum_rate, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
         logo = excluded.logo, confirmed_at = null, updated_at = now()`;
     return c.json({ ok: true });
+  });
+
+  // Number templates and counters of the current KSeF environment; issued numbers never change.
+  r.get("/numbering", async (c) => {
+    const deps = c.get("deps");
+    return c.json(await numberingView(deps.db, deps.config.ksefEnvironment, isoDate(new Date())));
+  });
+
+  r.put("/numbering/:kind", async (c) => {
+    const deps = c.get("deps");
+    const kind = c.req.param("kind") as SeriesKind;
+    if (!SERIES_KINDS.includes(kind)) throw fail("validation_failed", "kind must be vat or correction", 400, { field: "kind" });
+    const input = parseNumberingInput(obj(await c.req.json().catch(() => null)));
+    return c.json(await updateNumbering(deps.db, deps.config.ksefEnvironment, kind, input, isoDate(new Date())));
   });
 
   r.get("/buyers", async (c) => {

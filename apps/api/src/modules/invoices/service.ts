@@ -31,7 +31,7 @@ import { insertTransaction } from "../ledger/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
-function rule<T>(f: () => T): T {
+export function rule<T>(f: () => T): T {
   try {
     return f();
   } catch (e) {
@@ -135,8 +135,8 @@ async function writeLines(tx: Db, invoiceId: string, lines: ComputedLine[]) {
   }
 }
 
-async function seriesFor(tx: Db, kind: "vat" | "correction", env: Env3) {
-  const [s] = await tx`select id, prefix, reset from numbering_series where kind = ${kind} and environment = ${env} order by code limit 1`;
+export async function seriesFor(tx: Db, kind: "vat" | "correction", env: Env3) {
+  const [s] = await tx`select id, code, kind, format, reset from numbering_series where kind = ${kind} and environment = ${env} order by code limit 1`;
   if (!s) throw fail("validation_failed", `No numbering series for ${kind} in ${env}`, 400);
   return s;
 }
@@ -373,7 +373,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
     }
 
     // Row-locked counter: concurrent issuers serialize here; the unique index is the safety net.
-    const [series] = await tx`select prefix, reset from numbering_series where id = ${inv.series_id}`;
+    const [series] = await tx`select format, reset from numbering_series where id = ${inv.series_id}`;
     const period = numberingPeriod(series, issueDate);
     let number = "";
     // Imported invoices may already hold the next numbers of this series; skip past them.
