@@ -3,6 +3,7 @@
   import { get, post, put, del, money, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { parseTaxId } from "../../../../../packages/domain/src/parties.ts";
+  import { formFromInvoice } from "./editor-form.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
 
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
@@ -91,7 +92,7 @@
           issuedNumber = inv.number;
           if (!inv.editable) error = "Tej faktury nie można już edytować, bo trafiła do KSeF albo ma korektę. Wystaw korektę.";
         }
-        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", splitPayment: !!inv.splitPayment, saleKind: inv.saleKind ?? "service", lines: inv.lines.map((l: any) => ({ ...l, lumpSumRate: l.lumpSumRate ?? "" })), templateId: inv.templateId ?? "" };
+        d = formFromInvoice(inv);
       } else if (correctionOf) {
         isCorrection = true;
         d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? "" })) };
