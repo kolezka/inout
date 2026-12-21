@@ -126,3 +126,68 @@ describe("invoice numbering settings", () => {
     expect((await vat()).format).toBe("N-{NR}");
   });
 });
+
+describe("numbering under concurrency", () => {
+  // The lock a numbering change or an issue holds while it allocates numbers of the test environment.
+  const holdNumbering = (tx: any) => tx`select pg_advisory_xact_lock(74626002, hashtext('test'))`;
+  const reserve = (tx: any, number: string) => tx`insert into invoices (kind, status, origin, environment, series_id, number, buyer_id, issue_date, sale_date, due_date,
+    seller_snapshot, buyer_snapshot, totals_snapshot, amount_due_minor, document_sha256)
+    values ('vat', 'issued', 'imported', 'test', null, ${number}, ${buyerId}, ${today}, ${today}, ${today}, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 0, 'x')`;
+  const draft = async () => (await c.post("/api/v1/invoicing/invoices", draftBody())).body.id as string;
+
+  test("an issue during a numbering change uses the new format with the new counter, never a mix", async () => {
+    const id = await draft();
+    let issuing!: Promise<{ status: number; body: any }>;
+    // Stands in for PUT /numbering/vat with format NEW/{NR}/{RRRR} and nextNumber 500.
+    await ctx.db.begin(async (tx) => {
+      await holdNumbering(tx);
+      await tx`update numbering_series set format = 'NEW/{NR}/{RRRR}', reset = 'yearly' where code = 'FV-TEST'`;
+      await tx`insert into numbering_counters (series_id, period, last_value) select id, ${year}, 499 from numbering_series where code = 'FV-TEST'
+        on conflict (series_id, period) do update set last_value = excluded.last_value`;
+      issuing = c.post(`/api/v1/invoicing/invoices/${id}/issue`, {});
+      await Bun.sleep(300);
+    });
+    const r = await issuing;
+    expect(r.status).toBe(200);
+    expect(r.body.number).toBe(`NEW/500/${year}`);
+  });
+
+  test("a number taken while the issue waits is skipped", async () => {
+    for (const kind of ["vat", "correction"]) expect((await c.put(`/api/v1/invoicing/numbering/${kind}`, { format: "S-{NR}", reset: "never", nextNumber: 1 })).status).toBe(200);
+    const id = await draft();
+    let issuing!: Promise<{ status: number; body: any }>;
+    await ctx.db.begin(async (tx) => {
+      await holdNumbering(tx);
+      await reserve(tx, "S-1");
+      issuing = c.post(`/api/v1/invoicing/invoices/${id}/issue`, {});
+      await Bun.sleep(300);
+    });
+    const r = await issuing;
+    expect(r.status).toBe(200);
+    expect(r.body.number).toBe("S-2");
+  });
+
+  test("a unique clash on the number from outside the lock is a 409, not a 500", async () => {
+    const id = await draft();
+    let issuing!: Promise<{ status: number; body: any }>;
+    await ctx.db.begin(async (tx) => {
+      await reserve(tx, "S-3");
+      issuing = c.post(`/api/v1/invoicing/invoices/${id}/issue`, {});
+      await Bun.sleep(300);
+    });
+    const r = await issuing;
+    expect({ status: r.status, code: r.body.error?.code }).toEqual({ status: 409, code: "conflict" });
+    expect((await c.post(`/api/v1/invoicing/invoices/${id}/issue`, {})).body.number).toBe("S-4");
+  });
+
+  test("VAT invoices and corrections sharing one template never collide", async () => {
+    const orig = (await c.post(`/api/v1/invoicing/invoices/${await draft()}/issue`, {})).body.invoice;
+    for (let round = 0; round < 5; round++) {
+      const vat = await draft();
+      const kor = (await c.post(`/api/v1/invoicing/invoices/${orig.id}/corrections`, { ...draftBody(), correctionReason: "Rabat", lines: [{ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: `${50 + round}.00`, vatRate: "23" }] })).body.id;
+      const res = await Promise.all([vat, kor].map((x) => c.post(`/api/v1/invoicing/invoices/${x}/issue`, {})));
+      expect(res.map((r) => r.status)).toEqual([200, 200]);
+      expect(res[0]!.body.number).not.toBe(res[1]!.body.number);
+    }
+  });
+});

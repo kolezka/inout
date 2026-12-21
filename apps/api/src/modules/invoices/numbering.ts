@@ -1,7 +1,7 @@
 import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { formatInvoiceNumber, NUMBERING_RESETS, numberingPeriod, validateNumberFormat, type NumberingReset, type SeriesFormat } from "../../../../../packages/domain/src/invoices.ts";
-import { rule, seriesFor, type Env3 } from "./service.ts";
+import { lockNumbering, rule, seriesFor, type Env3 } from "./service.ts";
 
 export type SeriesKind = "vat" | "correction";
 export const SERIES_KINDS: readonly SeriesKind[] = ["vat", "correction"];
@@ -51,6 +51,7 @@ export function parseNumberingInput(o: Record<string, unknown>): NumberingInput 
 /** Issued invoices keep their numbers: only the series template and the counter of today's period change. */
 export async function updateNumbering(db: Db, env: Env3, kind: SeriesKind, input: NumberingInput, today: string) {
   await db.begin(async (tx) => {
+    await lockNumbering(tx, env);
     const s = await seriesFor(tx, kind, env);
     await tx`update numbering_series set format = ${input.format}, reset = ${input.reset} where id = ${s.id}`;
     if (input.nextNumber !== undefined) {

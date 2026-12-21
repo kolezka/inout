@@ -137,6 +137,13 @@ async function writeLines(tx: Db, invoiceId: string, lines: ComputedLine[]) {
   }
 }
 
+export const NUMBERING_LOCK = 74_626_002;
+
+/** Serializes number allocation and numbering changes of one environment until the transaction ends. */
+export async function lockNumbering(tx: Db, env: string) {
+  await tx`select pg_advisory_xact_lock(${NUMBERING_LOCK}, hashtext(${env}))`;
+}
+
 export async function seriesFor(tx: Db, kind: "vat" | "correction", env: Env3) {
   const [s] = await tx`select id, code, kind, format, reset from numbering_series where kind = ${kind} and environment = ${env} order by code limit 1`;
   if (!s) throw fail("validation_failed", `No numbering series for ${kind} in ${env}`, 400);
@@ -430,7 +437,9 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
     }
     const prep = await prepareDocument(tx, inv, seller, opts);
 
-    // Row-locked counter: concurrent issuers serialize here; the unique index is the safety net.
+    // Series and counter are read under the environment lock, so a numbering change or another
+    // series sharing the template cannot interleave; the unique index is the safety net.
+    await lockNumbering(tx, inv.environment);
     const [series] = await tx`select format, reset from numbering_series where id = ${inv.series_id}`;
     const period = numberingPeriod(series, prep.issueDate);
     let number = "";
@@ -446,7 +455,9 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       if (!taken) break;
     }
 
-    await storeDocument(tx, inv, number, { format: series.format, reset: series.reset }, sellerSnap(seller), prep);
+    await storeDocument(tx, inv, number, { format: series.format, reset: series.reset }, sellerSnap(seller), prep).catch((e: any) => {
+      throw isNumberConflict(e) ? fail("conflict", `Invoice number ${number} was taken at the same time; issue again`, 409, { field: "number" }) : e;
+    });
     await recordEvent(tx, id, "issued", opts.source);
     return { id, number, alreadyIssued: false };
   });
@@ -827,6 +838,7 @@ export const isNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" &&
  * no document: the original file is the document. Runs inside the caller's transaction.
  */
 export async function createImportedInvoice(tx: Db, env: Env3, d: ImportedInvoiceInput): Promise<string> {
+  await lockNumbering(tx, env);
   const [seller] = await tx`select * from seller_profile where id = 1`;
   if (!seller) throw fail("validation_failed", "Set up the seller profile before adding issued invoices", 400);
   const [buyer] = await tx`select * from buyers where id = ${d.buyerId}`;
