@@ -499,7 +499,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     const oldFx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : undefined;
     const keepFx = oldFx && ch.currency === inv.currency && fxReferenceDate(d.saleDate, d.issueDate) === fxReferenceDate(isoDate(inv.sale_date), oldDate) ? oldFx : undefined;
 
-    await tx`select set_config('inout.invoice_reedit', 'on', true)`;
+    await tx`select set_config('inout.invoice_reedit', ${id}, true)`;
     await writeDraftChange(tx, id, inv.kind, d, ch);
     const [fresh] = await tx`select * from invoices where id = ${id}`;
     const snap = inv.seller_snapshot as PartySnapshot;
@@ -509,7 +509,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
       if (paid > prep.amountDue) throw fail("over_allocation", "Payments already recorded exceed the new amount due; remove a payment first", 409, { paidMinor: paid });
     }
     await storeDocument(tx, fresh, inv.number, snap, prep);
-    await tx`select set_config('inout.invoice_reedit', 'off', true)`;
+    await tx`select set_config('inout.invoice_reedit', '', true)`;
 
     const [sub] = await tx`select id from ksef_submissions where invoice_id = ${id}`;
     if (sub) {

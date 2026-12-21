@@ -244,21 +244,30 @@ describe("the freeze stays in force outside the edit", () => {
     }
   });
 
-  test("even with the bypass on, number, status, seller and deletes stay frozen", async () => {
+  test("the bypass is scoped to one invoice id; even then number, status, seller and deletes stay frozen", async () => {
     const inv = await issued();
-    const bypassed = (q: string) =>
+    const other = await issued();
+    const bypassed = (q: string, value: string = inv.id) =>
       rawError(() =>
         ctx.db.begin(async (tx) => {
-          await tx`select set_config('inout.invoice_reedit', 'on', true)`;
+          await tx`select set_config('inout.invoice_reedit', ${value}, true)`;
           await tx.unsafe(q);
         }),
       );
+    // A generic switch or another invoice's id opens nothing.
+    expect(await bypassed(`update invoices set notes = 'x' where id = '${inv.id}'`, "on")).toMatch(/is issued and frozen/);
+    expect(await bypassed(`update invoices set notes = 'x' where id = '${inv.id}'`, other.id)).toMatch(/is issued and frozen/);
+    expect(await bypassed(`update invoice_lines set name = 'x' where invoice_id = '${inv.id}'`, "on")).toMatch(/lines of an issued invoice are frozen/);
+    expect(await bypassed(`update invoice_lines set name = 'x' where invoice_id = '${inv.id}'`, other.id)).toMatch(/lines of an issued invoice are frozen/);
+    expect(await bypassed(`update invoices set notes = 'x' where id in ('${inv.id}', '${other.id}')`)).toMatch(/is issued and frozen/);
+    // With its own id, the identity of the invoice still cannot change.
     expect(await bypassed(`update invoices set number = 'X/1' where id = '${inv.id}'`)).toMatch(/is issued and frozen/);
     expect(await bypassed(`update invoices set status = 'draft' where id = '${inv.id}'`)).toMatch(/is issued and frozen/);
     expect(await bypassed(`update invoices set seller_snapshot = '{}'::jsonb where id = '${inv.id}'`)).toMatch(/is issued and frozen/);
     expect(await bypassed(`update invoices set issued_at = now() - interval '1 day' where id = '${inv.id}'`)).toMatch(/is issued and frozen/);
     expect(await bypassed(`delete from invoices where id = '${inv.id}'`)).toMatch(/is issued and frozen/);
-    // The positive control: the bypass does let an allowed column change.
+    // The positive controls: its own id lets an allowed column and its lines change.
     expect(await bypassed(`update invoices set notes = 'via bypass' where id = '${inv.id}'`)).toBe("ok");
+    expect(await bypassed(`update invoice_lines set name = 'via bypass' where invoice_id = '${inv.id}'`)).toBe("ok");
   });
 });
