@@ -102,6 +102,8 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
 
   switch (sub.state) {
     case "queued": {
+      // Cancelled by deleting the invoice before the worker claimed it; a restore queues the job again.
+      if (sub.cancelled_at) return { next: "done" };
       if (sub.session_reference && !sub.invoice_reference) return reconcile(db, gw, sub, attemptNo);
       let session: GatewaySession;
       try {
@@ -114,9 +116,9 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         return { next: "retry", delayMs: backoffMs(attemptNo), reason: "session open failed" };
       }
       // Persist the session before sending, so a crash leaves a place to look. The write also claims the row: it waits
-      // out an issued-invoice edit holding the lock and returns the committed XML; once set, such edits are refused.
+      // out an issued-invoice edit or a delete holding the lock and re-checks the committed row; once set, both are refused.
       const [claimed] = await db`update ksef_submissions set session_reference = ${session.sessionRef}, updated_at = now()
-        where id = ${sub.id} and state = 'queued' and session_reference is null returning xml, xml_sha256_b64`;
+        where id = ${sub.id} and state = 'queued' and session_reference is null and cancelled_at is null returning xml, xml_sha256_b64`;
       if (!claimed) {
         await gw.close(session.sessionRef).catch(() => {});
         return { next: "retry", delayMs: 0, reason: "submission changed before send" };

@@ -6,7 +6,7 @@ import { computeLines, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATE
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
-import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -202,7 +202,9 @@ export function invoiceRoutes() {
 
   r.get("/invoices", async (c) => {
     const db = c.get("deps").db;
-    const [invoices, receivables] = await Promise.all([listInvoices(db), openReceivables(db)]);
+    const deleted = c.req.query("deleted");
+    if (deleted !== undefined && deleted !== "true" && deleted !== "false") throw fail("validation_failed", "deleted must be true or false", 400, { field: "deleted" });
+    const [invoices, receivables] = await Promise.all([listInvoices(db, { deleted: deleted === "true" }), openReceivables(db)]);
     return c.json({ invoices, openReceivables: receivables });
   });
 
@@ -243,8 +245,15 @@ export function invoiceRoutes() {
   });
 
   r.delete("/invoices/:id", async (c) => {
-    await deleteDraft(c.get("deps").db, uuid(c.req.param("id"), "id"));
-    return c.json({ ok: true });
+    const res = await deleteInvoice(c.get("deps").db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    return c.json({ ok: true, mode: res.mode });
+  });
+
+  r.post("/invoices/:id/restore", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    await restoreInvoice(deps.db, id, sourceOf(c));
+    return c.json(await invoiceDetail(deps.db, id));
   });
 
   r.post("/invoices/:id/corrections", async (c) => {

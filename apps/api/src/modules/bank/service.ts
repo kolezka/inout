@@ -183,9 +183,9 @@ export async function reviewQueue(db: Db) {
     limit ${REVIEW_LIMIT + 1}`;
   const open = await db`
     select i.id, i.number, i.currency,
-      i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0)
+      i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued' and c.deleted_at is null), 0)
         - coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as remaining
-    from invoices i where i.kind = 'vat' and i.status = 'issued' and i.number is not null`;
+    from invoices i where i.kind = 'vat' and i.status = 'issued' and i.number is not null and i.deleted_at is null`;
   const invoices = (open as any[]).map((i: any) => ({ id: i.id as string, number: i.number as string, currency: i.currency as string, remaining: Number(i.remaining) })).filter((i: { remaining: number }) => i.remaining > 0);
   const txIds = rows.flatMap((r: any) => (r.match_ids.length === 1 ? r.match_ids : []));
   const txs = new Map<string, any>((txIds.length ? await db`select id, occurred_at, description, source, merchant from transactions where id in (select jsonb_array_elements_text(${JSON.stringify(txIds)}::text::jsonb)::uuid)` : []).map((t: any) => [t.id, t]));

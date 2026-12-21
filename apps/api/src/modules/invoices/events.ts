@@ -17,7 +17,9 @@ export type EventKind =
   | "share_enabled"
   | "share_disabled"
   | "attachment_added"
-  | "attachment_removed";
+  | "attachment_removed"
+  | "deleted"
+  | "restored";
 
 export type EventSource = "web" | "api" | "worker";
 

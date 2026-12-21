@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, money, moneyByCurrency, sumByCurrency, errorText } from "../../lib/api.ts";
+  import { get, post, money, moneyByCurrency, sumByCurrency, errorText } from "../../lib/api.ts";
   import { MISC } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
@@ -10,16 +10,19 @@
   import ImportedUploads from "./ImportedUploads.svelte";
   import { rangeLabel, type Period } from "../../lib/range.ts";
 
-  type Filter = "open" | "overdue" | "all" | "drafts";
+  type Filter = "open" | "overdue" | "all" | "drafts" | "deleted";
   const FILTERS: { id: Filter; label: string }[] = [
     { id: "open", label: "Do zapłaty" },
     { id: "overdue", label: "Po terminie" },
     { id: "all", label: "Wszystkie" },
     { id: "drafts", label: "Szkice" },
+    { id: "deleted", label: "Usunięte" },
   ];
   let { range, parts = [], filter: f = "", go }: { range: Period; parts?: string[]; filter?: string; go: (hash: string) => void } = $props();
 
   let list = $state<any[]>([]);
+  // Deleted issued invoices come from their own query; nothing else on this page counts them.
+  let deletedList = $state<any[]>([]);
   let received = $state<any[]>([]);
   let imported = $state<any[]>([]);
   let importInput = $state<HTMLInputElement>();
@@ -41,8 +44,9 @@
 
   async function load() {
     try {
-      const [l, s, r, u] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller"), get("/invoicing/received"), get("/invoicing/issued-uploads")]);
+      const [l, s, r, u, dl] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller"), get("/invoicing/received"), get("/invoicing/issued-uploads"), get("/invoicing/invoices?deleted=true")]);
       list = l.invoices;
+      deletedList = dl.invoices;
       received = r.invoices;
       imported = u.invoices;
       receivables = l.openReceivables ?? null;
@@ -59,7 +63,17 @@
   // The header range filters by issue date. A draft without one stays visible. The tiles above count every invoice.
   const inRange = (i: any) => !i.issueDate || (i.issueDate >= range.from && i.issueDate <= range.to);
   const ranged = $derived(list.filter(inRange));
-  const shown = $derived(filter === "open" ? ranged.filter(isOpen) : filter === "overdue" ? ranged.filter(isOverdue) : filter === "drafts" ? ranged.filter((i) => i.status === "draft") : ranged);
+  const rangedDeleted = $derived(deletedList.filter(inRange));
+  const shown = $derived(filter === "deleted" ? rangedDeleted : filter === "open" ? ranged.filter(isOpen) : filter === "overdue" ? ranged.filter(isOverdue) : filter === "drafts" ? ranged.filter((i) => i.status === "draft") : ranged);
+  async function restore(id: string) {
+    error = "";
+    try {
+      await post(`/invoicing/invoices/${id}/restore`, {});
+      await load();
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
   const SETTLE: Record<string, [string, string]> = { unpaid: ["Nieopłacona", "b-orange"], partially_paid: ["Częściowo", "b-blue"], paid: ["Opłacona", "b-green"], nothing_due: ["Brak należności", "b-gray"] };
   const KSEF: Record<string, [string, string]> = { not_sent: ["", ""], queued: ["KSeF: w kolejce", "b-blue"], submitted: ["KSeF: wysłana", "b-blue"], accepted: ["KSeF ✓", "b-green"], rejected: ["KSeF: odrzucona", "b-red"], needs_reconciliation: ["KSeF: wymaga uwagi", "b-orange"] };
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
@@ -68,8 +82,8 @@
   const counts = $derived({ open: list.filter(isOpen).length, overdue: list.filter(isOverdue).length, drafts: list.filter((i) => i.status === "draft").length });
   const overdueByCurrency = $derived(sumByCurrency(list.filter(isOverdue)));
   const overdueAny = $derived(overdueByCurrency.some((r) => r.remainingMinor > 0));
-  const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", overdue: "Nic po terminie.", all: "Brak faktur.", drafts: "Brak szkiców." };
-  const rangedCounts = $derived({ open: ranged.filter(isOpen).length, overdue: ranged.filter(isOverdue).length, drafts: ranged.filter((i) => i.status === "draft").length, all: ranged.length });
+  const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", overdue: "Nic po terminie.", all: "Brak faktur.", drafts: "Brak szkiców.", deleted: "Brak usuniętych faktur." };
+  const rangedCounts = $derived({ open: ranged.filter(isOpen).length, overdue: ranged.filter(isOverdue).length, drafts: ranged.filter((i) => i.status === "draft").length, all: ranged.length, deleted: rangedDeleted.length });
   const countOf = (id: Filter) => rangedCounts[id];
 
   // Search, filters, sort and paging run on the client: the list endpoint returns every invoice.
@@ -207,6 +221,17 @@
       {/if}
       <div data-testid="invoice-list">
         {#each visible as i (i.id)}
+          {#if filter === "deleted"}
+            <div class="row" data-testid="deleted-row">
+              <Tile tile={tile(i)} />
+              <button class="grow textbtn" style="text-align:left" onclick={() => go(`invoices/${i.id}`)}>
+                <span class="ellip" style="display:block">{i.number}{i.kind === "correction" ? " (korekta)" : ""}</span>
+                <span class="footnote sec ellip" style="display:block">{i.buyerName} · {i.issueDate}</span>
+              </button>
+              <span class="num">{money(i.amountDueMinor ?? 0, i.currency)}</span>
+              <button class="btn secondary" onclick={() => restore(i.id)} data-testid="restore-row">Przywróć</button>
+            </div>
+          {:else}
           <button class="row" onclick={() => go(`invoices/${i.id}`)}>
             <Tile tile={tile(i)} />
             <span class="grow">
@@ -223,6 +248,7 @@
             </span>
             <Chevron />
           </button>
+          {/if}
         {:else}
           <div class="row sec">{shown.length && active.length ? "Brak faktur dla tych filtrów." : !shown.length && list.length > ranged.length ? "Brak faktur w tym okresie." : EMPTY[filter]}</div>
         {/each}

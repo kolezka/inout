@@ -102,6 +102,7 @@ export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource
     const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
+    if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
@@ -137,6 +138,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
     upoAvailable: !!k.upo_xml,
     upoSha256: k.upo_sha256,
     lastError: k.last_error,
+    cancelledAt: k.cancelled_at ?? null,
     operatorNote: k.operator_note,
     job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, lastError: job.last_error } : null,
     attempts: attempts.map((a: any) => ({ kind: a.kind, outcome: a.outcome, detail: a.detail, at: a.at })),
@@ -152,6 +154,9 @@ export async function operatorAction(db: Db, invoiceId: string, action: "retry_r
   return db.begin(async (tx) => {
     const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (!k) throw fail("not_found", "No KSeF submission", 404);
+    // The delete holds this row lock too, so a deleted invoice is seen here once its delete has committed.
+    const [inv] = await tx`select deleted_at from invoices where id = ${invoiceId}`;
+    if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
       throw fail("conflict", `Operator action not allowed in state ${k.state}`, 409);
     }

@@ -186,6 +186,7 @@ export const invoices: ModuleSpec = {
       ksefState,
       origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
       sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
+      deletedAt: { ...nullable(ref("Instant")), description: "Set on a deleted issued invoice. Only `?deleted=true` lists those." },
     }),
     InvoicePayment: object({
       id: ref("Uuid"),
@@ -214,6 +215,10 @@ export const invoices: ModuleSpec = {
       environment,
       number: nullable({ type: "string" }),
       version: { type: "integer" },
+      deletedAt: {
+        ...nullable(ref("Instant")),
+        description: "Set while an issued invoice is deleted: read-only, hidden from the list, receivables and bank proposals until `POST /invoicing/invoices/{id}/restore`.",
+      },
       editable: {
         type: "boolean",
         description: "Drafts: always. Issued: true while it can still be changed with `PUT /invoicing/invoices/{id}/issued` (made in the app, not yet picked up for KSeF delivery, no later issued correction).",
@@ -263,6 +268,7 @@ export const invoices: ModuleSpec = {
         upoAvailable: { type: "boolean" },
         sentAt: { ...nullable(ref("Instant")), description: "When the invoice was queued for KSeF." },
         acceptedAt: nullable(ref("Instant")),
+        cancelled: { type: "boolean", description: "A queued submission stopped by deleting the invoice before the worker picked it up. Restoring the invoice queues it again." },
       }),
       attachments: arrayOf(ref("InvoiceAttachment")),
       share: {
@@ -281,7 +287,7 @@ export const invoices: ModuleSpec = {
     InvoiceEvent: object({
       kind: {
         type: "string",
-        enum: ["created", "issued", "edited", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed"],
+        enum: ["created", "issued", "edited", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed", "deleted", "restored"],
       },
       source: { type: "string", enum: ["web", "api", "worker"], description: "web: a browser session; api: another authenticated client; worker: the KSeF worker." },
       at: ref("Instant"),
@@ -315,6 +321,7 @@ export const invoices: ModuleSpec = {
         upoSha256: nullable({ type: "string" }),
         lastError: nullable({ type: "string" }),
         operatorNote: nullable({ type: "string" }),
+        cancelledAt: { ...nullable(ref("Instant")), description: "Set while the submission is cancelled because its invoice is deleted." },
         job: nullable(object({ state: { type: "string" }, attempts: { type: "integer" }, runAt: ref("Instant"), lastError: nullable({ type: "string" }) })),
         attempts: arrayOf(
           object({ kind: { type: "string" }, outcome: { type: "string" }, detail: nullable({ type: "object", additionalProperties: true }), at: ref("Instant") }),
@@ -335,6 +342,7 @@ export const invoices: ModuleSpec = {
         "upoSha256",
         "lastError",
         "operatorNote",
+        "cancelledAt",
         "job",
         "attempts",
       ],
@@ -467,8 +475,9 @@ export const invoices: ModuleSpec = {
       get: {
         tags,
         summary: "List invoices with open receivables",
-        description: "Newest first, at most 500.",
+        description: "Newest first, at most 500. Deleted invoices are left out unless `deleted=true`, which lists only them. Receivables never count deleted invoices.",
         operationId: "listInvoices",
+        parameters: [query("deleted", { type: "string", enum: ["true", "false"], default: "false" }, "`true`: only deleted invoices.")],
         responses: { 200: jsonResponse(object({ invoices: arrayOf(ref("Invoice")), openReceivables: ref("Receivables") })), ...errors(401) },
       },
       post: {
@@ -498,11 +507,26 @@ export const invoices: ModuleSpec = {
       },
       delete: {
         tags,
-        summary: "Delete a draft invoice",
-        description: "Returns 409 `invoice_frozen` for issued or unknown invoices.",
-        operationId: "deleteInvoiceDraft",
+        summary: "Delete an invoice",
+        description:
+          "A draft is removed for good (`mode: draft`). An issued invoice, made in the app or imported, is hidden instead (`mode: issued`): its number stays taken, its document, KSeF record and UPO are kept, the public link is dropped, payments stay attached, and a `deleted` event is recorded. Undo with `POST /invoicing/invoices/{id}/restore`. A queued KSeF submission the worker has not picked up is cancelled. Refused with 409 `ksef_in_flight` while KSeF delivery is under way or needs operator review, and 409 `invoice_has_corrections` while a correction of it (draft or issued) exists. Deleting an already deleted invoice changes nothing.",
+        operationId: "deleteInvoice",
         parameters: [pathId()],
-        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 409) },
+        responses: {
+          200: jsonResponse(object({ ok: { type: "boolean", const: true }, mode: { type: "string", enum: ["draft", "issued"] } })),
+          ...errors(400, 401, 403, 404, 409),
+        },
+      },
+    },
+    "/invoicing/invoices/{id}/restore": {
+      post: {
+        tags,
+        summary: "Restore a deleted invoice",
+        description:
+          "Clears the delete and records a `restored` event. A KSeF submission the delete cancelled is queued again with the XML frozen at issue. A correction cannot be restored while the invoice it corrects is deleted (409 `invoice_deleted`). Restoring an invoice that is not deleted changes nothing.",
+        operationId: "restoreInvoice",
+        parameters: [pathId()],
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409) },
       },
     },
     "/invoicing/invoices/{id}/issued": {

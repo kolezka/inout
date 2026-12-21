@@ -224,17 +224,18 @@ describe("attachments", () => {
 });
 
 describe("deleting a draft", () => {
-  test("a draft is deleted and then 404; an issued invoice is refused and kept", async () => {
+  test("a draft is deleted and then 404; an issued invoice is only hidden and kept", async () => {
     const id = await draft();
     const del = await c.del(`${API}/invoices/${id}`);
     expect(del.status).toBe(200);
-    expect(del.body).toEqual({ ok: true });
+    expect(del.body).toEqual({ ok: true, mode: "draft" });
     expect((await c.get(`${API}/invoices/${id}`)).status).toBe(404);
     const issuedId = await issued();
-    const refused = await c.del(`${API}/invoices/${issuedId}`);
-    expect(refused.status).toBe(409);
-    expect(refused.body.error.code).toBe("invoice_frozen");
-    expect((await ctx.db`select status from invoices where id = ${issuedId}`)[0]?.status).toBe("issued");
+    const hidden = await c.del(`${API}/invoices/${issuedId}`);
+    expect(hidden.body).toEqual({ ok: true, mode: "issued" });
+    const [row] = await ctx.db`select status, deleted_at from invoices where id = ${issuedId}`;
+    expect(row.status).toBe("issued");
+    expect(row.deleted_at).not.toBeNull();
   });
 
   test("a deleted draft takes its attachments and events with it", async () => {

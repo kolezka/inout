@@ -18,6 +18,8 @@
   const cur = $derived(inv?.currency ?? "PLN");
   // Issued outside the app: no document, KSeF or corrections of ours; the uploaded file is the original.
   const imported = $derived(inv?.origin === "imported");
+  // Deleted issued invoices stay readable until restored; nothing on them can change.
+  const deleted = $derived(!!inv?.deletedAt);
   const foreign = $derived(cur !== "PLN");
   // Invoice amounts in the invoice currency; ledger amounts (transactions) stay in PLN via pln().
   const money = (m: number | null | undefined) => pln(m, cur);
@@ -70,6 +72,8 @@
     share_disabled: "Wyłączono link publiczny",
     attachment_added: "Dodano załącznik",
     attachment_removed: "Usunięto załącznik",
+    deleted: "Usunięto fakturę",
+    restored: "Przywrócono fakturę",
   };
   const SOURCE_LABELS: Record<string, string> = { web: "aplikacja", api: "API", worker: "automat KSeF" };
   const when = (iso: string) => new Date(iso).toLocaleString("pl-PL", { timeZone: "Europe/Warsaw", dateStyle: "short", timeStyle: "short" });
@@ -139,6 +143,44 @@
     }
   }
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
+
+  // What deleting means differs: a draft is gone, an issued invoice is only hidden and keeps its number.
+  function deleteText(): { title: string; body: string; ok: string } {
+    if (inv.status === "draft") return { title: "Usunąć szkic?", body: "Tego nie można cofnąć.", ok: "Usuń szkic" };
+    const title = `Usunąć fakturę ${inv.number}?`;
+    const undo = "Możesz ją przywrócić z listy Usunięte.";
+    if (imported) return { title, body: `Faktura wystawiona poza aplikacją zniknie z listy i należności. Wczytany plik zostaje. ${undo}`, ok: "Usuń fakturę" };
+    if (kstate === "accepted")
+      return { title, body: `Faktura jest przyjęta w KSeF i tam pozostaje ważna. W aplikacji zostanie tylko ukryta: zniknie z listy, należności i propozycji z banku. Numer zostaje zajęty. ${undo}`, ok: "Ukryj fakturę" };
+    const queued = kstate === "queued" ? " Wysyłka do KSeF zostanie wstrzymana." : "";
+    return { title, body: `Numer ${inv.number} zostanie luką w numeracji, bo nie będzie użyty ponownie. Faktura zniknie z listy, należności i propozycji z banku.${queued} ${undo}`, ok: "Usuń fakturę" };
+  }
+  async function removeInvoice() {
+    if (!(await ask({ ...deleteText(), danger: true }))) return;
+    busy = true;
+    error = "";
+    try {
+      const r = await del<{ mode: string }>(`/invoicing/invoices/${id}`);
+      if (r.mode === "draft") go("invoices");
+      else await load();
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
+  async function restore() {
+    busy = true;
+    error = "";
+    try {
+      await post(`/invoicing/invoices/${id}/restore`, {});
+      await load();
+    } catch (e) {
+      error = e instanceof ApiFailure && e.code === "invoice_deleted" ? "Najpierw przywróć fakturę, którą ta korekta koryguje." : errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
   async function removePayment(pid: string) {
     const ok = await ask({ title: "Odłączyć płatność?", body: "Wpływ zostaje we wpisach, a kwota wraca do należności tej faktury.", ok: "Odłącz", danger: true });
     if (ok) act(() => del(`/invoicing/invoices/${id}/payments/${pid}`));
@@ -235,6 +277,12 @@
   // One next action, in the order the owner has to deal with them.
   const next = $derived.by(() => {
     if (!inv) return null;
+    if (inv.deletedAt)
+      return {
+        tone: "warn",
+        title: "Faktura usunięta",
+        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Wysyłka do KSeF została wstrzymana i wróci do kolejki po przywróceniu." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
+      };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
     if (imported) {
       if (remaining > 0) return { tone: overdueDays ? "warn" : "", title: `Czeka na płatność ${money(remaining)}`, body: "Faktura wystawiona poza aplikacją. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach." };
@@ -283,12 +331,20 @@
       </section>
 
       {#if next}
-        <div class="alert {next.tone} mt" data-testid="next">
+        <div class="alert {next.tone} mt" data-testid={deleted ? "deleted-banner" : "next"}>
           <span class="grow"><b>{next.title}</b><span class="sec">{next.body}</span></span>
         </div>
       {/if}
       <div class="actions" style="margin-bottom:16px">
-        {#if inv.status === "draft"}
+        {#if deleted}
+          <button class="btn" disabled={busy} onclick={restore} data-testid="restore">Przywróć</button>
+          {#if imported}
+            {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
+          {:else}
+            <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
+            <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
+          {/if}
+        {:else if inv.status === "draft"}
           <button class="btn" disabled={busy} onclick={issue} data-testid="issue">Wystaw fakturę</button>
           <button class="btn secondary" onclick={() => go(`invoices/${id}/edit`)}>Edytuj</button>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener">Podgląd</a>
@@ -313,6 +369,7 @@
           {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" disabled={busy} onclick={duplicate} data-testid="duplicate">Wystaw podobną</button>{/if}
         {/if}
+        {#if !deleted}<button class="btn secondary" style="color:var(--bad)" disabled={busy} onclick={removeInvoice} data-testid="delete-invoice">Usuń</button>{/if}
       </div>
 
       {#if fxForm}
@@ -444,7 +501,7 @@
                 {#each inv.payments as p}
                   <div class="row">
                     <span class="grow num">{#if foreign}{money(p.settledMinor)} · {pln(p.amountMinor)}{:else}{money(p.amountMinor)}{/if}{#if p.occurredAt}<span class="footnote sec" style="display:block">{shortDate(p.occurredAt.slice(0, 10))}</span>{/if}</span>
-                    <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removePayment(p.id)}>Odłącz</button>
+                    {#if !deleted}<button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removePayment(p.id)}>Odłącz</button>{/if}
                   </div>
                 {:else}
                   <div class="row sec">Brak płatności.</div>
@@ -526,27 +583,29 @@
               ondrop={(e) => {
                 e.preventDefault();
                 dragOver = false;
-                addFiles(e.dataTransfer?.files);
+                if (!deleted) addFiles(e.dataTransfer?.files);
               }}
             >
               {#each inv.attachments ?? [] as a (a.id)}
                 <div class="row" data-testid="attachment">
                   <a class="grow" href="/api/v1/invoicing/invoices/{id}/attachments/{a.id}" download>{a.fileName}</a>
                   <span class="footnote sec num">{size(a.size)}</span>
-                  <button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removeAttachment(a)} data-testid="attachment-delete">Usuń</button>
+                  {#if !deleted}<button class="textbtn" style="color:var(--bad)" disabled={busy} onclick={() => removeAttachment(a)} data-testid="attachment-delete">Usuń</button>{/if}
                 </div>
               {:else}
-                <p class="footnote sec" style="margin:0 0 8px">Brak załączników. Przeciągnij pliki tutaj.</p>
+                <p class="footnote sec" style="margin:0 0 8px">{deleted ? "Brak załączników." : "Brak załączników. Przeciągnij pliki tutaj."}</p>
               {/each}
-              <label class="btn secondary" style="display:inline-block;margin-top:8px">
-                Dodaj plik
-                <input type="file" accept={ATTACH_ACCEPT} multiple hidden disabled={busy} data-testid="attachment-input" onchange={(e) => addFiles(e.currentTarget.files)} />
-              </label>
-              <p class="footnote sec" style="margin:6px 0 0">PDF, JPEG, PNG lub WebP, do 20 MB.</p>
+              {#if !deleted}
+                <label class="btn secondary" style="display:inline-block;margin-top:8px">
+                  Dodaj plik
+                  <input type="file" accept={ATTACH_ACCEPT} multiple hidden disabled={busy} data-testid="attachment-input" onchange={(e) => addFiles(e.currentTarget.files)} />
+                </label>
+                <p class="footnote sec" style="margin:6px 0 0">PDF, JPEG, PNG lub WebP, do 20 MB.</p>
+              {/if}
             </div>
           </section>
 
-          {#if inv.status === "issued" && !imported}
+          {#if inv.status === "issued" && !imported && !deleted}
             <section class="card mt" data-testid="share-card">
               <h2 class="card-h">Link publiczny</h2>
               <div class="card-b">
