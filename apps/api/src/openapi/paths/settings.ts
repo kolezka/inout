@@ -31,10 +31,12 @@ export const settings: ModuleSpec = {
         sessionTtlHours: { type: "integer" },
         assistantRetentionDays: { type: "integer" },
         iosShortcutUrl: nullable({ type: "string" }),
+        invoiceTestMarking: { type: "boolean", description: "Outside production, newly issued invoices and previews carry the test-environment banner. Does not change where KSeF delivers." },
         defaults: object({
           sessionTtlHours: { type: "integer" },
           assistantRetentionDays: { type: "integer" },
           iosShortcutUrl: nullable({ type: "string" }),
+          invoiceTestMarking: { type: "boolean" },
         }),
       }),
       server: object({
@@ -67,8 +69,9 @@ export const settings: ModuleSpec = {
         sessionTtlHours: nullable({ type: "integer", minimum: 1, maximum: 2160 }),
         assistantRetentionDays: nullable({ type: "integer", minimum: 1, maximum: 365 }),
         iosShortcutUrl: nullable({ type: "string", pattern: "^(https://www\\.icloud\\.com/shortcuts/[0-9a-fA-F]{32})?$", description: "Empty string or null clears it." }),
+        invoiceTestMarking: nullable({ type: "boolean", description: "Mark invoices issued outside production as test documents. Applies to invoices issued from now on; issued invoices keep their document." }),
       },
-      ["sessionTtlHours", "assistantRetentionDays", "iosShortcutUrl"],
+      ["sessionTtlHours", "assistantRetentionDays", "iosShortcutUrl", "invoiceTestMarking"],
     ),
     SettingsAiTestResult: object(
       {

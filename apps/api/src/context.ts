@@ -2,6 +2,7 @@ import type { Db } from "./db.ts";
 import type { InsightsProvider } from "../../../integrations/ai/provider.ts";
 import type { PdfRenderer } from "./modules/invoices/pdf.ts";
 import type { FxLookup } from "./modules/invoices/nbp.ts";
+import type { EnableBankingApi } from "./modules/bank/enable-banking.ts";
 
 export interface AppConfig {
   publicOrigin: string;
@@ -32,6 +33,8 @@ export interface Deps {
   aiFactory?: (o: { baseUrl: string; apiKey: string; model: string }) => InsightsProvider;
   /** Text layer of a PDF for received-invoice extraction. Defaults to poppler's pdftotext. */
   pdfText?: (bytes: Uint8Array) => Promise<string>;
+  /** Enable Banking client. Absent means bank sync is not configured. */
+  bankApi?: EnableBankingApi;
 }
 
 export interface SessionInfo {

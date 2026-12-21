@@ -99,6 +99,11 @@ async function drain(gw: KsefGateway, max = 60) {
 }
 const detail = async (id: string) => (await c.get(`/api/v1/invoicing/invoices/${id}/ksef`)).body;
 const send = (id: string) => c.post(`/api/v1/invoicing/invoices/${id}/ksef`, {});
+async function ksefEvents(id: string) {
+  const ev = (await c.get(`/api/v1/invoicing/invoices/${id}`)).body.events;
+  expect(ev).toBeArray();
+  return (ev as { kind: string; source: string }[]).filter((e) => e.kind.startsWith("ksef_")).map((e) => `${e.kind}:${e.source}`);
+}
 
 describe("KSeF delivery", () => {
   test("happy path: accepted with KSeF number and a matching UPO; stored XML is what was sent", async () => {
@@ -116,6 +121,7 @@ describe("KSeF delivery", () => {
     const upo = await c.get(`/api/v1/invoicing/invoices/${id}/ksef/upo`);
     expect(upo.status).toBe(200);
     expect(String(upo.body)).toContain(fakeKsefNumber(1));
+    expect(await ksefEvents(id)).toEqual(["ksef_accepted:worker", "ksef_sent:web"]);
   });
 
   test("repeated presses create one submission and one remote send", async () => {
@@ -140,6 +146,7 @@ describe("KSeF delivery", () => {
     const d = await detail(id);
     expect(d.state).toBe("rejected");
     expect(d.job.state).toBe("done");
+    expect(await ksefEvents(id)).toEqual(["ksef_rejected:worker", "ksef_sent:web"]);
   });
 
   test("semantic rejection after acceptance of the request is stored with its reason", async () => {
@@ -152,6 +159,7 @@ describe("KSeF delivery", () => {
     expect(d.state).toBe("rejected");
     expect(d.statusCode).toBe(450);
     expect(d.statusDescription).toContain("Nieprawidłowy NIP");
+    expect(await ksefEvents(id)).toEqual(["ksef_rejected:worker", "ksef_sent:web"]);
   });
 
   test("timeout after the remote accepted: reconciled by hash, never sent twice", async () => {

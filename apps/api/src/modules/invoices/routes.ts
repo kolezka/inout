@@ -2,15 +2,21 @@ import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/contracts/src/index.ts";
-import { computeLines, InvoiceRuleError, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
+import { computeLines, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATES, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
-import { addPayment, buildPreview, createDraft, deleteDraft, importedNoDocument, invoiceDetail, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
+import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
 import { GALLERY, galleryPreset } from "./gallery.ts";
+import { recordEvent, sourceOf } from "./events.ts";
+import { addAttachment, readAttachment, removeAttachment } from "./attachments.ts";
+import { disableShare, enableShare } from "./share.ts";
+import { contentDisposition, rawFile } from "../../uploads.ts";
 import { storePreview, takePreview } from "./preview-store.ts";
+import { numberingView, parseNumberingInput, SERIES_KINDS, updateNumbering, type SeriesKind } from "./numbering.ts";
 
 // Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
 const DOCUMENT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'";
@@ -104,11 +110,26 @@ export function invoiceRoutes() {
     }
   });
 
+  // The NBP rate the issue step would use for these dates; the editor shows it before issue.
+  r.get("/fx-preview", async (c) => {
+    const currency = c.req.query("currency");
+    if (!isInvoiceCurrency(currency) || currency === "PLN") throw fail("validation_failed", "currency must be a supported foreign currency", 400, { field: "currency" });
+    const dates: Record<string, string> = {};
+    for (const k of ["saleDate", "issueDate"]) {
+      const v = c.req.query(k);
+      if (!isIsoDate(v)) throw fail("validation_failed", `${k} must be YYYY-MM-DD`, 400, { field: k });
+      dates[k] = v;
+    }
+    const fx = c.get("deps").fx;
+    if (!fx) throw fail("fx_unavailable", "No exchange-rate source configured", 503);
+    return c.json(await fx(currency, fxReferenceDate(dates.saleDate!, dates.issueDate!)));
+  });
+
   r.get("/seller", async (c) => {
     const [s] = await c.get("deps").db`select * from seller_profile where id = 1`;
     return c.json({
       seller: s
-        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
+        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, bankName: s.bank_name, swift: s.swift, signatoryName: s.signatory_name, incomeTaxForm: s.income_tax_form, lumpSumRate: s.lump_sum_rate ?? null, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
         : null,
       environment: c.get("deps").config.ksefEnvironment,
     });
@@ -122,15 +143,39 @@ export function invoiceRoutes() {
     const basis = str(o, "exemptionBasis", { max: 256, optional: true }) ?? "";
     if (vatStatus === "exempt" && !basis) throw fail("validation_failed", "Exemption basis is required", 400, { field: "exemptionBasis" });
     const bank = (str(o, "bankAccount", { max: 40, optional: true }) ?? "").replace(/\s/g, "");
+    const bankName = str(o, "bankName", { max: 100, optional: true }) ?? "";
+    const swift = (str(o, "swift", { max: 11, optional: true }) ?? "").toUpperCase();
+    if (swift && !/^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$/.test(swift)) throw fail("validation_failed", "swift must be an 8 or 11 character BIC", 400, { field: "swift" });
+    const signatoryName = str(o, "signatoryName", { max: 100, optional: true }) ?? "";
+    const incomeTaxForm = String(o.incomeTaxForm ?? "none");
+    if (!["none", "lump_sum", "scale", "linear"].includes(incomeTaxForm)) throw fail("validation_failed", "incomeTaxForm must be none, lump_sum, scale or linear", 400, { field: "incomeTaxForm" });
+    const rawRate = o.lumpSumRate ?? null;
+    if (rawRate !== null && rawRate !== "" && !isLumpSumRate(rawRate)) throw fail("validation_failed", `lumpSumRate must be one of ${LUMP_SUM_RATES.join(", ")}`, 400, { field: "lumpSumRate" });
+    // A default rate only applies to ryczałt.
+    const lumpSumRate = incomeTaxForm === "lump_sum" && rawRate ? rawRate : null;
     const logo = sellerLogo(o);
     // Any edit clears the owner confirmation, so production stays blocked until re-confirmed.
     await c.get("deps").db`
-      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, email, vat_status, exemption_basis, logo, confirmed_at)
-      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
+      insert into seller_profile (id, name, nip, address_line1, address_line2, bank_account, bank_name, swift, signatory_name, income_tax_form, lump_sum_rate, email, vat_status, exemption_basis, logo, confirmed_at)
+      values (1, ${p.name}, ${p.nip}, ${p.addressLine1}, ${p.addressLine2}, ${bank}, ${bankName}, ${swift}, ${signatoryName}, ${incomeTaxForm}, ${lumpSumRate}, ${p.email}, ${vatStatus}, ${basis}, ${logo}, null)
       on conflict (id) do update set name = excluded.name, nip = excluded.nip, address_line1 = excluded.address_line1, address_line2 = excluded.address_line2,
-        bank_account = excluded.bank_account, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
+        bank_account = excluded.bank_account, bank_name = excluded.bank_name, swift = excluded.swift, signatory_name = excluded.signatory_name, income_tax_form = excluded.income_tax_form, lump_sum_rate = excluded.lump_sum_rate, email = excluded.email, vat_status = excluded.vat_status, exemption_basis = excluded.exemption_basis,
         logo = excluded.logo, confirmed_at = null, updated_at = now()`;
     return c.json({ ok: true });
+  });
+
+  // Number templates and counters of the current KSeF environment; issued numbers never change.
+  r.get("/numbering", async (c) => {
+    const deps = c.get("deps");
+    return c.json(await numberingView(deps.db, deps.config.ksefEnvironment, isoDate(new Date())));
+  });
+
+  r.put("/numbering/:kind", async (c) => {
+    const deps = c.get("deps");
+    const kind = c.req.param("kind") as SeriesKind;
+    if (!SERIES_KINDS.includes(kind)) throw fail("validation_failed", "kind must be vat or correction", 400, { field: "kind" });
+    const input = parseNumberingInput(obj(await c.req.json().catch(() => null)));
+    return c.json(await updateNumbering(deps.db, deps.config.ksefEnvironment, kind, input, isoDate(new Date())));
   });
 
   r.get("/buyers", async (c) => {
@@ -157,7 +202,9 @@ export function invoiceRoutes() {
 
   r.get("/invoices", async (c) => {
     const db = c.get("deps").db;
-    const [invoices, receivables] = await Promise.all([listInvoices(db), openReceivables(db)]);
+    const deleted = c.req.query("deleted");
+    if (deleted !== undefined && deleted !== "true" && deleted !== "false") throw fail("validation_failed", "deleted must be true or false", 400, { field: "deleted" });
+    const [invoices, receivables] = await Promise.all([listInvoices(db, { deleted: deleted === "true" }), openReceivables(db)]);
     return c.json({ invoices, openReceivables: receivables });
   });
 
@@ -166,7 +213,7 @@ export function invoiceRoutes() {
     const o = obj(await c.req.json().catch(() => null));
     const d = parseDraft(o, "vat");
     d.buyerId = uuid(d.buyerId, "buyerId");
-    const id = await createDraft(deps.db, deps.config.ksefEnvironment, d);
+    const id = await createDraft(deps.db, deps.config.ksefEnvironment, d, { source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id), 201);
   });
 
@@ -184,9 +231,29 @@ export function invoiceRoutes() {
     return c.json(await invoiceDetail(deps.db, id));
   });
 
+  // Same body as the draft save. Only for an issued invoice not yet sent to KSeF; it keeps its number.
+  r.put("/invoices/:id/issued", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    const o = obj(await c.req.json().catch(() => null));
+    const [k] = await deps.db`select kind from invoices where id = ${id}`;
+    if (!k) throw fail("not_found", "Invoice not found", 404);
+    const d = parseDraft(o, k.kind);
+    d.buyerId = uuid(d.buyerId, "buyerId");
+    await editIssuedInvoice(deps.db, id, ver(o), d, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, source: sourceOf(c) });
+    return c.json(await invoiceDetail(deps.db, id));
+  });
+
   r.delete("/invoices/:id", async (c) => {
-    await deleteDraft(c.get("deps").db, uuid(c.req.param("id"), "id"));
-    return c.json({ ok: true });
+    const res = await deleteInvoice(c.get("deps").db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    return c.json({ ok: true, mode: res.mode });
+  });
+
+  r.post("/invoices/:id/restore", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    await restoreInvoice(deps.db, id, sourceOf(c));
+    return c.json(await invoiceDetail(deps.db, id));
   });
 
   r.post("/invoices/:id/corrections", async (c) => {
@@ -194,8 +261,14 @@ export function invoiceRoutes() {
     const id = uuid(c.req.param("id"), "id");
     const d = parseDraft(obj(await c.req.json().catch(() => null)), "correction");
     d.buyerId = uuid(d.buyerId, "buyerId");
-    const cid = await createDraft(deps.db, deps.config.ksefEnvironment, d, id);
+    const cid = await createDraft(deps.db, deps.config.ksefEnvironment, d, { source: sourceOf(c), correctedId: id });
     return c.json(await invoiceDetail(deps.db, cid), 201);
+  });
+
+  r.post("/invoices/:id/duplicate", async (c) => {
+    const db = c.get("deps").db;
+    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()), sourceOf(c));
+    return c.json(await invoiceDetail(db, id), 201);
   });
 
   r.get("/invoices/:id/preview", async (c) => {
@@ -205,9 +278,11 @@ export function invoiceRoutes() {
 
   r.get("/invoices/:id/document", async (c) => {
     const id = uuid(c.req.param("id"), "id");
-    const [inv] = await c.get("deps").db`select number, origin, document_html, document_sha256 from invoices where id = ${id} and status = 'issued'`;
+    const db = c.get("deps").db;
+    const [inv] = await db`select number, origin, document_html, document_sha256 from invoices where id = ${id} and status = 'issued'`;
     if (!inv) throw fail("not_found", "Issued document not found", 404);
     if (inv.origin === "imported") throw importedNoDocument();
+    await recordEvent(db, id, "html_downloaded", sourceOf(c));
     const file = `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.html`;
     return new Response(inv.document_html, {
       headers: {
@@ -229,6 +304,8 @@ export function invoiceRoutes() {
     // Issued: rendered from the stored, hashed document, so the PDF always matches it.
     const html = await buildPreview(deps.db, id);
     const pdf = await deps.pdf.render(html);
+    // The inline preview is viewing, not a download. Recorded after rendering, so a failed render leaves no event.
+    if (c.req.query("inline") !== "1") await recordEvent(deps.db, id, "pdf_downloaded", sourceOf(c));
     const file = inv.status === "issued" ? `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.pdf` : "szkic-faktury.pdf";
     return new Response(pdf, { headers: { "content-type": "application/pdf", "content-disposition": `${c.req.query("inline") === "1" ? "inline" : "attachment"}; filename="${file}"`, "cache-control": "no-store" } });
   });
@@ -290,7 +367,7 @@ export function invoiceRoutes() {
     const id = uuid(c.req.param("id"), "id");
     const o = await c.req.json().catch(() => ({}));
     const fxManual = o && typeof o === "object" && o.fx ? manualFx(o.fx) : undefined;
-    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, manualFx: fxManual });
+    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
     return c.json({ ...res, invoice: await invoiceDetail(deps.db, id) });
   });
 
@@ -301,22 +378,55 @@ export function invoiceRoutes() {
     let res;
     if (o.newTransaction) {
       const n = obj(o.newTransaction);
-      res = await addPayment(deps.db, id, { newTransaction: { amountMinor: amount(n), occurredAt: instant(n, "occurredAt")!, description: str(n, "description", { max: 500, optional: true }) ?? "" }, settledMinor: settled(o) });
+      res = await addPayment(deps.db, id, { newTransaction: { amountMinor: amount(n), occurredAt: instant(n, "occurredAt")!, description: str(n, "description", { max: 500, optional: true }) ?? "" }, settledMinor: settled(o) }, sourceOf(c));
     } else {
-      res = await addPayment(deps.db, id, { transactionId: uuid(o.transactionId, "transactionId"), amountMinor: o.amountMinor === undefined ? undefined : amount(o), settledMinor: settled(o) });
+      res = await addPayment(deps.db, id, { transactionId: uuid(o.transactionId, "transactionId"), amountMinor: o.amountMinor === undefined ? undefined : amount(o), settledMinor: settled(o) }, sourceOf(c));
     }
     return c.json(res, 201);
   });
 
   r.delete("/invoices/:id/payments/:paymentId", async (c) => {
-    const res = await removePayment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("paymentId"), "paymentId"));
+    const res = await removePayment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("paymentId"), "paymentId"), sourceOf(c));
     return c.json({ settlement: res });
   });
 
   r.post("/invoices/:id/ksef", async (c) => {
     const deps = c.get("deps");
-    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"));
+    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c));
     return c.json(res, res.created ? 202 : 200);
+  });
+
+  r.post("/invoices/:id/attachments", async (c) => {
+    const f = await rawFile(c, "zalacznik");
+    const a = await addAttachment(c.get("deps").db, uuid(c.req.param("id"), "id"), f.name, f.bytes, sourceOf(c));
+    return c.json({ attachment: a }, 201);
+  });
+
+  r.get("/invoices/:id/attachments/:attachmentId", async (c) => {
+    const f = await readAttachment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("attachmentId"), "attachmentId"));
+    c.header("content-type", f.mime);
+    c.header("content-disposition", contentDisposition("attachment", f.name));
+    c.header("x-content-type-options", "nosniff");
+    c.header("content-security-policy", "default-src 'none'; sandbox");
+    c.header("cache-control", "private, no-store");
+    return c.body(f.data as Uint8Array<ArrayBuffer>);
+  });
+
+  r.delete("/invoices/:id/attachments/:attachmentId", async (c) => {
+    await removeAttachment(c.get("deps").db, uuid(c.req.param("id"), "id"), uuid(c.req.param("attachmentId"), "attachmentId"), sourceOf(c));
+    return c.json({ ok: true });
+  });
+
+  r.post("/invoices/:id/share", async (c) => {
+    const deps = c.get("deps");
+    const token = await enableShare(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    // Shown once; afterwards the detail only says the link is active.
+    return c.json({ url: `${deps.config.publicOrigin}/api/v1/public/invoices/${token}` }, 201);
+  });
+
+  r.delete("/invoices/:id/share", async (c) => {
+    await disableShare(c.get("deps").db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    return c.json({ ok: true });
   });
 
   r.get("/invoices/:id/ksef", async (c) => c.json(await ksefDetail(c.get("deps").db, uuid(c.req.param("id"), "id"))));

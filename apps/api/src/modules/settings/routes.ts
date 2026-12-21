@@ -3,7 +3,7 @@ import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { fail, obj } from "../../../../../packages/contracts/src/index.ts";
 import { IOS_SHORTCUT_RE } from "../../config.ts";
-import { DEFAULT_AI_LIMIT, DEFAULT_AI_TIMEOUT_MS, DEFAULT_RETENTION_DAYS, effective, keyUnreadable, readStored, resolve, sealSecret, type AiMode } from "./service.ts";
+import { DEFAULT_AI_LIMIT, DEFAULT_AI_TIMEOUT_MS, DEFAULT_INVOICE_TEST_MARKING, DEFAULT_RETENTION_DAYS, effective, keyUnreadable, readStored, resolve, sealSecret, type AiMode } from "./service.ts";
 
 const MODES: AiMode[] = ["server", "custom", "off"];
 
@@ -64,7 +64,8 @@ export function settingsRoutes() {
         sessionTtlHours: eff.sessionTtlHours,
         assistantRetentionDays: eff.assistantRetentionDays,
         iosShortcutUrl: eff.iosShortcutUrl,
-        defaults: { sessionTtlHours: cfg.sessionTtlHours, assistantRetentionDays: DEFAULT_RETENTION_DAYS, iosShortcutUrl: cfg.iosShortcutUrl ?? null },
+        invoiceTestMarking: eff.invoiceTestMarking,
+        defaults: { sessionTtlHours: cfg.sessionTtlHours, assistantRetentionDays: DEFAULT_RETENTION_DAYS, iosShortcutUrl: cfg.iosShortcutUrl ?? null, invoiceTestMarking: DEFAULT_INVOICE_TEST_MARKING },
       },
       server: { publicOrigin: cfg.publicOrigin, trustProxy: cfg.trustProxy, ksefEnvironment: cfg.ksefEnvironment },
       updatedAt: s.updatedAt,
@@ -158,13 +159,15 @@ export function settingsRoutes() {
       else if (typeof o.iosShortcutUrl !== "string" || !IOS_SHORTCUT_RE.test(o.iosShortcutUrl.trim())) bad("iosShortcutUrl", "iosShortcutUrl must be an iCloud shortcut link");
       else ios = o.iosShortcutUrl.trim();
     }
+    const marking = o.invoiceTestMarking;
+    if (marking !== undefined && marking !== null && typeof marking !== "boolean") bad("invoiceTestMarking", "invoiceTestMarking must be true, false or null");
     const cur = await readStored(deps.db);
     const pick = <T,>(v: T | undefined, old: T) => (v === undefined ? old : v);
     await deps.db`
-      insert into app_settings (id, session_ttl_hours, assistant_retention_days, ios_shortcut_url, updated_at)
-      values (1, ${pick(ttl, cur.sessionTtlHours)}, ${pick(days, cur.assistantRetentionDays)}, ${pick(ios, cur.iosShortcutUrl)}, now())
+      insert into app_settings (id, session_ttl_hours, assistant_retention_days, ios_shortcut_url, invoice_test_marking, updated_at)
+      values (1, ${pick(ttl, cur.sessionTtlHours)}, ${pick(days, cur.assistantRetentionDays)}, ${pick(ios, cur.iosShortcutUrl)}, ${pick(marking as boolean | null | undefined, cur.invoiceTestMarking)}, now())
       on conflict (id) do update set session_ttl_hours = excluded.session_ttl_hours, assistant_retention_days = excluded.assistant_retention_days,
-        ios_shortcut_url = excluded.ios_shortcut_url, updated_at = now()`;
+        ios_shortcut_url = excluded.ios_shortcut_url, invoice_test_marking = excluded.invoice_test_marking, updated_at = now()`;
     return c.json(await view(deps));
   });
 

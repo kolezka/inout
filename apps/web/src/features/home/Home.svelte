@@ -8,6 +8,7 @@
   import EntryList from "../ledger/EntryList.svelte";
   import TransactionSheet from "../ledger/TransactionSheet.svelte";
   import { buildTodos } from "./todo.ts";
+  import BankReview from "../bank/BankReview.svelte";
 
   type Scope = "" | "personal" | "business";
   let { range, scope = $bindable(), go }: { range: Period; scope: Scope; go: (hash: string) => void } = $props();
@@ -95,6 +96,8 @@
             <div class="todo"><span class="grow sec">Wszystko zrobione. Wpisy mają kategorie, faktury są w terminie.</span></div>
           {/each}
         </section>
+
+        <BankReview limit={3} {go} />
 
         <div class="kpis mt">
           <div class="stat">

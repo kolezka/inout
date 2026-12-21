@@ -2,7 +2,7 @@
 // 1. line net = round_half_away_from_zero(quantity × unit net price) to grosze;
 // 2. per VAT rate: net = Σ line nets, VAT = round_half_away_from_zero(net × rate) to grosze;
 // 3. gross = net + VAT per rate; invoice totals are sums over rates.
-import { mulToMinor, parseDec, roundHalfAwayFromZero, MoneyError, decToString } from "./money.ts";
+import { mulToMinor, parseDec, roundHalfAwayFromZero, MoneyError, decToString, toPlnMinor } from "./money.ts";
 
 /**
  * Supported rates. "np I": service outside Poland (e.g. to a non-EU business), "np II": B2B service to an EU
@@ -51,6 +51,7 @@ export interface LineInput {
   quantity: string;
   unitNetPrice: string;
   vatRate: string;
+  lumpSumRate?: string | null;
 }
 
 export interface ComputedLine extends LineInput {
@@ -114,7 +115,11 @@ export function computeLines(input: LineInput[]): InvoiceTotals {
     if (p.units < 0n) throw new InvoiceRuleError("validation_failed", `Line ${i + 1}: unit price cannot be negative`, `lines.${i}.unitNetPrice`);
     const net = mulToMinor(q, p);
     if (net > 10_000_000_000n) throw new InvoiceRuleError("validation_failed", `Line ${i + 1}: amount too large`, `lines.${i}`);
-    return { name, unit, quantity: decToString(q), unitNetPrice: decToString(p), vatRate: assertVatRate(String(l.vatRate), `lines.${i}.vatRate`), netMinor: Number(net) };
+    const vatRate = assertVatRate(String(l.vatRate), `lines.${i}.vatRate`);
+    if (l.lumpSumRate != null && !isLumpSumRate(l.lumpSumRate))
+      throw new InvoiceRuleError("validation_failed", `Line ${i + 1}: unsupported lump sum rate`, `lines.${i}.lumpSumRate`);
+    // The key is left out when unset so stored totals snapshots keep their earlier shape.
+    return { name, unit, quantity: decToString(q), unitNetPrice: decToString(p), vatRate, netMinor: Number(net), ...(l.lumpSumRate ? { lumpSumRate: l.lumpSumRate } : {}) };
   });
   return totalsFromLines(lines);
 }
@@ -174,25 +179,115 @@ export function normalizeNip(nip: string): string {
 
 // ---- Numbering ----
 
+export type NumberingReset = "yearly" | "monthly" | "never";
+export const NUMBERING_RESETS: readonly NumberingReset[] = ["yearly", "monthly", "never"];
+export const NUMBER_FORMAT_MAX = 64;
+
 export interface SeriesFormat {
-  prefix: string;
-  reset: "yearly" | "monthly";
+  /** Token template, e.g. FV/{NR}/{RRRR}. */
+  format: string;
+  reset: NumberingReset;
+}
+
+export type FormatPart = { literal: string } | { token: "NR"; pad: number } | { token: "RRRR" | "RR" | "MM" };
+
+const LITERAL_RE = /^[A-Za-z0-9/_.-]$/;
+
+/** Splits a number template into literals and tokens. Throws validation_failed on anything else. */
+export function parseNumberFormat(format: string): FormatPart[] {
+  const bad = (m: string): never => {
+    throw new InvoiceRuleError("validation_failed", m, "format");
+  };
+  if (typeof format !== "string" || !format.length) bad("Number format is required");
+  if (format.length > NUMBER_FORMAT_MAX) bad(`Number format may have at most ${NUMBER_FORMAT_MAX} characters`);
+  const parts: FormatPart[] = [];
+  let i = 0;
+  while (i < format.length) {
+    const ch = format[i]!;
+    if (ch === "{") {
+      const end = format.indexOf("}", i);
+      if (end < 0) bad("Unclosed { in number format");
+      const name = format.slice(i + 1, end);
+      const nr = /^NR(?::([1-9]))?$/.exec(name);
+      if (nr) parts.push({ token: "NR", pad: nr[1] ? Number(nr[1]) : 0 });
+      else if (name === "RRRR" || name === "RR" || name === "MM") parts.push({ token: name });
+      else bad(`Unknown token {${name}}`);
+      i = end + 1;
+      continue;
+    }
+    if (!LITERAL_RE.test(ch)) bad(`Character "${ch}" is not allowed in a number format`);
+    const last = parts[parts.length - 1];
+    if (last && "literal" in last) last.literal += ch;
+    else parts.push({ literal: ch });
+    i++;
+  }
+  return parts;
+}
+
+/** A format is usable for a reset when every number it can produce in one counter period is unique across periods. */
+export function validateNumberFormat(format: string, reset: NumberingReset): FormatPart[] {
+  if (!NUMBERING_RESETS.includes(reset)) throw new InvoiceRuleError("validation_failed", "reset must be yearly, monthly or never", "reset");
+  const parts = parseNumberFormat(format);
+  const has = (t: string) => parts.some((p) => "token" in p && p.token === t);
+  if (parts.filter((p) => "token" in p && p.token === "NR").length !== 1) throw new InvoiceRuleError("validation_failed", "Number format must contain exactly one {NR} token", "format");
+  const year = has("RRRR") || has("RR");
+  if (reset === "yearly" && !year) throw new InvoiceRuleError("validation_failed", "A yearly series needs {RRRR} or {RR} in the number", "format");
+  if (reset === "monthly" && !(year && has("MM"))) throw new InvoiceRuleError("validation_failed", "A monthly series needs {MM} and {RRRR} or {RR} in the number", "format");
+  return parts;
+}
+
+/** The format that reproduces the numbers issued before formats existed. */
+export function legacyNumberFormat(prefix: string, reset: "yearly" | "monthly"): string {
+  return reset === "monthly" ? `${prefix}/{NR}/{MM}/{RRRR}` : `${prefix}/{NR}/{RRRR}`;
 }
 
 /** Counter period key for an issue date (YYYY-MM-DD). */
-export function numberingPeriod(s: SeriesFormat, issueDate: string): string {
+export function numberingPeriod(s: Pick<SeriesFormat, "reset">, issueDate: string): string {
+  if (s.reset === "never") return "all";
   return s.reset === "monthly" ? issueDate.slice(0, 7) : issueDate.slice(0, 4);
 }
 
-/** e.g. FV/7/2026 (yearly) or FV/7/03/2026 (monthly). */
+/** e.g. FV/7/2026 for FV/{NR}/{RRRR}, or FV/0007/03/26 for FV/{NR:4}/{MM}/{RR}. */
 export function formatInvoiceNumber(s: SeriesFormat, issueDate: string, seq: number): string {
-  const y = issueDate.slice(0, 4);
-  const m = issueDate.slice(5, 7);
-  return s.reset === "monthly" ? `${s.prefix}/${seq}/${m}/${y}` : `${s.prefix}/${seq}/${y}`;
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new InvoiceRuleError("validation_failed", "Sequence number must be a positive integer", "nextNumber");
+  return parseNumberFormat(s.format)
+    .map((p) => {
+      if ("literal" in p) return p.literal;
+      if (p.token === "NR") return String(seq).padStart(p.pad, "0");
+      if (p.token === "RRRR") return issueDate.slice(0, 4);
+      if (p.token === "RR") return issueDate.slice(2, 4);
+      return issueDate.slice(5, 7);
+    })
+    .join("");
 }
 
 export function isIsoDate(s: unknown): s is string {
   if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(s + "T00:00:00Z");
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/** Ryczałt od przychodów ewidencjonowanych rates, in percent. */
+export const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"] as const;
+export type LumpSumRate = (typeof LUMP_SUM_RATES)[number];
+
+export function isLumpSumRate(v: unknown): v is LumpSumRate {
+  return typeof v === "string" && (LUMP_SUM_RATES as readonly string[]).includes(v);
+}
+
+/**
+ * Estimated ryczałt in PLN grosze: each line's net (converted at fxRate for a foreign invoice) times its rate,
+ * rounded half away from zero per line. Null when no line has a rate.
+ */
+export function lumpSumTaxMinor(lines: { netMinor: number; lumpSumRate?: string | null }[], fxRate?: string | null): number | null {
+  let sum = 0n;
+  let any = false;
+  for (const l of lines) {
+    if (!l.lumpSumRate) continue;
+    any = true;
+    const net = BigInt(fxRate ? toPlnMinor(l.netMinor, fxRate) : l.netMinor);
+    const r = parseDec(l.lumpSumRate, 1);
+    sum += roundHalfAwayFromZero(net * r.units, 100n * 10n ** BigInt(r.scale));
+  }
+  return any ? Number(sum) : null;
 }

@@ -1,6 +1,6 @@
 import { put } from "../../lib/api.ts";
 
-export const SOURCE: Record<string, string> = { manual: "", shortcut: "Skrót iOS", invoice_payment: "Płatność faktury" };
+export const SOURCE: Record<string, string> = { manual: "", shortcut: "Skrót iOS", invoice_payment: "Płatność faktury", bank: "Z banku" };
 export const SCOPE_LABEL: Record<string, string> = { personal: "Prywatne", business: "Firma" };
 
 export function entryTitle(t: any, categoryName?: string): string {

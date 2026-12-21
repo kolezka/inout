@@ -59,14 +59,6 @@ describe("deploy bootstrap", () => {
     expect(() => credentialsFromEnv({ KSEF_NIP: "123" })).toThrow(/KSEF_SEAL_CERT_PEM/);
   });
 
-  test("worker without any KSeF credentials stays up idle and stops cleanly on SIGTERM", async () => {
-    const r = await run(["apps/worker/src/ksef.ts"], { DATABASE_URL: url }, 2500);
-    expect(r.code).toBeNull();
-    r.p.kill("SIGTERM");
-    expect(await r.p.exited).toBe(0);
-    expect(await new Response(r.p.stdout).text()).toContain("KSeF delivery disabled");
-  });
-
   test("worker with partial credentials exits 2 with a clear message", async () => {
     const r = await run(["apps/worker/src/ksef.ts"], { DATABASE_URL: url, KSEF_NIP: "123" });
     expect(r.code).toBe(2);

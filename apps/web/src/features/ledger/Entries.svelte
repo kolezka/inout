@@ -64,6 +64,7 @@
 <div class="ph">
   <h1>Wpisy</h1>
   <ScopeSwitch bind:scope />
+  <button class="btn secondary" data-testid="bank-import" onclick={() => go("entries/import")}>Import z banku</button>
   <button class="btn hide-phone" data-testid="add" onclick={() => (editing = null)}>
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d={PLUS} /></svg>Dodaj wpis
   </button>

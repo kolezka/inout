@@ -6,6 +6,7 @@
 // accepted without UPO        -> fetch UPO with backoff
 // anything inconclusive       -> needs_reconciliation (held for the operator)
 import type { Db } from "../../api/src/db.ts";
+import { recordEvent } from "../../api/src/modules/invoices/events.ts";
 import type { InvoiceStatus } from "../../../integrations/ksef/client.ts";
 import { parseUpo } from "../../../integrations/ksef/upo.ts";
 import { createHash } from "node:crypto";
@@ -51,6 +52,14 @@ async function setState(db: Db, id: string, fields: Record<string, unknown>) {
   await db`update ksef_submissions set ${db(fields)}, updated_at = now() where id = ${id}`;
 }
 
+/** A terminal KSeF outcome and its invoice event commit together. */
+async function setFinalState(db: Db, sub: any, fields: Record<string, unknown> & { state: "accepted" | "rejected" }) {
+  await db.begin(async (tx) => {
+    await setState(tx, sub.id, fields);
+    await recordEvent(tx, sub.invoice_id, fields.state === "accepted" ? "ksef_accepted" : "ksef_rejected", "worker");
+  });
+}
+
 function errInfo(e: unknown): Classified {
   const x = e as any;
   return { ambiguous: x?.ambiguous, definiteRejection: x?.definiteRejection, kind: x?.kind, status: x?.status, message: String(x?.message ?? e).slice(0, 300) };
@@ -59,7 +68,7 @@ function errInfo(e: unknown): Classified {
 async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: number): Promise<StepResult> {
   const code = st.status.code;
   if (code === 200 && st.ksefNumber) {
-    await setState(db, sub.id, {
+    await setFinalState(db, sub, {
       state: "accepted",
       ksef_number: st.ksefNumber,
       status_code: code,
@@ -80,7 +89,9 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
   }
   // 440 = duplicate: an identical invoice was already accepted. That is not a new rejection; the operator links it.
   const state = code === 440 ? "needs_reconciliation" : "rejected";
-  await setState(db, sub.id, { state, status_code: code, status_description: [st.status.description, ...(st.status.details ?? [])].join("; ").slice(0, 1000) });
+  const outcome = { state, status_code: code, status_description: [st.status.description, ...(st.status.details ?? [])].join("; ").slice(0, 1000) };
+  if (state === "rejected") await setFinalState(db, sub, { ...outcome, state });
+  else await setState(db, sub.id, outcome);
   await attempt(db, sub.id, "status", state, { code, extensions: st.status.extensions ?? null });
   return state === "rejected" ? { next: "done" } : { next: "held", reason: "duplicate reported by KSeF" };
 }
@@ -91,6 +102,8 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
 
   switch (sub.state) {
     case "queued": {
+      // Cancelled by deleting the invoice before the worker claimed it; a restore queues the job again.
+      if (sub.cancelled_at) return { next: "done" };
       if (sub.session_reference && !sub.invoice_reference) return reconcile(db, gw, sub, attemptNo);
       let session: GatewaySession;
       try {
@@ -102,11 +115,17 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         // Nothing was sent yet, so any failure here is safe to retry.
         return { next: "retry", delayMs: backoffMs(attemptNo), reason: "session open failed" };
       }
-      // Persist the session before sending: after a crash we know where to look.
-      await setState(db, sub.id, { session_reference: session.sessionRef });
+      // Persist the session before sending, so a crash leaves a place to look. The write also claims the row: it waits
+      // out an issued-invoice edit or a delete holding the lock and re-checks the committed row; once set, both are refused.
+      const [claimed] = await db`update ksef_submissions set session_reference = ${session.sessionRef}, updated_at = now()
+        where id = ${sub.id} and state = 'queued' and session_reference is null and cancelled_at is null returning xml, xml_sha256_b64`;
+      if (!claimed) {
+        await gw.close(session.sessionRef).catch(() => {});
+        return { next: "retry", delayMs: 0, reason: "submission changed before send" };
+      }
       try {
-        const sent = await gw.send(session, sub.xml);
-        if (sent.hashB64 !== sub.xml_sha256_b64) {
+        const sent = await gw.send(session, claimed.xml);
+        if (sent.hashB64 !== claimed.xml_sha256_b64) {
           await setState(db, sub.id, { state: "needs_reconciliation", invoice_reference: sent.invoiceRef, last_error: "hash reported by client differs from stored XML hash" });
           return { next: "held", reason: "hash mismatch" };
         }
@@ -116,7 +135,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
       } catch (e) {
         const i = errInfo(e);
         if (i.definiteRejection) {
-          await setState(db, sub.id, { state: "rejected", status_code: i.status ?? null, status_description: i.message, session_reference: null });
+          await setFinalState(db, sub, { state: "rejected", status_code: i.status ?? null, status_description: i.message, session_reference: null });
           await attempt(db, sub.id, "send", "rejected", { kind: i.kind, status: i.status });
           return { next: "done" };
         }

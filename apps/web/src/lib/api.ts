@@ -133,5 +133,19 @@ const MESSAGES: Record<string, string> = {
   invoice_frozen: "Wystawionej faktury nie można zmienić. Użyj korekty.",
   seller_not_configured: "Uzupełnij dane sprzedawcy w Ustawieniach.",
   fx_unavailable: "Nie udało się pobrać kursu NBP. Wpisz kurs ręcznie i spróbuj ponownie.",
+  bank_sync_not_configured: "Synchronizacja z bankiem nie jest skonfigurowana na serwerze.",
+  bank_state_invalid: "Link powrotny z banku jest nieznany, wygasł albo został już użyty. Połącz bank jeszcze raz.",
+  bank_auth_failed: "Bank nie udzielił dostępu. Połącz bank jeszcze raz.",
+  bank_reconnect_needed: "Zgoda banku wygasła albo została cofnięta. Połącz bank ponownie.",
+  bank_provider_error: "Enable Banking nie odpowiada poprawnie. Spróbuj później.",
   ksef_original_not_accepted: "Najpierw wyślij do KSeF fakturę korygowaną i poczekaj na jej przyjęcie.",
+  ksef_in_flight: "Faktura jest właśnie wysyłana do KSeF albo wymaga sprawdzenia wysyłki. Poczekaj na wynik i spróbuj ponownie.",
+  invoice_has_corrections: "Najpierw usuń korekty tej faktury.",
+  invoice_deleted: "Ta faktura jest usunięta. Najpierw ją przywróć.",
 };
+
+/** NBP rate with the Polish decimal comma: "4.0176" gives "4,0176". */
+export const fxRateText = (rate: string): string => rate.replace(".", ",");
+
+/** "2026-11-27" gives "27.11.2026". */
+export const plDate = (iso: string): string => iso.split("-").reverse().join(".");

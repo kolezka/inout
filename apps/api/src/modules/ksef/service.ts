@@ -4,6 +4,7 @@ import { minorToDecimalString } from "../../../../../packages/domain/src/money.t
 import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { isoDate } from "../invoices/service.ts";
+import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
@@ -49,6 +50,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     saleDate: saleDate !== issueDate ? saleDate : undefined,
     currency: inv.currency as Fa3Currency,
     reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
+    splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
     totals: sums.byRate
       .filter((r) => !isKor || r.netMinor !== 0 || r.vatMinor !== 0)
@@ -73,39 +75,45 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
   };
 }
 
+/** The FA(3) XML of an issued invoice row and its Base64 SHA-256, as frozen in its submission. */
+export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; hash: string }> {
+  let corrected: CorrectedRef | undefined;
+  if (inv.kind === "correction") {
+    // A KOR must reference the original's KSeF number, so the original has to be accepted first.
+    const [orig] = await tx`
+      select i.number, i.issue_date, k.state, k.ksef_number from invoices i
+      left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
+    if (orig.state !== "accepted") throw fail("ksef_original_not_accepted", "Send the original invoice to KSeF and wait for acceptance before sending its correction", 409);
+    corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
+  }
+  if (inv.seller_snapshot.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
+  let xml: string;
+  try {
+    xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
+  } catch (e: any) {
+    throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
+  }
+  return { xml, hash: sha256Base64(xml) };
+}
+
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
-export async function enqueueKsef(db: Db, invoiceId: string) {
+export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
+    if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
-    let corrected: CorrectedRef | undefined;
-    if (inv.kind === "correction") {
-      // A KOR must reference the original's KSeF number, so the original has to be accepted first.
-      const [orig] = await tx`
-        select i.number, i.issue_date, k.state, k.ksef_number from invoices i
-        left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
-      if (orig.state !== "accepted") throw fail("ksef_original_not_accepted", "Send the original invoice to KSeF and wait for acceptance before sending its correction", 409);
-      corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
-    }
     if (inv.environment === "prod" && process.env.KSEF_ALLOW_PRODUCTION !== "true") throw fail("forbidden", "Production KSeF delivery is disabled", 403);
-    const seller = inv.seller_snapshot;
-    if (seller.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
-    let xml: string;
-    try {
-      xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
-    } catch (e: any) {
-      throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
-    }
-    const hash = sha256Base64(xml);
+    const { xml, hash } = await submissionXml(tx, inv);
     const [sub] = await tx`
       insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
       values (${invoiceId}, ${inv.environment}, ${"FA (3) 1-0E"}, ${xml}, ${hash}) returning id`;
     await tx`insert into jobs (queue, payload, dedupe_key) values (${KSEF_QUEUE}, ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'queued')`;
+    await recordEvent(tx, invoiceId, "ksef_sent", source);
     return { submissionId: sub.id, state: "queued", created: true };
   });
 }
@@ -130,6 +138,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
     upoAvailable: !!k.upo_xml,
     upoSha256: k.upo_sha256,
     lastError: k.last_error,
+    cancelledAt: k.cancelled_at ?? null,
     operatorNote: k.operator_note,
     job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, lastError: job.last_error } : null,
     attempts: attempts.map((a: any) => ({ kind: a.kind, outcome: a.outcome, detail: a.detail, at: a.at })),
@@ -145,6 +154,9 @@ export async function operatorAction(db: Db, invoiceId: string, action: "retry_r
   return db.begin(async (tx) => {
     const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (!k) throw fail("not_found", "No KSeF submission", 404);
+    // The delete holds this row lock too, so a deleted invoice is seen here once its delete has committed.
+    const [inv] = await tx`select deleted_at from invoices where id = ${invoiceId}`;
+    if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
       throw fail("conflict", `Operator action not allowed in state ${k.state}`, 409);
     }

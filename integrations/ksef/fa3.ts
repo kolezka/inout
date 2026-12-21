@@ -76,6 +76,8 @@ export interface Fa3Input {
   currency: Fa3Currency;
   /** P_18 "odwrotne obciążenie": the buyer accounts for the tax. */
   reverseCharge?: boolean;
+  /** P_18A mechanizm podzielonej płatności. */
+  splitPayment?: boolean;
   lines: Fa3Line[];
   totals: Fa3RateTotal[];
   /** P_15 gross total, decimal string, 2 fraction digits. */
@@ -252,7 +254,7 @@ export function buildFa3Xml(inv: Fa3Input): string {
     (inv.saleDate ? `<P_6>${inv.saleDate}</P_6>` : "") +
     sums +
     `<P_15>${inv.grossTotal}</P_15>` +
-    `<Adnotacje><P_16>2</P_16><P_17>2</P_17><P_18>${inv.reverseCharge ? 1 : 2}</P_18><P_18A>2</P_18A>` +
+    `<Adnotacje><P_16>2</P_16><P_17>2</P_17><P_18>${inv.reverseCharge ? 1 : 2}</P_18><P_18A>${inv.splitPayment ? 1 : 2}</P_18A>` +
     `<Zwolnienie><P_19N>1</P_19N></Zwolnienie><NoweSrodkiTransportu><P_22N>1</P_22N></NoweSrodkiTransportu>` +
     `<P_23>2</P_23><PMarzy><P_PMarzyN>1</P_PMarzyN></PMarzy></Adnotacje>` +
     korXml +

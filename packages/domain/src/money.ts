@@ -124,3 +124,11 @@ export function mulToMinor(qty: Dec, price: Dec): bigint {
   const den = 10n ** BigInt(qty.scale + price.scale);
   return roundHalfAwayFromZero(num, den);
 }
+
+/** Minor units in a foreign currency times an NBP rate ("4.0176"), rounded half up to grosze. */
+export function toPlnMinor(minor: number, rate: string): number {
+  if (!Number.isSafeInteger(minor)) throw new MoneyError("invalid_amount", "Amount must be an integer number of minor units");
+  if (!/^\d{1,6}(\.\d{1,6})?$/.test(rate)) throw new MoneyError("invalid_decimal", `Invalid exchange rate: ${rate}`);
+  const r = parseDec(rate, 6);
+  return Number(roundHalfAwayFromZero(BigInt(minor) * r.units, 10n ** BigInt(r.scale)));
+}

@@ -42,7 +42,7 @@ export const ledger: ModuleSpec = {
       amountMinor: ref("AmountMinor"),
       currency: { type: "string" },
       occurredAt: ref("Instant"),
-      source: { type: "string", enum: ["manual", "shortcut", "invoice_payment"] },
+      source: { type: "string", enum: ["manual", "shortcut", "invoice_payment", "bank"] },
       categoryId: nullable(ref("Uuid")),
       categoryCode: nullable({ type: "string" }),
       scope: ref("Scope"),

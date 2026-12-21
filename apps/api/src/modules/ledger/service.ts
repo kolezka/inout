@@ -37,7 +37,7 @@ async function checkCategory(tx: Tx, categoryId: string | undefined, direction: 
 
 export async function insertTransaction(
   tx: Tx,
-  input: TransactionInput & { source: "manual" | "shortcut" | "invoice_payment"; deviceId?: string; cardAlias?: string; id?: string },
+  input: TransactionInput & { source: "manual" | "shortcut" | "invoice_payment" | "bank"; deviceId?: string; cardAlias?: string; id?: string },
 ) {
   await checkCategory(tx, input.categoryId, input.direction);
   const [row] = await tx`
@@ -208,9 +208,9 @@ export async function openReceivables(db: Db): Promise<Receivables> {
   const rows = await db`
     with due as (
       select i.id, i.currency,
-        i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0)
+        i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued' and c.deleted_at is null), 0)
           - coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as remaining
-      from invoices i where i.kind = 'vat' and i.status = 'issued')
+      from invoices i where i.kind = 'vat' and i.status = 'issued' and i.deleted_at is null)
     select currency, count(*)::int as n, coalesce(sum(remaining), 0)::bigint as total from due where remaining > 0
     group by currency order by currency <> 'PLN', currency`;
   const byCurrency: Receivables["byCurrency"] = rows.map((r: any) => ({ currency: r.currency as string, count: r.n as number, remainingMinor: Number(r.total) }));

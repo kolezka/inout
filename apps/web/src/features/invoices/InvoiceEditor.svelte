@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { get, post, put, del, money, errorText, ApiFailure } from "../../lib/api.ts";
+  import { get, post, put, del, money, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { parseTaxId } from "../../../../../packages/domain/src/parties.ts";
+  import { formFromInvoice } from "./editor-form.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
 
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
@@ -14,7 +15,10 @@
 
   let buyers = $state<any[]>([]);
   let seller = $state<any>(null);
-  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
+  const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"];
+  // Also shown when a line already has a rate, so it stays editable after the seller changes tax form.
+  const showLumpSum = $derived(seller?.incomeTaxForm === "lump_sum" || d.lines.some((l: any) => l.lumpSumRate));
+  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", documentTitle: "", transferTitle: "", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
   let version = $state(0);
   let preview = $state<any>(null);
   let error = $state("");
@@ -22,6 +26,8 @@
   let templates = $state<any[]>([]);
   let newBuyer = $state<{ name: string; taxId: string; countryCode: string; language: string; addressLine1: string } | null>(null);
   let isCorrection = $state(false);
+  // Editing an issued invoice that has not gone to KSeF yet: same form, it keeps its number.
+  let issuedNumber = $state<string | null>(null);
 
   // Live recognition of the tax id, before saving; the server parses it again.
   const TAX_ERRORS: Record<string, string> = {
@@ -42,9 +48,36 @@
   });
   const buyerLanguage = $derived(buyers.find((b) => b.id === d.buyerId)?.language ?? "pl");
   const rates = $derived(d.currency === "PLN" ? RATES : FOREIGN_RATES);
+  // Placeholders show what the document prints when a title is left empty.
+  const docLanguage = $derived(correctionOf?.language ?? (d.language || buyerLanguage));
+  const defaultTitle = $derived(docLanguage === "en" ? (isCorrection ? "Corrective invoice" : "Invoice") : isCorrection ? "Faktura korygująca" : "Faktura VAT");
+  const TITLE_MAX = 120;
   $effect(() => {
     // Switching to a foreign currency drops rates it cannot use.
     if (d.currency !== "PLN") for (const l of d.lines) if (!FOREIGN_RATES.includes(l.vatRate)) l.vatRate = "np I";
+  });
+
+  // The rate the issue step would freeze for these dates. Corrections repeat the original rate, so no preview.
+  let fxPreview = $state<{ rate: string; tableNo: string; date: string } | null>(null);
+  let fxPreviewFailed = $state(false);
+  $effect(() => {
+    const { currency, saleDate, issueDate } = d;
+    fxPreview = null;
+    fxPreviewFailed = false;
+    if (isCorrection || currency === "PLN" || !saleDate || !issueDate) return;
+    let stale = false;
+    const t = setTimeout(async () => {
+      try {
+        const r = await get(`/invoicing/fx-preview?currency=${encodeURIComponent(currency)}&saleDate=${saleDate}&issueDate=${issueDate}`);
+        if (!stale) fxPreview = r;
+      } catch {
+        if (!stale) fxPreviewFailed = true;
+      }
+    }, 400);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
   });
 
   onMount(async () => {
@@ -53,14 +86,20 @@
       buyers = b.buyers;
       templates = t.templates.filter((x: any) => !x.builtin);
       seller = s.seller;
+      // A new draft starts with the seller's default ryczałt rate; the editor then always sends the rate it shows.
+      if (!id && !correctionOf && seller?.incomeTaxForm === "lump_sum") d.lines = d.lines.map((l: any) => ({ ...l, lumpSumRate: seller.lumpSumRate ?? "" }));
       if (id) {
         const inv = await get(`/invoicing/invoices/${id}`);
         version = inv.version;
         isCorrection = inv.kind === "correction";
-        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", lines: inv.lines.map((l: any) => ({ ...l })), templateId: inv.templateId ?? "" };
+        if (inv.status === "issued") {
+          issuedNumber = inv.number;
+          if (!inv.editable) error = "Tej faktury nie można już edytować, bo trafiła do KSeF albo ma korektę. Wystaw korektę.";
+        }
+        d = formFromInvoice(inv);
       } else if (correctionOf) {
         isCorrection = true;
-        d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate })) };
+        d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? "" })) };
       }
     } catch (e) {
       error = errorText(e);
@@ -99,11 +138,15 @@
     e.preventDefault();
     busy = true;
     error = "";
-    // Corrections inherit currency and language; an empty language means the buyer's default.
-    const { currency, language, ...rest } = d;
-    const body = isCorrection ? rest : { ...rest, currency, ...(language ? { language } : {}) };
+    // Corrections inherit currency, language, split payment and sale kind; an empty language means the buyer's default.
+    const { currency, language, splitPayment, saleKind, ...rest } = d;
+    const body = isCorrection ? rest : { ...rest, currency, splitPayment, saleKind, ...(language ? { language } : {}) };
     try {
-      if (id) {
+      if (id && issuedNumber) {
+        if (!(await ask({ title: `Zapisać zmiany w fakturze ${issuedNumber}?`, body: "Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.", ok: "Zapisz zmiany" }))) return;
+        await put(`/invoicing/invoices/${id}/issued`, { ...body, version });
+        onDone(id);
+      } else if (id) {
         await put(`/invoicing/invoices/${id}`, { ...body, version });
         onDone(id);
       } else if (correctionOf) {
@@ -114,7 +157,10 @@
         onDone(r.id);
       }
     } catch (err) {
-      error = errorText(err);
+      error =
+        issuedNumber && err instanceof ApiFailure && (err.details as any)?.field === "issueDate"
+          ? `Data wystawienia musi zostać w okresie numeracji faktury ${issuedNumber}. Aby ją zmienić, wystaw korektę.`
+          : errorText(err);
     } finally {
       busy = false;
     }
@@ -133,13 +179,14 @@
 
 <form onsubmit={save}>
   <div class="ph">
-    <h1>{correctionOf ? `Korekta ${correctionOf.number}` : id ? "Edytuj szkic" : "Nowa faktura"}</h1>
+    <h1>{correctionOf ? `Korekta ${correctionOf.number}` : issuedNumber ? `Edytuj fakturę ${issuedNumber}` : id ? "Edytuj szkic" : "Nowa faktura"}</h1>
     <button type="button" class="btn secondary" onclick={() => onDone(correctionOf ? correctionOf.id : id)} data-testid="cancel-invoice">Anuluj</button>
-    <button type="submit" class="btn" disabled={busy} data-testid="save-invoice">Zapisz szkic</button>
+    <button type="submit" class="btn" disabled={busy} data-testid="save-invoice">{issuedNumber ? "Zapisz zmiany" : "Zapisz szkic"}</button>
   </div>
   <div class="wrap">
     {#if !seller}<p class="notice" style="margin-top:12px">Uzupełnij dane sprzedawcy w Ustawieniach, zanim wystawisz fakturę.</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if issuedNumber}<p class="notice" style="margin-top:12px" data-testid="issued-edit-note">Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.</p>{/if}
     <section>
       <div class="group-h">Nabywca</div>
       <div class="group">
@@ -187,7 +234,10 @@
             </select>
           </div>
         </div>
-        {#if d.currency !== "PLN"}<p class="group-f">Faktura w {d.currency} może mieć tylko stawki np I (usługa poza UE) lub np II (nabywca z UE, odwrotne obciążenie). Kurs NBP zostanie pobrany przy wystawieniu.</p>{/if}
+        {#if d.currency !== "PLN"}<p class="group-f">Faktura w {d.currency} może mieć tylko stawki np I (usługa poza UE) lub np II (nabywca z UE, odwrotne obciążenie). Kurs NBP zostanie zamrożony przy wystawieniu.</p>
+          {#if fxPreview}<p class="group-f" data-testid="fx-preview">Kurs NBP {d.currency}: {fxRateText(fxPreview.rate)} PLN (tabela {fxPreview.tableNo}, z {plDate(fxPreview.date)})</p>
+          {:else if fxPreviewFailed}<p class="group-f" data-testid="fx-preview-failed">Nie udało się teraz pobrać kursu NBP. Spróbujemy ponownie przy wystawieniu.</p>{/if}
+        {/if}
       </section>
     {/if}
     <section>
@@ -206,6 +256,26 @@
           </div>
         {/if}
       </div>
+    </section>
+    {#if !isCorrection}
+      <section>
+        <div class="group-h">Inne</div>
+        <div class="group">
+          <div class="row"><label for="mpp">Mechanizm podzielonej płatności</label><input id="mpp" type="checkbox" bind:checked={d.splitPayment} data-testid="invoice-split-payment" /></div>
+          <div class="row">
+            <label for="sk">Rodzaj sprzedaży</label>
+            <select id="sk" bind:value={d.saleKind} data-testid="invoice-sale-kind"><option value="service">Usługa</option><option value="goods">Towar</option></select>
+          </div>
+        </div>
+      </section>
+    {/if}
+    <section>
+      <div class="group-h">Tytuły</div>
+      <div class="group">
+        <div class="row"><label for="dt">Tytuł dokumentu</label><input id="dt" maxlength={TITLE_MAX} placeholder={defaultTitle} bind:value={d.documentTitle} data-testid="invoice-document-title" /></div>
+        <div class="row"><label for="tt">Tytuł przelewu</label><input id="tt" maxlength={TITLE_MAX} placeholder={issuedNumber ?? "numer faktury"} bind:value={d.transferTitle} data-testid="invoice-transfer-title" /></div>
+      </div>
+      <p class="group-f">Puste pola: domyślny tytuł i numer faktury. Tytuł przelewu jest drukowany przy płatności przelewem na konto sprzedawcy, w szablonach, które go pokazują. Do KSeF trafiają bez zmian dane faktury, nie te tytuły.</p>
     </section>
     {#if correctionOf || d.correctionReason}
       <section>
@@ -226,11 +296,17 @@
             <label for="v{i}">VAT</label>
             <select id="v{i}" bind:value={l.vatRate} data-testid="line-rate">{#each rates as r}<option value={r}>{rateLabel(r)}</option>{/each}</select>
           </div>
+          {#if showLumpSum}
+            <div class="row">
+              <label for="lr{i}">Ryczałt</label>
+              <select id="lr{i}" bind:value={l.lumpSumRate} data-testid="line-lump-sum-rate"><option value="">Brak</option>{#each LUMP_SUM_RATES as r}<option value={r}>{r.replace(".", ",")}%</option>{/each}</select>
+            </div>
+          {/if}
           {#if d.lines.length > 1}<button type="button" class="row textbtn" style="color:var(--bad)" onclick={() => d.lines.splice(i, 1)}>Usuń pozycję</button>{/if}
         </div>
       </section>
     {/each}
-    <button type="button" class="btn secondary block dashed" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: d.currency === "PLN" ? "23" : "np I" })}>Dodaj pozycję</button>
+    <button type="button" class="btn secondary block dashed" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: d.currency === "PLN" ? "23" : "np I", ...(seller?.incomeTaxForm === "lump_sum" ? { lumpSumRate: seller.lumpSumRate ?? "" } : {}) })}>Dodaj pozycję</button>
     <section>
       <div class="group-h">Podsumowanie (liczone przez serwer)</div>
       <div class="group" data-testid="preview">
@@ -243,6 +319,6 @@
         {/if}
       </div>
     </section>
-    {#if id}<button type="button" class="btn danger block" style="margin-top:24px" onclick={remove}>Usuń szkic</button>{/if}
+    {#if id && !issuedNumber}<button type="button" class="btn danger block" style="margin-top:24px" onclick={remove}>Usuń szkic</button>{/if}
   </div>
 </form>

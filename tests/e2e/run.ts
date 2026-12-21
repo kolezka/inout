@@ -12,6 +12,7 @@ import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
+import type { EnableBankingApi } from "../../apps/api/src/modules/bank/enable-banking.ts";
 import type { ChatRequest, ExtractRequest, InsightsProvider, RawExtraction } from "../../integrations/ai/provider.ts";
 
 setQuiet(true);
@@ -168,7 +169,28 @@ const fakeAi: InsightsProvider = {
 };
 const extractSeen: ExtractRequest[] = [];
 const IMPORTED_BUYER_NIP = generateSyntheticNip();
-const app = createApp({ db, pdf, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
+// Stands in for Enable Banking: the consent URL is our own /bank/callback, as if the bank had sent the browser back.
+const bankApi: EnableBankingApi = {
+  async aspsps(country) {
+    return [{ name: "Mock Bank e2e", country, psu_types: ["personal", "business"], maximum_consent_validity: 90 * 86400 }];
+  },
+  async startAuth(b) {
+    return { url: `${b.redirect_url}?code=e2e-code&state=${encodeURIComponent(b.state)}` };
+  },
+  async createSession() {
+    return {
+      session_id: "e2e-session",
+      accounts: [{ uid: "e2e-uid", identification_hash: "e2e-hash", name: "Konto e2e", currency: "PLN" }],
+      aspsp: { name: "Mock Bank e2e", country: "PL" },
+      access: { valid_until: new Date(Date.now() + 90 * 86400_000).toISOString() },
+    };
+  },
+  async transactions(_uid, q) {
+    const t = { entry_reference: "e2e-sync-1", transaction_amount: { currency: "PLN", amount: "21.37" }, credit_debit_indicator: "DBIT" as const, status: "BOOK", booking_date: q.dateTo, creditor: { name: "Sklep sync e2e" } };
+    return { transactions: [t], continuation_key: null };
+  },
+};
+const app = createApp({ db, pdf, bankApi, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
 const page = browser.page;
@@ -485,6 +507,58 @@ try {
     await page.waitFor(`${rows} === ${all} && !document.querySelector('.tagx')`);
   });
 
+  await step("desktop: delete a draft, hide an issued invoice with its title, find it under Usunięte and restore it", async () => {
+    await page.click(".sidebar button", "Faktury");
+    await page.click("[data-testid=new-invoice]");
+    await page.waitFor("[...(document.querySelector('[data-testid=buyer]')?.options ?? [])].some((o) => o.textContent.includes('Nabywca E2E'))");
+    await page.eval("(() => { const s = document.querySelector('[data-testid=buyer]'); s.value = [...s.options].find((o) => o.textContent.includes('Nabywca E2E')).value; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+    await page.waitFor("document.querySelector('[data-testid=invoice-document-title]')?.placeholder === 'Faktura VAT'");
+    await page.fill("[data-testid=invoice-document-title]", "Rachunek E2E");
+    await page.fill("[data-testid=line-name]", "Usługa do usunięcia");
+    await page.fill("[data-testid=line-price]", "10.00");
+    await page.click("[data-testid=save-invoice]");
+    await page.waitFor("!!document.querySelector('[data-testid=delete-invoice]') && !!document.querySelector('[data-testid=issue]')");
+    const draftHash = await page.eval<string>("location.hash");
+
+    // A draft: the dialog says it is final, and it is gone afterwards.
+    await page.click("[data-testid=delete-invoice]");
+    await page.waitFor("document.body.textContent.includes('Usunąć szkic?') && document.body.textContent.includes('Tego nie można cofnąć.')");
+    await page.click("[data-testid=confirm-ok]");
+    await page.waitFor("location.hash === '#invoices'");
+    const gone = await page.eval<number>(`fetch('/api/v1/invoicing/invoices/${draftHash.split('/')[1]}').then(r => r.status)`);
+    if (gone !== 404) throw new Error(`deleted draft still answers ${gone}`);
+
+    // An issued, unsent invoice with a custom title: the dialog warns about the numbering gap.
+    await page.click("[data-testid=new-invoice]");
+    await page.waitFor("[...(document.querySelector('[data-testid=buyer]')?.options ?? [])].some((o) => o.textContent.includes('Nabywca E2E'))");
+    await page.eval("(() => { const s = document.querySelector('[data-testid=buyer]'); s.value = [...s.options].find((o) => o.textContent.includes('Nabywca E2E')).value; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+    await page.fill("[data-testid=invoice-document-title]", "Rachunek E2E");
+    await page.fill("[data-testid=line-name]", "Usługa ukryta");
+    await page.fill("[data-testid=line-price]", "10.00");
+    await page.click("[data-testid=save-invoice]");
+    await page.click("[data-testid=issue]");
+    await page.waitFor("/^TEST-FV\\//.test(document.querySelector('[data-testid=invoice-number]')?.textContent ?? '')");
+    const number = (await page.eval<string>("document.querySelector('[data-testid=invoice-number]').textContent")).trim();
+    const id = (await page.eval<string>("location.hash")).split("/")[1];
+    const doc = await page.eval<string>(`fetch('/api/v1/invoicing/invoices/${id}/document').then(r => r.text())`);
+    if (!doc.includes(`<title>Rachunek E2E ${number}</title>`)) throw new Error("custom document title missing from the issued document");
+    await page.click("[data-testid=delete-invoice]");
+    await page.waitFor(`document.body.textContent.includes('Numer ${number} zostanie luką w numeracji')`);
+    await page.click("[data-testid=confirm-ok]");
+    await page.waitFor("document.querySelector('[data-testid=deleted-banner]')?.textContent.includes('Faktura usunięta') && !!document.querySelector('[data-testid=restore]') && !document.querySelector('[data-testid=delete-invoice]') && !document.querySelector('[data-testid=pay-new]')");
+    await layoutCheck(page, 1280);
+
+    await page.click(".sidebar button", "Faktury");
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-list]')");
+    if (await page.eval<boolean>(`document.querySelector('[data-testid=invoice-list]').textContent.includes('${number}')`)) throw new Error("deleted invoice still in the default list");
+    await page.click(".chip", "Usunięte");
+    await page.waitFor(`location.hash === '#invoices?f=deleted' && document.querySelector('[data-testid=deleted-row]')?.textContent.includes('${number}')`);
+    await page.click("[data-testid=restore-row]");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Brak usuniętych faktur.')");
+    await page.click(".chip", "Wszystkie");
+    await page.waitFor(`document.querySelector('[data-testid=invoice-list]')?.textContent.includes('${number}')`);
+  });
+
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
     await page.click(".sidebar button", "Pulpit");
@@ -676,6 +750,62 @@ try {
     await page.waitFor("[...document.querySelectorAll('[data-testid=invoice-list] .row')].some((r) => r.textContent.includes('ZEW/1/2026') && r.textContent.includes('Wczytana'))");
   });
 
+  await step("bank import: upload a synthetic Revolut CSV, accept a match, create an entry, mark a transfer", async () => {
+    // One manual entry the card payment should match: same direction and PLN amount, within 3 days.
+    const made = await page.eval(`fetch('/api/v1/transactions', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ direction: 'expense', amountMinor: 3713, currency: 'PLN', occurredAt: '2026-11-19T12:00:00.000Z', description: 'Sklep e2e ręcznie' }) }).then((r) => r.status)`);
+    if (made !== 201) throw new Error(`manual entry not created: ${made}`);
+    const csv = [
+      "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance",
+      "CARD_PAYMENT,Current,2026-11-20 10:00:00,2026-11-20 10:00:05,Sklep e2e karta,-37.13,0.00,PLN,COMPLETED,962.87",
+      "CARD_PAYMENT,Current,2026-11-21 10:00:00,2026-11-21 10:00:05,Kawiarnia e2e,-12.00,0.00,PLN,COMPLETED,950.87",
+      "TRANSFER,Current,2026-11-22 10:00:00,2026-11-22 10:00:05,Na konto firmowe e2e,-500.00,0.00,PLN,COMPLETED,450.87",
+    ].join("\n");
+    await page.goto(`${ORIGIN}/#entries`);
+    await page.click("[data-testid=bank-import]");
+    await page.waitFor("location.hash === '#entries/import' && !!document.querySelector('[data-testid=bank-new-name]')");
+    await page.fill("[data-testid=bank-new-name]", "Revolut e2e");
+    await page.click("[data-testid=bank-new-create]");
+    await page.waitFor("document.querySelector('[data-testid=bank-account]')?.selectedOptions[0]?.textContent.includes('Revolut e2e')");
+    await page.waitFor(`(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([${JSON.stringify(csv)}], "revolut-e2e.csv", { type: "text/csv" }));
+      document.querySelector("[data-testid=bank-drop]").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await page.waitFor("document.querySelector('[data-testid=bank-preview-summary]')?.textContent.includes('Nowe: 3')");
+    if (!(await page.text("[data-testid=bank-preview-summary]")).includes("Możliwe duplikaty istniejących wpisów: 1")) throw new Error("likely duplicate not flagged");
+    await page.screenshot(join(ART, "desktop-bank-preview.png"));
+    await page.click("[data-testid=bank-confirm]");
+    await page.waitFor("document.querySelector('[data-testid=bank-result]')?.textContent.includes('Zaimportowano 3')");
+    await page.click("[data-testid=bank-go-review]");
+    await page.waitFor("location.hash === '#entries/bank' && document.querySelectorAll('[data-testid=bank-row]').length === 3");
+    const row = (title: string) => `[data-testid=bank-row][data-title='${title}']`;
+    if (!(await page.text(`${row("Sklep e2e karta")} [data-testid=bank-proposal]`)).includes("Sklep e2e ręcznie")) throw new Error("match not proposed");
+    await page.screenshot(join(ART, "desktop-bank-review.png"));
+    await page.click(`${row("Sklep e2e karta")} [data-testid=bank-accept]`);
+    await page.waitFor("document.querySelectorAll('[data-testid=bank-row]').length === 2");
+    await page.click(`${row("Kawiarnia e2e")} [data-testid=bank-create]`);
+    await page.waitFor("document.querySelectorAll('[data-testid=bank-row]').length === 1");
+    await page.click(`${row("Na konto firmowe e2e")} [data-testid=bank-transfer-manual]`);
+    await page.waitFor("!!document.querySelector('[data-testid=bank-empty]')");
+    // The match links the existing entry, the create adds one bank entry, the transfer adds nothing.
+    const bank = await page.eval(`fetch('/api/v1/transactions?month=2026-11').then((r) => r.json()).then((b) => b.transactions.filter((t) => t.source === 'bank').map((t) => t.amountMinor + ':' + t.direction))`);
+    if (JSON.stringify(bank) !== JSON.stringify(["1200:expense"])) throw new Error(`bank entries: ${JSON.stringify(bank)}`);
+    const states = (await db`select b.title, b.status, t.description from bank_transactions b left join transactions t on t.id = b.transaction_id where b.title like '%e2e%' order by b.booked_on`).map((r: any) => `${r.title}:${r.status}:${r.description ?? ""}`);
+    if (JSON.stringify(states) !== JSON.stringify(["Sklep e2e karta:matched:Sklep e2e ręcznie", "Kawiarnia e2e:created:Kawiarnia e2e", "Na konto firmowe e2e:transfer:"])) throw new Error(`bank rows: ${JSON.stringify(states)}`);
+    await page.goto(`${ORIGIN}/#home`);
+    await page.waitFor("!!document.querySelector('[data-testid=todo]')");
+    if (await page.eval("!!document.querySelector('[data-testid=bank-review]')")) throw new Error("Pulpit card shown with an empty queue");
+    // One row left waiting so the visual pass sees the Pulpit card and a review row at both widths.
+    const extra = "Type,Product,Started Date,Completed Date,Description,Amount,Fee,Currency,State,Balance\\nCARD_PAYMENT,Current,2026-11-23 10:00:00,2026-11-23 10:00:05,Długa nazwa sprzedawcy e2e do sprawdzenia zawijania,-8.50,0.00,PLN,COMPLETED,442.37";
+    const accountId = (await db`select id from bank_accounts where name = 'Revolut e2e'`)[0].id;
+    const up = await page.eval(`fetch('/api/v1/bank/accounts/${accountId}/imports', { method: 'POST', headers: { 'content-type': 'text/csv' }, body: "${extra}" }).then((r) => r.status)`);
+    if (up !== 201) throw new Error(`second import: ${up}`);
+    await page.reload();
+    await page.waitFor("document.querySelector('[data-testid=bank-review-count]')?.textContent === '1'");
+  });
+
   await step("settings: AI connection test, turn AI off and back on, system values save and reset", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.waitFor("document.querySelector('[data-testid=ai-status]')?.textContent.trim() === 'Włączone'");
@@ -732,6 +862,28 @@ try {
     await page.viewport(1280, 860, false);
   });
 
+  await step("bank sync: connect through the consent redirect, sync, and the row waits for review", async () => {
+    await page.goto(`${ORIGIN}/#entries/import`);
+    await page.waitFor("document.querySelector('[data-testid=bank-connect-aspsp]')?.value === 'Mock Bank e2e'");
+    await page.click("[data-testid=bank-connect-start]");
+    await page.waitFor("location.pathname === '/' && location.hash === '#entries/import' && !!document.querySelector('[data-testid=bank-connect-note]')?.textContent.includes('Połączono Mock Bank e2e: konta 1')");
+    await page.waitFor("document.querySelector('[data-testid=bank-connection-status]')?.textContent.trim() === 'Aktywne'");
+    await page.click("[data-testid=bank-sync]");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-connect-note]')?.textContent.includes('nowe transakcje 1')");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-connection]')?.textContent.includes('Ostatnia synchronizacja') && !document.querySelector('[data-testid=bank-connection]').textContent.includes('jeszcze nie')");
+    const rows = await db`select b.external_id, b.status, b.amount_minor from bank_transactions b join bank_accounts a on a.id = b.bank_account_id where a.connection_id is not null`;
+    const got = JSON.stringify(rows.map((r: any) => [r.external_id, r.status, Number(r.amount_minor)]));
+    if (got !== '[["e2e-sync-1","new",-2137]]') throw new Error(`synced rows: ${got}`);
+    // Leaving and reopening the screen must not replay the already used callback.
+    await page.eval("(location.hash = '#entries', 1)");
+    await page.waitFor("!!document.querySelector('[data-testid=bank-import]')");
+    await page.eval("(location.hash = '#entries/import', 1)");
+    await page.waitFor("document.querySelector('[data-testid=bank-connection-status]')?.textContent.trim() === 'Aktywne'");
+    await Bun.sleep(300);
+    const err = await page.eval<string | null>("document.querySelector('[data-testid=bank-connect-error]')?.textContent ?? null");
+    if (err !== null) throw new Error(`callback replayed on reopen: ${err}`);
+  });
+
   await step("visual pass: every screen at 390 and 1280, light and dark, readable and unclipped", async () => {
     const screens: [string, string][] = [["Pulpit", "home"], ["Wpisy", "entries"], ["Faktury", "invoices"], ["Analiza", "insights"], ["Ustawienia", "settings"]];
     for (const dark of [false, true]) {
@@ -776,6 +928,15 @@ try {
         await layoutCheck(page, w);
         await visualCheck(page, `assistant ${tag}`);
         await page.screenshot(join(ART, `visual-assistant-${tag}.png`));
+        // Bank import and the full review list (one row waits since the bank step).
+        for (const [hash, ready] of [["entries/import", "[data-testid=bank-drop]"], ["entries/bank", "[data-testid=bank-row] [data-testid=bank-create]"]] as const) {
+          await page.eval(`location.hash = '${hash}', true`);
+          await page.waitFor(`!!document.querySelector('${ready}')`);
+          await Bun.sleep(150);
+          await layoutCheck(page, w);
+          await visualCheck(page, `${hash} ${tag}`);
+          await page.screenshot(join(ART, `visual-${hash.replace("/", "-")}-${tag}.png`));
+        }
         // Sub-screens: entry sheet, invoice detail, invoice editor, categories.
         await nav("Pulpit");
         await page.click("[data-testid=add]");

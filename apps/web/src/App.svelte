@@ -8,6 +8,8 @@
   import Login from "./Login.svelte";
   import Home from "./features/home/Home.svelte";
   import Entries from "./features/ledger/Entries.svelte";
+  import BankImport from "./features/bank/BankImport.svelte";
+  import BankReview from "./features/bank/BankReview.svelte";
   import Invoices from "./features/invoices/Invoices.svelte";
   import Insights from "./features/insights/Insights.svelte";
   import Settings from "./features/shortcuts/Settings.svelte";
@@ -22,10 +24,19 @@
   ];
 
   let state = $state<"loading" | "anon" | "in">("loading");
+  // The bank sends the browser to /bank/callback after consent; the query goes to the bank import screen.
+  // Read once: the state is single-use, so reopening the import screen must not post it again.
+  let bankCallback: string | null = location.pathname === "/bank/callback" ? location.search : null;
+  if (bankCallback !== null) history.replaceState(null, "", "/#entries/import");
+  const takeBankCallback = () => {
+    const q = bankCallback;
+    bankCallback = null;
+    return q;
+  };
   let route = $state(parseHash(location.hash));
   const RANGED: Tab[] = ["home", "entries", "invoices", "insights"];
   // The invoice list uses the range; an open invoice, the editor and a correction do not.
-  const ranged = $derived(RANGED.includes(route.tab) && !(route.tab === "invoices" && route.parts.length && route.parts.join("/") !== "received"));
+  const ranged = $derived(RANGED.includes(route.tab) && !(route.tab === "invoices" && route.parts.length && route.parts.join("/") !== "received") && !(route.tab === "entries" && route.parts.length));
   // One date range for Pulpit, Wpisy, Faktury and Analiza; one scope for Pulpit and Wpisy.
   let range = $state<Period>(thisMonth());
   let scope = $state<"" | "personal" | "business">("");
@@ -80,6 +91,8 @@
       </header>
       <main>
         {#if route.tab === "home"}<Home {range} bind:scope {go} />
+        {:else if route.tab === "entries" && route.parts[0] === "import"}<BankImport {go} {takeBankCallback} />
+        {:else if route.tab === "entries" && route.parts[0] === "bank"}<div class="ph"><h1>Z banku</h1><button class="textbtn" onclick={() => go("entries")}>‹ Wpisy</button></div><div class="wrap"><BankReview {go} /></div>
         {:else if route.tab === "entries"}<Entries {range} bind:scope {go} filter={route.query.f ?? ""} />
         {:else if route.tab === "invoices"}<Invoices {range} parts={route.parts} filter={route.query.f ?? ""} {go} />
         {:else if route.tab === "insights"}<Insights {range} />

@@ -54,13 +54,13 @@ export const TEST_FX: FxLookup = async (_currency, beforeDate) => ({ rate: "3.98
 
 export async function setup(
   overrides: Partial<AppConfig> = {},
-  extra: { pdf?: PdfRenderer; fx?: FxLookup; aiFactory?: Deps["aiFactory"]; pdfText?: Deps["pdfText"] } = {},
+  extra: { pdf?: PdfRenderer; fx?: FxLookup; aiFactory?: Deps["aiFactory"]; pdfText?: Deps["pdfText"]; bankApi?: Deps["bankApi"] } = {},
 ): Promise<TestCtx> {
   const { db, url, drop } = await freshDb();
   await migrate(db);
   await db`insert into owner (id, username, password_hash) values (1, ${OWNER.username}, ${await hashPassword(OWNER.password)})`;
   const config: AppConfig = { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: null, ...overrides };
-  const app = createApp({ db, config, pdf: extra.pdf, fx: extra.fx ?? TEST_FX, aiFactory: extra.aiFactory, pdfText: extra.pdfText });
+  const app = createApp({ db, config, pdf: extra.pdf, fx: extra.fx ?? TEST_FX, aiFactory: extra.aiFactory, pdfText: extra.pdfText, bankApi: extra.bankApi });
   return { db, url, app, config, close: drop };
 }
 

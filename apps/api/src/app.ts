@@ -9,13 +9,15 @@ import { readdirSync } from "node:fs";
 import { ApiError } from "../../../packages/contracts/src/index.ts";
 import { authRoutes } from "./modules/auth/routes.ts";
 import { ledgerRoutes } from "./modules/ledger/routes.ts";
+import { bankRoutes } from "./modules/bank/routes.ts";
 import { deviceRoutes, shortcutIngestRoutes } from "./modules/shortcuts/routes.ts";
 import { invoiceRoutes } from "./modules/invoices/routes.ts";
 import { insightsRoutes } from "./modules/insights/routes.ts";
 import { settingsRoutes } from "./modules/settings/routes.ts";
 import { assistantRoutes } from "./modules/assistant/routes.ts";
-import { issuedUploadRoutes, receivedRoutes, UPLOAD_PATHS } from "./modules/received/routes.ts";
-import { MAX_FILE } from "./modules/received/service.ts";
+import { issuedUploadRoutes, receivedRoutes } from "./modules/received/routes.ts";
+import { isUploadPath, MAX_FILE } from "./uploads.ts";
+import { publicInvoiceRoutes } from "./modules/invoices/public.ts";
 import type { Context } from "hono";
 import { log } from "./log.ts";
 import { docsRoutes } from "./openapi/routes.ts";
@@ -38,11 +40,11 @@ export function createApp(deps: Deps) {
   });
 
   // Enforced on the stream too, so a chunked body without Content-Length cannot bypass it.
-  // Invoice uploads are the only routes that take a file, so only they get the larger limit.
+  // Invoice uploads, attachments and bank imports are the only routes that take a file, so only they get the larger limit.
   const tooLarge = (c: Context) => c.json({ error: { code: "validation_failed", message: "Body too large" } }, 413);
   const smallBody = bodyLimit({ maxSize: MAX_BODY, onError: tooLarge });
   const fileBody = bodyLimit({ maxSize: MAX_FILE + 64 * 1024, onError: tooLarge });
-  app.use("*", (c, next) => (c.req.method === "POST" && UPLOAD_PATHS.includes(c.req.path) ? fileBody : smallBody)(c, next));
+  app.use("*", (c, next) => (isUploadPath(c.req.method, c.req.path) ? fileBody : smallBody)(c, next));
 
   app.use(
     "*",
@@ -90,6 +92,8 @@ export function createApp(deps: Deps) {
   api.route("/auth", authRoutes());
   api.route("/shortcuts", shortcutIngestRoutes());
   api.route("/devices", deviceRoutes());
+  // No session: mounted before the routers whose "*" middleware requires one (ledger sits at "/").
+  api.route("/public", publicInvoiceRoutes());
   api.route("/invoicing/received", receivedRoutes());
   api.route("/invoicing/issued-uploads", issuedUploadRoutes());
   api.route("/invoicing", invoiceRoutes());
@@ -98,6 +102,7 @@ export function createApp(deps: Deps) {
   api.route("/settings", settingsRoutes());
   api.route("/agents", agentRoutes());
   api.route("/mcp", mcpRoutes());
+  api.route("/bank", bankRoutes());
   api.route("/", ledgerRoutes());
   app.route("/api/v1", api);
   app.route("/api", docsRoutes());
