@@ -235,7 +235,7 @@
         </div>
         {#if s.server.ksefEnvironment !== "prod"}
           <div class="sf full">
-            <label style="flex-direction:row;align-items:center;gap:8px;display:flex"><input type="checkbox" role="switch" style="width:auto;min-height:0" bind:checked={testMarking} data-testid="sys-test-marking" /> Oznaczaj faktury jako testowe</label>
+            <label style="flex-direction:row;align-items:center;gap:8px;display:flex"><input type="checkbox" role="switch" style="width:auto" bind:checked={testMarking} data-testid="sys-test-marking" /> Oznaczaj faktury jako testowe</label>
             <span class="footnote sec">Wyłączenie usuwa baner środowiska testowego z nowo wystawianych faktur i podglądów (baner „PODGLĄD SZKICU” zostaje). Wystawione faktury się nie zmieniają. Faktury nadal trafiają do KSeF {s.server.ksefEnvironment === "demo" ? "demo" : "testowego"}; numerację ustawisz w sekcji Numeracja faktur.</span>
           </div>
         {/if}
