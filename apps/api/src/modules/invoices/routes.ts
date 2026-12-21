@@ -6,7 +6,7 @@ import { computeLines, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATE
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
-import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, duplicateInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -16,6 +16,7 @@ import { addAttachment, readAttachment, removeAttachment } from "./attachments.t
 import { disableShare, enableShare } from "./share.ts";
 import { contentDisposition, rawFile } from "../../uploads.ts";
 import { storePreview, takePreview } from "./preview-store.ts";
+import { numberingView, parseNumberingInput, SERIES_KINDS, updateNumbering, type SeriesKind } from "./numbering.ts";
 
 // Owner-written HTML: inline styles, data: images and fonts, no scripts, framed only by this app.
 const DOCUMENT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'";
@@ -163,6 +164,20 @@ export function invoiceRoutes() {
     return c.json({ ok: true });
   });
 
+  // Number templates and counters of the current KSeF environment; issued numbers never change.
+  r.get("/numbering", async (c) => {
+    const deps = c.get("deps");
+    return c.json(await numberingView(deps.db, deps.config.ksefEnvironment, isoDate(new Date())));
+  });
+
+  r.put("/numbering/:kind", async (c) => {
+    const deps = c.get("deps");
+    const kind = c.req.param("kind") as SeriesKind;
+    if (!SERIES_KINDS.includes(kind)) throw fail("validation_failed", "kind must be vat or correction", 400, { field: "kind" });
+    const input = parseNumberingInput(obj(await c.req.json().catch(() => null)));
+    return c.json(await updateNumbering(deps.db, deps.config.ksefEnvironment, kind, input, isoDate(new Date())));
+  });
+
   r.get("/buyers", async (c) => {
     const rows = await c.get("deps").db`select * from buyers where archived_at is null order by name`;
     return c.json({ buyers: rows.map(buyerApi) });
@@ -211,6 +226,19 @@ export function invoiceRoutes() {
     const d = parseDraft(o, k.kind);
     d.buyerId = uuid(d.buyerId, "buyerId");
     await updateDraft(deps.db, id, ver(o), d);
+    return c.json(await invoiceDetail(deps.db, id));
+  });
+
+  // Same body as the draft save. Only for an issued invoice not yet sent to KSeF; it keeps its number.
+  r.put("/invoices/:id/issued", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    const o = obj(await c.req.json().catch(() => null));
+    const [k] = await deps.db`select kind from invoices where id = ${id}`;
+    if (!k) throw fail("not_found", "Invoice not found", 404);
+    const d = parseDraft(o, k.kind);
+    d.buyerId = uuid(d.buyerId, "buyerId");
+    await editIssuedInvoice(deps.db, id, ver(o), d, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id));
   });
 

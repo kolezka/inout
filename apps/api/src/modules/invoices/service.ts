@@ -18,6 +18,7 @@ import {
   type InvoiceTotals,
   type LineInput,
   type RateTotal,
+  type SeriesFormat,
   type VatRate,
 } from "../../../../../packages/domain/src/invoices.ts";
 import { minorToDecimalString, toPlnMinor } from "../../../../../packages/domain/src/money.ts";
@@ -28,10 +29,11 @@ import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.t
 import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
+import { submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
-function rule<T>(f: () => T): T {
+export function rule<T>(f: () => T): T {
   try {
     return f();
   } catch (e) {
@@ -135,16 +137,23 @@ async function writeLines(tx: Db, invoiceId: string, lines: ComputedLine[]) {
   }
 }
 
-async function seriesFor(tx: Db, kind: "vat" | "correction", env: Env3) {
-  const [s] = await tx`select id, prefix, reset from numbering_series where kind = ${kind} and environment = ${env} order by code limit 1`;
+export const NUMBERING_LOCK = 74_626_002;
+
+/** Serializes number allocation and numbering changes of one environment until the transaction ends. */
+export async function lockNumbering(tx: Db, env: string) {
+  await tx`select pg_advisory_xact_lock(${NUMBERING_LOCK}, hashtext(${env}))`;
+}
+
+export async function seriesFor(tx: Db, kind: "vat" | "correction", env: Env3) {
+  const [s] = await tx`select id, code, kind, format, reset from numbering_series where kind = ${kind} and environment = ${env} order by code limit 1`;
   if (!s) throw fail("validation_failed", `No numbering series for ${kind} in ${env}`, 400);
   return s;
 }
 
-/** Totals the correction starts from: the latest issued state of the original. */
-async function currentStateOf(tx: Db, originalId: string): Promise<InvoiceTotals> {
+/** Totals the correction starts from: the latest issued state of the original, leaving out the correction itself. */
+async function currentStateOf(tx: Db, originalId: string, exceptId: string | null = null): Promise<InvoiceTotals> {
   const [lastCorr] = await tx`
-    select totals_snapshot from invoices where corrected_invoice_id = ${originalId} and status = 'issued'
+    select totals_snapshot from invoices where corrected_invoice_id = ${originalId} and status = 'issued' and id is distinct from ${exceptId}
     order by issued_at desc limit 1`;
   if (lastCorr) return lastCorr.totals_snapshot.after as InvoiceTotals;
   const [orig] = await tx`select totals_snapshot from invoices where id = ${originalId}`;
@@ -211,31 +220,42 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: Create
   });
 }
 
+/** Field rules shared by a draft save and the edit of an issued invoice. */
+async function draftChange(tx: Db, inv: any, d: DraftInput) {
+  const [b] = await tx`select id, kind, language from buyers where id = ${d.buyerId} and archived_at is null`;
+  if (!b) throw fail("validation_failed", "Unknown buyer", 400, { field: "buyerId" });
+  const isKor = inv.kind === "correction";
+  if (isKor && ((d.currency && d.currency !== inv.currency) || (d.language && d.language !== inv.language)))
+    throw fail("invoice_type_unsupported", "A correction keeps the currency and language of the original invoice", 422);
+  if (isKor && ((d.splitPayment !== undefined && d.splitPayment !== inv.split_payment) || (d.saleKind && d.saleKind !== inv.sale_kind)))
+    throw fail("invoice_type_unsupported", "A correction keeps the split payment and sale kind of the original invoice", 422);
+  const splitPayment = isKor ? inv.split_payment : (d.splitPayment ?? inv.split_payment);
+  const saleKind = isKor ? inv.sale_kind : (d.saleKind ?? inv.sale_kind);
+  const currency = isKor ? inv.currency : (d.currency ?? inv.currency);
+  // Changing the buyer without naming a language follows the new buyer's default.
+  const language = isKor ? inv.language : (d.language ?? (d.buyerId !== inv.buyer_id ? b.language : inv.language));
+  const totals = rule(() => computeLines(d.lines));
+  draftRules(totals, currency, b.kind);
+  return { splitPayment, saleKind, currency, language, totals, templateId: await templateRef(tx, d.templateId) };
+}
+
+async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput, ch: Awaited<ReturnType<typeof draftChange>>) {
+  await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${ch.currency}, language = ${ch.language}, split_payment = ${ch.splitPayment}, sale_kind = ${ch.saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
+    place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
+    correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId}, updated_at = now()
+    where id = ${id}`;
+  await writeLines(tx, id, ch.totals.lines);
+}
+
 export async function updateDraft(db: Db, id: string, version: number, d: DraftInput) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select status, version, kind, currency, language, buyer_id, split_payment, sale_kind from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status !== "draft") throw fail("invoice_frozen", "Issued invoices cannot be changed; create a correction", 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
-    const [b] = await tx`select id, kind, language from buyers where id = ${d.buyerId} and archived_at is null`;
-    if (!b) throw fail("validation_failed", "Unknown buyer", 400, { field: "buyerId" });
-    const isKor = inv.kind === "correction";
-    if (isKor && ((d.currency && d.currency !== inv.currency) || (d.language && d.language !== inv.language)))
-      throw fail("invoice_type_unsupported", "A correction keeps the currency and language of the original invoice", 422);
-    if (isKor && ((d.splitPayment !== undefined && d.splitPayment !== inv.split_payment) || (d.saleKind && d.saleKind !== inv.sale_kind)))
-      throw fail("invoice_type_unsupported", "A correction keeps the split payment and sale kind of the original invoice", 422);
-    const splitPayment = isKor ? inv.split_payment : (d.splitPayment ?? inv.split_payment);
-    const saleKind = isKor ? inv.sale_kind : (d.saleKind ?? inv.sale_kind);
-    const currency = isKor ? inv.currency : (d.currency ?? inv.currency);
-    // Changing the buyer without naming a language follows the new buyer's default.
-    const language = isKor ? inv.language : (d.language ?? (d.buyerId !== inv.buyer_id ? b.language : inv.language));
-    const totals = rule(() => computeLines(d.lines));
-    draftRules(totals, currency, b.kind);
-    await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${currency}, language = ${language}, split_payment = ${splitPayment}, sale_kind = ${saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
-      place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
-      correction_reason = ${inv.kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${await templateRef(tx, d.templateId)}, version = version + 1, updated_at = now()
-      where id = ${id}`;
-    await writeLines(tx, id, totals.lines);
+    const ch = await draftChange(tx, inv, d);
+    await writeDraftChange(tx, id, inv.kind, d, ch);
+    await tx`update invoices set version = version + 1 where id = ${id}`;
   });
 }
 
@@ -268,6 +288,12 @@ function checkProfile(seller: any, totals: InvoiceTotals, currency: string, buye
   rule(() => checkRates(rates, { currency, buyerKind, sellerVatStatus: seller.vat_status }));
   if (seller.vat_status === "exempt" && rates.includes("zw") && !seller.exemption_basis)
     throw fail("validation_failed", "Seller profile needs the exemption legal basis", 400);
+}
+
+/** Owner setting; it changes only documents rendered from now on. */
+async function testMarking(tx: Db): Promise<boolean> {
+  const [r] = await tx`select invoice_test_marking from app_settings where id = 1`;
+  return r?.invoice_test_marking ?? true;
 }
 
 export async function buildPreview(db: Db, id: string) {
@@ -303,6 +329,7 @@ export async function buildPreview(db: Db, id: string) {
     currency: inv.currency,
     language: inv.language,
     splitPayment: inv.split_payment,
+    testMarking: await testMarking(db),
   }, tpl.compiled);
 }
 
@@ -329,6 +356,74 @@ export interface IssueOptions {
 /** The rate date rule: the last NBP table before the earlier of sale and issue date. */
 export const fxReferenceDate = (saleDate: string, issueDate: string) => (saleDate < issueDate ? saleDate : issueDate);
 
+/** Everything the document needs, computed from the invoice row and its lines. Shared by issue and the issued edit. */
+async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; exemption_basis: string }, opts: Pick<IssueOptions, "fx" | "manualFx">) {
+  const [buyer] = await tx`select * from buyers where id = ${inv.buyer_id}`;
+  const totals = totalsFromLines(await loadLines(tx, inv.id));
+  const issueDate = isoDate(inv.issue_date);
+  const isKor = inv.kind === "correction";
+  // Lock the original before reading its state, so a concurrent edit or correction of it cannot leave this one stale.
+  const [orig] = isKor ? await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update` : [];
+  const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
+  checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
+
+  // A correction repeats the rate of the original; a new invoice gets the NBP rate before its dates.
+  let fx: FxInfo | null = null;
+  if (inv.currency !== "PLN") {
+    if (isKor) {
+      const [o] = await tx`select fx_rate::text as rate, fx_table_no, fx_date from invoices where id = ${inv.corrected_invoice_id}`;
+      fx = o?.rate ? { rate: normaliseRate(o.rate), tableNo: o.fx_table_no, date: isoDate(o.fx_date) } : null;
+    } else if (opts.manualFx) fx = opts.manualFx;
+    else if (opts.fx) fx = await opts.fx(inv.currency, fxReferenceDate(isoDate(inv.sale_date), issueDate));
+    else throw fail("fx_unavailable", "No exchange-rate source configured; enter the NBP rate by hand", 503);
+  }
+
+  let totalsSnapshot: any = totals;
+  let amountDue = totals.grossMinor;
+  let correction;
+  if (before) {
+    const delta = correctionDelta(before, totals);
+    if (delta.byRate.every((r) => r.netMinor === 0 && r.vatMinor === 0)) throw fail("validation_failed", "Correction changes nothing", 400);
+    totalsSnapshot = { before, after: totals, delta, ...delta };
+    amountDue = delta.grossMinor;
+    correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta };
+  }
+  return { buyer, totals, issueDate, fx, totalsSnapshot, amountDue, correction };
+}
+
+/** Renders and stores the issued document. A first issue sets issued_at; an edit keeps it. */
+async function storeDocument(tx: Db, inv: any, number: string, numbering: SeriesFormat, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>) {
+  const buyerSnapshot = buyerSnap(p.buyer);
+  const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
+  const html = renderInvoiceHtml({
+    kind: inv.kind,
+    number,
+    issueDate: p.issueDate,
+    saleDate: isoDate(inv.sale_date),
+    dueDate: isoDate(inv.due_date),
+    placeOfIssue: inv.place_of_issue,
+    paymentMethod: inv.payment_method,
+    notes: inv.notes,
+    seller: sellerSnapshot,
+    buyer: buyerSnapshot,
+    totals: p.totals,
+    correction: p.correction,
+    environment: inv.environment,
+    currency: inv.currency,
+    language: inv.language,
+    fx: p.fx,
+    splitPayment: inv.split_payment,
+    testMarking: await testMarking(tx),
+  }, tpl.compiled);
+  const sha = createHash("sha256").update(html).digest("hex");
+  const fx = p.fx;
+  await tx`update invoices set status = 'issued', number = ${number}, number_format = ${numbering.format}, number_reset = ${numbering.reset}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
+    totals_snapshot = ${p.totalsSnapshot}, amount_due_minor = ${p.amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
+    fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
+    issued_at = coalesce(issued_at, now()), version = version + 1, updated_at = now()
+    where id = ${inv.id}`;
+}
+
 export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
@@ -340,41 +435,13 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       if (!opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
       if (!seller.confirmed_at) throw fail("forbidden", "The seller profile must be confirmed by the owner before production issuance", 403);
     }
-    const [buyer] = await tx`select * from buyers where id = ${inv.buyer_id}`;
-    const lines = await loadLines(tx, id);
-    const totals = totalsFromLines(lines);
-    const issueDate = isoDate(inv.issue_date);
-    let beforeRates: string[] = [];
-    if (inv.kind === "correction") beforeRates = (await currentStateOf(tx, inv.corrected_invoice_id)).byRate.map((r) => r.vatRate);
-    checkProfile(seller, totals, inv.currency, buyer.kind, beforeRates);
+    const prep = await prepareDocument(tx, inv, seller, opts);
 
-    // A correction repeats the rate of the original; a new invoice gets the NBP rate before its dates.
-    let fx: FxInfo | null = null;
-    if (inv.currency !== "PLN") {
-      if (inv.kind === "correction") {
-        const [o] = await tx`select fx_rate::text as rate, fx_table_no, fx_date from invoices where id = ${inv.corrected_invoice_id}`;
-        fx = o?.rate ? { rate: normaliseRate(o.rate), tableNo: o.fx_table_no, date: isoDate(o.fx_date) } : null;
-      } else if (opts.manualFx) fx = opts.manualFx;
-      else if (opts.fx) fx = await opts.fx(inv.currency, fxReferenceDate(isoDate(inv.sale_date), issueDate));
-      else throw fail("fx_unavailable", "No exchange-rate source configured; enter the NBP rate by hand", 503);
-    }
-
-    let totalsSnapshot: any = totals;
-    let amountDue = totals.grossMinor;
-    let correction;
-    if (inv.kind === "correction") {
-      const [orig] = await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update`;
-      const before = await currentStateOf(tx, inv.corrected_invoice_id);
-      const delta = correctionDelta(before, totals);
-      if (delta.byRate.every((r) => r.netMinor === 0 && r.vatMinor === 0)) throw fail("validation_failed", "Correction changes nothing", 400);
-      totalsSnapshot = { before, after: totals, delta, ...delta };
-      amountDue = delta.grossMinor;
-      correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta };
-    }
-
-    // Row-locked counter: concurrent issuers serialize here; the unique index is the safety net.
-    const [series] = await tx`select prefix, reset from numbering_series where id = ${inv.series_id}`;
-    const period = numberingPeriod(series, issueDate);
+    // Series and counter are read under the environment lock, so a numbering change or another
+    // series sharing the template cannot interleave; the unique index is the safety net.
+    await lockNumbering(tx, inv.environment);
+    const [series] = await tx`select format, reset from numbering_series where id = ${inv.series_id}`;
+    const period = numberingPeriod(series, prep.issueDate);
     let number = "";
     // Imported invoices may already hold the next numbers of this series; skip past them.
     for (let attempt = 0; ; attempt++) {
@@ -383,41 +450,104 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
         insert into numbering_counters (series_id, period, last_value) values (${inv.series_id}, ${period}, 1)
         on conflict (series_id, period) do update set last_value = numbering_counters.last_value + 1
         returning last_value`;
-      number = formatInvoiceNumber(series, issueDate, ctr.last_value);
+      number = formatInvoiceNumber(series, prep.issueDate, ctr.last_value);
       const [taken] = await tx`select 1 from invoices where environment = ${inv.environment} and number = ${number}`;
       if (!taken) break;
     }
 
-    const sellerSnapshot = sellerSnap(seller);
-    const buyerSnapshot = buyerSnap(buyer);
-    const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
-    const html = renderInvoiceHtml({
-      kind: inv.kind,
-      number,
-      issueDate,
-      saleDate: isoDate(inv.sale_date),
-      dueDate: isoDate(inv.due_date),
-      placeOfIssue: inv.place_of_issue,
-      paymentMethod: inv.payment_method,
-      notes: inv.notes,
-      seller: sellerSnapshot,
-      buyer: buyerSnapshot,
-      totals,
-      correction,
-      environment: inv.environment,
-      currency: inv.currency,
-      language: inv.language,
-      fx,
-      splitPayment: inv.split_payment,
-    }, tpl.compiled);
-    const sha = createHash("sha256").update(html).digest("hex");
-    await tx`update invoices set status = 'issued', number = ${number}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
-      totals_snapshot = ${totalsSnapshot}, amount_due_minor = ${amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
-      fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
-      issued_at = now(), version = version + 1, updated_at = now()
-      where id = ${id}`;
+    await storeDocument(tx, inv, number, { format: series.format, reset: series.reset }, sellerSnap(seller), prep).catch((e: any) => {
+      throw isNumberConflict(e) ? fail("conflict", `Invoice number ${number} was taken at the same time; issue again`, 409, { field: "number" }) : e;
+    });
     await recordEvent(tx, id, "issued", opts.source);
     return { id, number, alreadyIssued: false };
+  });
+}
+
+/**
+ * Why an issued invoice cannot be edited, or null when it can: made in the app, not yet handed to KSeF
+ * (no submission, or one still queued that the worker has not touched), and no later correction builds on it.
+ */
+export async function issuedEditBlocker(tx: Db, inv: any, lock: boolean): Promise<string | null> {
+  if (inv.status !== "issued") return "Only issued invoices are edited this way; save the draft instead";
+  if (inv.origin === "imported") return "This invoice was issued outside the app; it cannot be edited here";
+  const [sub] = lock
+    ? await tx`select id, state, session_reference, invoice_reference from ksef_submissions where invoice_id = ${inv.id} for update`
+    : await tx`select id, state, session_reference, invoice_reference from ksef_submissions where invoice_id = ${inv.id}`;
+  if (sub) {
+    // The enqueue step writes one operator/queued row; any other attempt means the worker has started.
+    const [tried] = await tx`select 1 from ksef_attempts where submission_id = ${sub.id} and not (kind = 'operator' and outcome = 'queued') limit 1`;
+    if (sub.state !== "queued" || sub.session_reference || sub.invoice_reference || tried) return "The invoice has already been sent to KSeF; issue a correction instead";
+  }
+  if (inv.kind === "vat") {
+    const [kor] = await tx`select 1 from invoices where corrected_invoice_id = ${inv.id} and status = 'issued' limit 1`;
+    if (kor) return "A correction of this invoice has been issued; issue another correction instead";
+  } else {
+    const [later] = await tx`select 1 from invoices where corrected_invoice_id = ${inv.corrected_invoice_id} and status = 'issued' and id <> ${inv.id} and issued_at > ${inv.issued_at} limit 1`;
+    if (later) return "A later correction of the same invoice has been issued; correct that one instead";
+  }
+  return null;
+}
+
+/**
+ * Edit of an issued invoice not yet sent to KSeF. Keeps the number, issue time and seller snapshot;
+ * buyer, dates and lines come from the payload. The document, its hash and a queued FA(3) XML are rebuilt.
+ */
+export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "allowProduction" | "fx" | "source">) {
+  return db.begin(async (tx) => {
+    const [inv] = await tx`select * from invoices where id = ${id} for update`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    // A correction's later-correction check and its starting state both depend on the original: hold it first.
+    if (inv.corrected_invoice_id) await tx`select id from invoices where id = ${inv.corrected_invoice_id} for update`;
+    const blocked = await issuedEditBlocker(tx, inv, true);
+    if (blocked) throw fail("invoice_frozen", blocked, 409);
+    if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
+    if (inv.environment === "prod" && !opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
+
+    // The format and reset that made the number, frozen at issue; the series may have changed since.
+    const numbering: SeriesFormat = { format: inv.number_format, reset: inv.number_reset };
+    const oldDate = isoDate(inv.issue_date);
+    // The number stays, so the new date must belong to the same counter period and print the same date parts.
+    if (numberingPeriod(numbering, oldDate) !== numberingPeriod(numbering, d.issueDate) || formatInvoiceNumber(numbering, oldDate, 1) !== formatInvoiceNumber(numbering, d.issueDate, 1))
+      throw fail("validation_failed", `The issue date must stay in the numbering period of ${inv.number}; issue a correction instead`, 400, { field: "issueDate" });
+
+    // Payments and corrections are counted in the invoice currency; a new one would reinterpret them.
+    if (d.currency && d.currency !== inv.currency)
+      throw fail("validation_failed", "The currency of an issued invoice cannot change; issue a correction or a new invoice", 400, { field: "currency" });
+    if (inv.kind === "vat") {
+      // A correction draft copied these from the original and issues with them.
+      const [draftKor] = await tx`select 1 from invoices where corrected_invoice_id = ${id} and status = 'draft' limit 1`;
+      const changed = !draftKor ? null : d.buyerId !== inv.buyer_id ? "buyerId" : d.splitPayment !== undefined && d.splitPayment !== inv.split_payment ? "splitPayment" : d.saleKind && d.saleKind !== inv.sale_kind ? "saleKind" : null;
+      if (changed) throw fail("validation_failed", "A correction draft of this invoice keeps the buyer, split payment and sale kind; delete it first", 400, { field: changed });
+    }
+    const ch = await draftChange(tx, inv, d);
+    // Same currency and rate date: keep the frozen NBP rate instead of looking it up again.
+    const oldFx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : undefined;
+    const keepFx = oldFx && ch.currency === inv.currency && fxReferenceDate(d.saleDate, d.issueDate) === fxReferenceDate(isoDate(inv.sale_date), oldDate) ? oldFx : undefined;
+
+    await tx`select set_config('inout.invoice_reedit', ${id}, true)`;
+    await writeDraftChange(tx, id, inv.kind, d, ch);
+    const [fresh] = await tx`select * from invoices where id = ${id}`;
+    const snap = inv.seller_snapshot as PartySnapshot;
+    const prep = await prepareDocument(tx, fresh, { vat_status: snap.vatStatus ?? "vat", exemption_basis: snap.exemptionBasis ?? "" }, { fx: opts.fx, manualFx: keepFx });
+    if (inv.kind === "vat") {
+      const paid = (await settlementOf(tx, id)).paidMinor;
+      if (paid > prep.amountDue) throw fail("over_allocation", "Payments already recorded exceed the new amount due; remove a payment first", 409, { paidMinor: paid });
+    }
+    await storeDocument(tx, fresh, inv.number, numbering, snap, prep);
+    await tx`select set_config('inout.invoice_reedit', '', true)`;
+
+    const [sub] = await tx`select id from ksef_submissions where invoice_id = ${id}`;
+    if (sub) {
+      const [after] = await tx`select * from invoices where id = ${id}`;
+      const { xml, hash } = await submissionXml(tx, after);
+      await tx`update ksef_submissions set xml = ${xml}, xml_sha256_b64 = ${hash}, updated_at = now() where id = ${sub.id}`;
+    }
+    await recordEvent(tx, id, "edited", opts.source);
+    // The public link was handed to the old buyer; it must not show the invoice of another one.
+    if (d.buyerId !== inv.buyer_id) {
+      const dropped = await tx`delete from invoice_shares where invoice_id = ${id} returning invoice_id`;
+      if (dropped.length) await recordEvent(tx, id, "share_disabled", opts.source);
+    }
   });
 }
 
@@ -541,6 +671,8 @@ export async function invoiceDetail(db: Db, id: string) {
     environment: inv.environment,
     number: inv.number,
     version: inv.version,
+    // Drafts always; an issued invoice only until KSeF delivery starts or a correction builds on it.
+    editable: inv.status === "draft" || (await issuedEditBlocker(db, inv, false)) === null,
     buyerId: inv.buyer_id,
     buyerName: inv.buyer_name,
     correctedInvoiceId: inv.corrected_invoice_id,
@@ -706,6 +838,7 @@ export const isNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" &&
  * no document: the original file is the document. Runs inside the caller's transaction.
  */
 export async function createImportedInvoice(tx: Db, env: Env3, d: ImportedInvoiceInput): Promise<string> {
+  await lockNumbering(tx, env);
   const [seller] = await tx`select * from seller_profile where id = 1`;
   if (!seller) throw fail("validation_failed", "Set up the seller profile before adding issued invoices", 400);
   const [buyer] = await tx`select * from buyers where id = ${d.buyerId}`;

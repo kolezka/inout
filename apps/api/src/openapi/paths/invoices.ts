@@ -7,6 +7,7 @@ const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string"
 const language = { type: "string", enum: ["pl", "en"] };
 const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
 const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
+const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
 const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
 const html = (description = "HTML document") => ({ description, content: { "text/html": { schema: { type: "string" } } } });
 const pdf = (description = "PDF document") => ({ description, content: { "application/pdf": { schema: { type: "string", format: "binary" } } } });
@@ -195,6 +196,17 @@ export const invoices: ModuleSpec = {
       transactionAmountMinor: ref("AmountMinor"),
     }),
     InvoiceSettlement: settlement,
+    NumberingSeries: object({
+      kind: { type: "string", enum: ["vat", "correction"] },
+      code: { type: "string", example: "FV-TEST" },
+      format: { type: "string", maxLength: 64, example: "FV/{NR}/{RRRR}", description: "Number template. Tokens `{NR}`, `{NR:n}` (zero padded to n, 1 to 9), `{RRRR}`, `{RR}`, `{MM}`; literals `A-Z a-z 0-9 / _ - .`." },
+      reset: numberingReset,
+      period: { type: "string", example: "2026", description: "Counter period of `today`: `YYYY`, `YYYY-MM` or `all`." },
+      nextNumber: { type: "integer", minimum: 1, description: "Sequence value the counter gives next in `period`." },
+      preview: { ...nullable({ type: "string" }), example: "FV/8/2026", description: "Number the next invoice issued today gets; numbers already held by other invoices are skipped. Null when none of the next 1000 is free." },
+      previewError: { ...nullable({ type: "string" }), description: "Why `preview` is null; the series needs a higher next number or another format." },
+    }),
+    NumberingView: object({ environment, today: ref("Date"), series: arrayOf(ref("NumberingSeries")) }),
     InvoiceDetail: object({
       id: ref("Uuid"),
       kind: { type: "string", enum: ["vat", "correction"] },
@@ -202,6 +214,10 @@ export const invoices: ModuleSpec = {
       environment,
       number: nullable({ type: "string" }),
       version: { type: "integer" },
+      editable: {
+        type: "boolean",
+        description: "Drafts: always. Issued: true while it can still be changed with `PUT /invoicing/invoices/{id}/issued` (made in the app, not yet picked up for KSeF delivery, no later issued correction).",
+      },
       origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
       sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
       buyerId: ref("Uuid"),
@@ -265,7 +281,7 @@ export const invoices: ModuleSpec = {
     InvoiceEvent: object({
       kind: {
         type: "string",
-        enum: ["created", "issued", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed"],
+        enum: ["created", "issued", "edited", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed"],
       },
       source: { type: "string", enum: ["web", "api", "worker"], description: "web: a browser session; api: another authenticated client; worker: the KSeF worker." },
       at: ref("Instant"),
@@ -377,6 +393,36 @@ export const invoices: ModuleSpec = {
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
       },
     },
+    "/invoicing/numbering": {
+      get: {
+        tags,
+        summary: "Get invoice numbering",
+        description: "VAT and correction series of the current KSeF environment, with the counter of today's period.",
+        operationId: "getInvoiceNumbering",
+        responses: { 200: jsonResponse(ref("NumberingView")), ...errors(401) },
+      },
+    },
+    "/invoicing/numbering/{kind}": {
+      put: {
+        tags,
+        summary: "Update a numbering series",
+        description:
+          "Changes the template and reset of the series. Issued invoices keep their numbers. `nextNumber` sets the counter of today's period; a lower value is allowed because issuing skips numbers already taken. A yearly series needs a year token, a monthly one `{MM}` and a year token.",
+        operationId: "updateInvoiceNumbering",
+        parameters: [{ name: "kind", in: "path", required: true, schema: { type: "string", enum: ["vat", "correction"] } }],
+        requestBody: jsonBody(
+          object(
+            {
+              format: { type: "string", minLength: 1, maxLength: 64, example: "FV/{NR:3}/{MM}/{RRRR}" },
+              reset: numberingReset,
+              nextNumber: { ...nullable({ type: "integer", minimum: 1, maximum: 999999999 }), description: "Omitted or null keeps the counter." },
+            },
+            ["nextNumber"],
+          ),
+        ),
+        responses: { 200: jsonResponse(ref("NumberingView")), ...errors(400, 401, 403, 409) },
+      },
+    },
     "/invoicing/fx-preview": {
       get: {
         tags,
@@ -457,6 +503,18 @@ export const invoices: ModuleSpec = {
         operationId: "deleteInvoiceDraft",
         parameters: [pathId()],
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 409) },
+      },
+    },
+    "/invoicing/invoices/{id}/issued": {
+      put: {
+        tags,
+        summary: "Edit an issued invoice not yet sent to KSeF",
+        description:
+          "Same body as the draft save. Allowed while `editable` is true: an invoice made in the app, with no KSeF submission or one still queued that the worker has not picked up, and no later issued correction. Otherwise 409 `invoice_frozen`; issue a correction instead. The number, issue time and seller snapshot stay; buyer, dates and lines come from the body. The document, its hash and a queued FA(3) XML are rebuilt and an `edited` event is recorded. An issue date in another numbering period than the number returns 400 (`field: issueDate`). Payments above the new amount due return 409 `over_allocation`.",
+        operationId: "editIssuedInvoice",
+        parameters: [pathId()],
+        requestBody: jsonBody({ allOf: [ref("InvoiceDraftInput"), object({ version, correctionReason }, ["correctionReason"])] }),
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409, 422, 503) },
       },
     },
     "/invoicing/invoices/{id}/corrections": {

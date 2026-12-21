@@ -113,11 +113,17 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         // Nothing was sent yet, so any failure here is safe to retry.
         return { next: "retry", delayMs: backoffMs(attemptNo), reason: "session open failed" };
       }
-      // Persist the session before sending: after a crash we know where to look.
-      await setState(db, sub.id, { session_reference: session.sessionRef });
+      // Persist the session before sending, so a crash leaves a place to look. The write also claims the row: it waits
+      // out an issued-invoice edit holding the lock and returns the committed XML; once set, such edits are refused.
+      const [claimed] = await db`update ksef_submissions set session_reference = ${session.sessionRef}, updated_at = now()
+        where id = ${sub.id} and state = 'queued' and session_reference is null returning xml, xml_sha256_b64`;
+      if (!claimed) {
+        await gw.close(session.sessionRef).catch(() => {});
+        return { next: "retry", delayMs: 0, reason: "submission changed before send" };
+      }
       try {
-        const sent = await gw.send(session, sub.xml);
-        if (sent.hashB64 !== sub.xml_sha256_b64) {
+        const sent = await gw.send(session, claimed.xml);
+        if (sent.hashB64 !== claimed.xml_sha256_b64) {
           await setState(db, sub.id, { state: "needs_reconciliation", invoice_reference: sent.invoiceRef, last_error: "hash reported by client differs from stored XML hash" });
           return { next: "held", reason: "hash mismatch" };
         }

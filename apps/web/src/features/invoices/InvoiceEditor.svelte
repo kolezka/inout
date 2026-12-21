@@ -3,6 +3,7 @@
   import { get, post, put, del, money, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { parseTaxId } from "../../../../../packages/domain/src/parties.ts";
+  import { formFromInvoice } from "./editor-form.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
 
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
@@ -25,6 +26,8 @@
   let templates = $state<any[]>([]);
   let newBuyer = $state<{ name: string; taxId: string; countryCode: string; language: string; addressLine1: string } | null>(null);
   let isCorrection = $state(false);
+  // Editing an issued invoice that has not gone to KSeF yet: same form, it keeps its number.
+  let issuedNumber = $state<string | null>(null);
 
   // Live recognition of the tax id, before saving; the server parses it again.
   const TAX_ERRORS: Record<string, string> = {
@@ -85,7 +88,11 @@
         const inv = await get(`/invoicing/invoices/${id}`);
         version = inv.version;
         isCorrection = inv.kind === "correction";
-        d = { buyerId: inv.buyerId, currency: inv.currency ?? "PLN", language: inv.language ?? "", issueDate: inv.issueDate, saleDate: inv.saleDate, dueDate: inv.dueDate, paymentMethod: inv.paymentMethod, notes: inv.notes ?? "", correctionReason: inv.correctionReason ?? "", splitPayment: !!inv.splitPayment, saleKind: inv.saleKind ?? "service", lines: inv.lines.map((l: any) => ({ ...l, lumpSumRate: l.lumpSumRate ?? "" })), templateId: inv.templateId ?? "" };
+        if (inv.status === "issued") {
+          issuedNumber = inv.number;
+          if (!inv.editable) error = "Tej faktury nie można już edytować, bo trafiła do KSeF albo ma korektę. Wystaw korektę.";
+        }
+        d = formFromInvoice(inv);
       } else if (correctionOf) {
         isCorrection = true;
         d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? "" })) };
@@ -131,7 +138,11 @@
     const { currency, language, splitPayment, saleKind, ...rest } = d;
     const body = isCorrection ? rest : { ...rest, currency, splitPayment, saleKind, ...(language ? { language } : {}) };
     try {
-      if (id) {
+      if (id && issuedNumber) {
+        if (!(await ask({ title: `Zapisać zmiany w fakturze ${issuedNumber}?`, body: "Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.", ok: "Zapisz zmiany" }))) return;
+        await put(`/invoicing/invoices/${id}/issued`, { ...body, version });
+        onDone(id);
+      } else if (id) {
         await put(`/invoicing/invoices/${id}`, { ...body, version });
         onDone(id);
       } else if (correctionOf) {
@@ -142,7 +153,10 @@
         onDone(r.id);
       }
     } catch (err) {
-      error = errorText(err);
+      error =
+        issuedNumber && err instanceof ApiFailure && (err.details as any)?.field === "issueDate"
+          ? `Data wystawienia musi zostać w okresie numeracji faktury ${issuedNumber}. Aby ją zmienić, wystaw korektę.`
+          : errorText(err);
     } finally {
       busy = false;
     }
@@ -161,13 +175,14 @@
 
 <form onsubmit={save}>
   <div class="ph">
-    <h1>{correctionOf ? `Korekta ${correctionOf.number}` : id ? "Edytuj szkic" : "Nowa faktura"}</h1>
+    <h1>{correctionOf ? `Korekta ${correctionOf.number}` : issuedNumber ? `Edytuj fakturę ${issuedNumber}` : id ? "Edytuj szkic" : "Nowa faktura"}</h1>
     <button type="button" class="btn secondary" onclick={() => onDone(correctionOf ? correctionOf.id : id)} data-testid="cancel-invoice">Anuluj</button>
-    <button type="submit" class="btn" disabled={busy} data-testid="save-invoice">Zapisz szkic</button>
+    <button type="submit" class="btn" disabled={busy} data-testid="save-invoice">{issuedNumber ? "Zapisz zmiany" : "Zapisz szkic"}</button>
   </div>
   <div class="wrap">
     {#if !seller}<p class="notice" style="margin-top:12px">Uzupełnij dane sprzedawcy w Ustawieniach, zanim wystawisz fakturę.</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if issuedNumber}<p class="notice" style="margin-top:12px" data-testid="issued-edit-note">Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.</p>{/if}
     <section>
       <div class="group-h">Nabywca</div>
       <div class="group">
@@ -292,6 +307,6 @@
         {/if}
       </div>
     </section>
-    {#if id}<button type="button" class="btn danger block" style="margin-top:24px" onclick={remove}>Usuń szkic</button>{/if}
+    {#if id && !issuedNumber}<button type="button" class="btn danger block" style="margin-top:24px" onclick={remove}>Usuń szkic</button>{/if}
   </div>
 </form>

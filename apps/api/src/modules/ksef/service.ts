@@ -75,6 +75,27 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
   };
 }
 
+/** The FA(3) XML of an issued invoice row and its Base64 SHA-256, as frozen in its submission. */
+export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; hash: string }> {
+  let corrected: CorrectedRef | undefined;
+  if (inv.kind === "correction") {
+    // A KOR must reference the original's KSeF number, so the original has to be accepted first.
+    const [orig] = await tx`
+      select i.number, i.issue_date, k.state, k.ksef_number from invoices i
+      left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
+    if (orig.state !== "accepted") throw fail("ksef_original_not_accepted", "Send the original invoice to KSeF and wait for acceptance before sending its correction", 409);
+    corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
+  }
+  if (inv.seller_snapshot.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
+  let xml: string;
+  try {
+    xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
+  } catch (e: any) {
+    throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
+  }
+  return { xml, hash: sha256Base64(xml) };
+}
+
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
 export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource) {
   return db.begin(async (tx) => {
@@ -84,25 +105,8 @@ export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource
     const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
-    let corrected: CorrectedRef | undefined;
-    if (inv.kind === "correction") {
-      // A KOR must reference the original's KSeF number, so the original has to be accepted first.
-      const [orig] = await tx`
-        select i.number, i.issue_date, k.state, k.ksef_number from invoices i
-        left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
-      if (orig.state !== "accepted") throw fail("ksef_original_not_accepted", "Send the original invoice to KSeF and wait for acceptance before sending its correction", 409);
-      corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
-    }
     if (inv.environment === "prod" && process.env.KSEF_ALLOW_PRODUCTION !== "true") throw fail("forbidden", "Production KSeF delivery is disabled", 403);
-    const seller = inv.seller_snapshot;
-    if (seller.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
-    let xml: string;
-    try {
-      xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
-    } catch (e: any) {
-      throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
-    }
-    const hash = sha256Base64(xml);
+    const { xml, hash } = await submissionXml(tx, inv);
     const [sub] = await tx`
       insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
       values (${invoiceId}, ${inv.environment}, ${"FA (3) 1-0E"}, ${xml}, ${hash}) returning id`;

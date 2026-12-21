@@ -8,6 +8,7 @@
   import Templates from "../invoices/Templates.svelte";
   import { ask } from "../../lib/confirm.ts";
   import SystemSettings from "./SystemSettings.svelte";
+  import NumberingSettings from "./NumberingSettings.svelte";
   let { parts = [], go, onLogout }: { parts?: string[]; go: (hash: string) => void; onLogout: () => void } = $props();
   const showCategories = $derived(parts[0] === "categories");
   const showTemplates = $derived(parts[0] === "templates");
@@ -113,6 +114,7 @@
     <nav class="snav" aria-label="Sekcje ustawień">
       <span class="snav-h">Firma</span>
       <a href="#settings" onclick={(e) => jump(e, "s-firma")}>Sprzedawca i faktury</a>
+      <a href="#settings" onclick={(e) => jump(e, "s-numeracja")}>Numeracja faktur</a>
       <span class="snav-h">Aplikacja</span>
       <a href="#settings" onclick={(e) => jump(e, "s-wpisy")}>Wpisy</a>
       <a href="#settings" onclick={(e) => jump(e, "s-urzadzenia")}>Urządzenia</a>
@@ -178,6 +180,8 @@
           <button class="row" onclick={() => go("settings/templates")} data-testid="open-templates"><Tile tile={MISC.doc} /><span class="grow">Szablony faktur<span class="footnote sec" style="display:block">Wygląd dokumentu i PDF</span></span><Chevron /></button>
         </div>
       </section>
+
+      <NumberingSettings />
 
       <h2 class="sgroup-h">Aplikacja</h2>
       <section class="sset" id="s-wpisy">

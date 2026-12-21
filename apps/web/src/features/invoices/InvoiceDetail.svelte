@@ -57,6 +57,7 @@
   const EVENT_LABELS: Record<string, string> = {
     created: "Utworzono szkic",
     issued: "Wystawiono",
+    edited: "Edytowano wystawioną fakturę",
     duplicated: "Wystawiono podobną",
     ksef_sent: "Wysłano do KSeF",
     ksef_accepted: "KSeF przyjął",
@@ -300,6 +301,7 @@
           {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
           {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
+          {#if inv.editable}<button class="btn secondary" disabled={busy} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
           {#if remaining > 0 && !pay}
             <button class="btn" class:secondary={kstate === "not_sent"} disabled={busy} onclick={() => openPay("new")} data-testid="pay-new">Dodaj płatność</button>
             <button class="btn secondary" disabled={busy} onclick={() => openPay("link")} data-testid="pay-link">Powiąż istniejący wpływ</button>

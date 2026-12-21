@@ -6,6 +6,7 @@ import { openAiCompatibleProvider } from "../../../../../integrations/ai/openai-
 export const DEFAULT_AI_LIMIT = 50;
 export const DEFAULT_AI_TIMEOUT_MS = 15000;
 export const DEFAULT_RETENTION_DAYS = 30;
+export const DEFAULT_INVOICE_TEST_MARKING = true;
 
 export type AiMode = "server" | "custom" | "off";
 
@@ -20,6 +21,7 @@ export interface StoredSettings {
   sessionTtlHours: number | null;
   assistantRetentionDays: number | null;
   iosShortcutUrl: string | null;
+  invoiceTestMarking: boolean | null;
   updatedAt: Date | null;
 }
 
@@ -31,6 +33,7 @@ export interface Effective {
   sessionTtlHours: number;
   assistantRetentionDays: number;
   iosShortcutUrl: string | null;
+  invoiceTestMarking: boolean;
 }
 
 const EMPTY: StoredSettings = {
@@ -44,6 +47,7 @@ const EMPTY: StoredSettings = {
   sessionTtlHours: null,
   assistantRetentionDays: null,
   iosShortcutUrl: null,
+  invoiceTestMarking: null,
   updatedAt: null,
 };
 
@@ -61,6 +65,7 @@ export async function readStored(db: Db): Promise<StoredSettings> {
     sessionTtlHours: r.session_ttl_hours,
     assistantRetentionDays: r.assistant_retention_days,
     iosShortcutUrl: r.ios_shortcut_url,
+    invoiceTestMarking: r.invoice_test_marking,
     updatedAt: r.updated_at,
   };
 }
@@ -114,6 +119,7 @@ function base(cfg: AppConfig, s: StoredSettings) {
     sessionTtlHours: s.sessionTtlHours ?? cfg.sessionTtlHours,
     assistantRetentionDays: s.assistantRetentionDays ?? DEFAULT_RETENTION_DAYS,
     iosShortcutUrl: s.iosShortcutUrl ?? cfg.iosShortcutUrl ?? null,
+    invoiceTestMarking: s.invoiceTestMarking ?? DEFAULT_INVOICE_TEST_MARKING,
   };
 }
 
