@@ -61,6 +61,26 @@ export interface DraftInput {
   /** Omitted: off / service on a new draft, the original's on a correction. */
   splitPayment?: boolean;
   saleKind?: SaleKind;
+  /** Null: the default title of the invoice kind in the document language. */
+  documentTitle: string | null;
+  /** Null: the invoice number. */
+  transferTitle: string | null;
+}
+
+export const TITLE_MAX = 120;
+// C0 and C1 controls plus line and paragraph separators: a title is one printed line.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+/** Optional one-line title: trimmed, empty means none. */
+function titleInput(o: any, field: string): string | null {
+  const v = o?.[field];
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string") throw fail("validation_failed", `${field} must be a string`, 400, { field });
+  const t = v.trim();
+  if (!t) return null;
+  if (t.length > TITLE_MAX) throw fail("validation_failed", `${field} is longer than ${TITLE_MAX} characters`, 400, { field });
+  if (CONTROL.test(t)) throw fail("validation_failed", `${field} cannot contain control characters`, 400, { field });
+  return t;
 }
 
 export type SaleKind = "service" | "goods";
@@ -87,6 +107,8 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     notes,
     lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? ""), lumpSumRate: lumpSumRateInput(l?.lumpSumRate) })),
     templateId: o.templateId ? uuid(o.templateId, "templateId") : null,
+    documentTitle: titleInput(o, "documentTitle"),
+    transferTitle: titleInput(o, "transferTitle"),
   };
   if (o.currency !== undefined && o.currency !== null) {
     if (!isInvoiceCurrency(o.currency)) throw fail("validation_failed", "currency must be PLN or USD", 400, { field: "currency" });
@@ -211,8 +233,8 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: Create
     const totals = rule(() => computeLines(lines));
     draftRules(totals, currency, b.kind);
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind, document_title, transfer_title)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind}, ${d.documentTitle}, ${d.transferTitle})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
     await recordEvent(tx, inv.id, "created", opts.source);
@@ -243,7 +265,8 @@ async function draftChange(tx: Db, inv: any, d: DraftInput) {
 async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput, ch: Awaited<ReturnType<typeof draftChange>>) {
   await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${ch.currency}, language = ${ch.language}, split_payment = ${ch.splitPayment}, sale_kind = ${ch.saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
     place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
-    correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId}, updated_at = now()
+    correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId},
+    document_title = ${d.documentTitle}, transfer_title = ${d.transferTitle}, updated_at = now()
     where id = ${id}`;
   await writeLines(tx, id, ch.totals.lines);
 }
@@ -388,6 +411,8 @@ export async function buildPreview(db: Db, id: string) {
     language: inv.language,
     splitPayment: inv.split_payment,
     testMarking: await testMarking(db),
+    documentTitle: inv.document_title,
+    transferTitle: inv.transfer_title,
   }, tpl.compiled);
 }
 
@@ -472,6 +497,8 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     fx: p.fx,
     splitPayment: inv.split_payment,
     testMarking: await testMarking(tx),
+    documentTitle: inv.document_title,
+    transferTitle: inv.transfer_title,
   }, tpl.compiled);
   const sha = createHash("sha256").update(html).digest("hex");
   const fx = p.fx;
@@ -750,6 +777,8 @@ export async function invoiceDetail(db: Db, id: string) {
     language: inv.language,
     splitPayment: inv.split_payment as boolean,
     saleKind: inv.sale_kind as SaleKind,
+    documentTitle: (inv.document_title ?? null) as string | null,
+    transferTitle: (inv.transfer_title ?? null) as string | null,
     fx,
     pln: fx ? { netMinor: toPlnMinor(totals.netMinor, fx.rate), vatMinor: toPlnMinor(totals.vatMinor, fx.rate), grossMinor: toPlnMinor(totals.grossMinor, fx.rate) } : null,
     amountInWords: amountInWords(amountDue, inv.currency, inv.language),
@@ -810,6 +839,9 @@ export async function duplicateInvoice(db: Db, id: string, today: string, source
     language: inv.language,
     splitPayment: inv.split_payment,
     saleKind: inv.sale_kind,
+    // The transfer title usually names the copied invoice; the new one starts from its own number.
+    documentTitle: inv.document_title,
+    transferTitle: null,
   }, { source, duplicatedFrom: id });
 }
 

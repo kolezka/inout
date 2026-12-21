@@ -18,7 +18,7 @@
   const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"];
   // Also shown when a line already has a rate, so it stays editable after the seller changes tax form.
   const showLumpSum = $derived(seller?.incomeTaxForm === "lump_sum" || d.lines.some((l: any) => l.lumpSumRate));
-  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
+  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", documentTitle: "", transferTitle: "", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
   let version = $state(0);
   let preview = $state<any>(null);
   let error = $state("");
@@ -48,6 +48,10 @@
   });
   const buyerLanguage = $derived(buyers.find((b) => b.id === d.buyerId)?.language ?? "pl");
   const rates = $derived(d.currency === "PLN" ? RATES : FOREIGN_RATES);
+  // Placeholders show what the document prints when a title is left empty.
+  const docLanguage = $derived(correctionOf?.language ?? (d.language || buyerLanguage));
+  const defaultTitle = $derived(docLanguage === "en" ? (isCorrection ? "Corrective invoice" : "Invoice") : isCorrection ? "Faktura korygująca" : "Faktura VAT");
+  const TITLE_MAX = 120;
   $effect(() => {
     // Switching to a foreign currency drops rates it cannot use.
     if (d.currency !== "PLN") for (const l of d.lines) if (!FOREIGN_RATES.includes(l.vatRate)) l.vatRate = "np I";
@@ -265,6 +269,14 @@
         </div>
       </section>
     {/if}
+    <section>
+      <div class="group-h">Tytuły</div>
+      <div class="group">
+        <div class="row"><label for="dt">Tytuł dokumentu</label><input id="dt" maxlength={TITLE_MAX} placeholder={defaultTitle} bind:value={d.documentTitle} data-testid="invoice-document-title" /></div>
+        <div class="row"><label for="tt">Tytuł przelewu</label><input id="tt" maxlength={TITLE_MAX} placeholder={issuedNumber ?? "numer faktury"} bind:value={d.transferTitle} data-testid="invoice-transfer-title" /></div>
+      </div>
+      <p class="group-f">Puste pola: domyślny tytuł i numer faktury. Tytuł przelewu jest drukowany przy płatności przelewem na konto sprzedawcy, w szablonach, które go pokazują. Do KSeF trafiają bez zmian dane faktury, nie te tytuły.</p>
+    </section>
     {#if correctionOf || d.correctionReason}
       <section>
         <div class="group-h">Przyczyna korekty</div>

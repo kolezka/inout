@@ -51,8 +51,16 @@ const draftFields: Record<string, Schema> = {
   language: { ...language, description: "Document language. Omitted: the buyer's language." },
   splitPayment: { type: "boolean", description: "Mechanizm podzielonej płatności (FA(3) P_18A). Omitted: false on a new draft, the original's on a correction, which cannot change it." },
   saleKind: { type: "string", enum: ["service", "goods"], description: "Omitted: service on a new draft, the original's on a correction, which cannot change it." },
+  documentTitle: {
+    ...nullable(str(120)),
+    description: "Title printed on the document instead of `Faktura VAT` / `Faktura korygująca` (or the English ones). Trimmed; empty, null or omitted means the default. No control characters. Not sent to KSeF.",
+  },
+  transferTitle: {
+    ...nullable(str(120)),
+    description: "Transfer title printed by templates that show one, instead of the invoice number. Trimmed; empty, null or omitted means the number. No control characters. Not sent to KSeF.",
+  },
 };
-const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "saleKind"];
+const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "saleKind", "documentTitle", "transferTitle"];
 const correctionReason = str(500, { minLength: 1 });
 
 const buyerInput = object(
@@ -239,6 +247,8 @@ export const invoices: ModuleSpec = {
       language,
       splitPayment: { type: "boolean" },
       saleKind: { type: "string", enum: ["service", "goods"] },
+      documentTitle: { ...nullable({ type: "string" }), description: "Owner's document title; null prints the default." },
+      transferTitle: { ...nullable({ type: "string" }), description: "Owner's transfer title; null uses the invoice number." },
       fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
       pln: {
         ...nullable(object({ netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } })),
@@ -558,7 +568,7 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Create a draft like this invoice (Wystaw podobną)",
         description:
-          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, split payment and sale kind into a new draft in the same environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
+          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, document title, split payment and sale kind (not the transfer title) into a new draft in the same environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
         operationId: "duplicateInvoice",
         parameters: [pathId("id", "The invoice to copy.")],
         responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 404, 409) },

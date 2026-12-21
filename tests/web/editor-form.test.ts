@@ -27,4 +27,9 @@ describe("invoice editor form", () => {
     const f = formFromInvoice(detail);
     for (const k of ["buyerId", "currency", "issueDate", "saleDate", "dueDate", "placeOfIssue", "paymentMethod", "notes", "splitPayment", "saleKind"]) expect({ k, v: (f as any)[k] }).toEqual({ k, v: (detail as any)[k] });
   });
+
+  test("the titles survive the round trip; none becomes an empty input", () => {
+    expect(formFromInvoice({ ...detail, documentTitle: "Rachunek", transferTitle: "Zamówienie 7" })).toMatchObject({ documentTitle: "Rachunek", transferTitle: "Zamówienie 7" });
+    expect(formFromInvoice({ ...detail, documentTitle: null, transferTitle: null })).toMatchObject({ documentTitle: "", transferTitle: "" });
+  });
 });

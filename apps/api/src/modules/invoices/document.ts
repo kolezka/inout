@@ -54,6 +54,10 @@ export interface DocumentInput {
   splitPayment?: boolean;
   /** Outside production, print the test-environment banner. Default true. */
   testMarking?: boolean;
+  /** Owner's title for this invoice; absent or null prints the default title of its kind. */
+  documentTitle?: string | null;
+  /** Owner's transfer title; absent or null uses the invoice number. */
+  transferTitle?: string | null;
 }
 
 /**
@@ -201,7 +205,7 @@ export function documentView(d: DocumentInput) {
     language: lang,
     currency,
     labels,
-    title: d.kind === "correction" ? L.titleCorrection : L.titleVat,
+    title: d.documentTitle || (d.kind === "correction" ? L.titleCorrection : L.titleVat),
     isCorrection: d.kind === "correction",
     isDraft: draft,
     number: d.number ?? "",
@@ -212,7 +216,7 @@ export function documentView(d: DocumentInput) {
     placeOfIssue: d.placeOfIssue,
     paymentMethod: L.pay[d.paymentMethod] ?? d.paymentMethod,
     // What to put in the transfer title; only when there is an account to pay into.
-    transferTitle: d.paymentMethod === "transfer" && d.seller.bankAccount ? (d.number ?? L.draftHeading) : "",
+    transferTitle: d.paymentMethod === "transfer" && d.seller.bankAccount ? d.transferTitle || (d.number ?? L.draftHeading) : "",
     notes: d.notes,
     splitPayment: d.splitPayment ? L.splitPayment : "",
     // A seller invoicing abroad shows its NIP with the PL prefix, as its EU VAT number.
