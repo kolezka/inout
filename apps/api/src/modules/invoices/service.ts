@@ -497,6 +497,15 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     if (numberingPeriod(series, oldDate) !== numberingPeriod(series, d.issueDate) || formatInvoiceNumber(series, oldDate, 1) !== formatInvoiceNumber(series, d.issueDate, 1))
       throw fail("validation_failed", `The issue date must stay in the numbering period of ${inv.number}; issue a correction instead`, 400, { field: "issueDate" });
 
+    // Payments and corrections are counted in the invoice currency; a new one would reinterpret them.
+    if (d.currency && d.currency !== inv.currency)
+      throw fail("validation_failed", "The currency of an issued invoice cannot change; issue a correction or a new invoice", 400, { field: "currency" });
+    if (inv.kind === "vat") {
+      // A correction draft copied these from the original and issues with them.
+      const [draftKor] = await tx`select 1 from invoices where corrected_invoice_id = ${id} and status = 'draft' limit 1`;
+      const changed = !draftKor ? null : d.buyerId !== inv.buyer_id ? "buyerId" : d.splitPayment !== undefined && d.splitPayment !== inv.split_payment ? "splitPayment" : d.saleKind && d.saleKind !== inv.sale_kind ? "saleKind" : null;
+      if (changed) throw fail("validation_failed", "A correction draft of this invoice keeps the buyer, split payment and sale kind; delete it first", 400, { field: changed });
+    }
     const ch = await draftChange(tx, inv, d);
     // Same currency and rate date: keep the frozen NBP rate instead of looking it up again.
     const oldFx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : undefined;

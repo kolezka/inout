@@ -221,6 +221,34 @@ describe("editing an issued invoice before KSeF", () => {
     expect(Number((await row(inv.id)).amount_due_minor)).toBe(12300);
   });
 
+  test("the currency cannot change: payments and corrections are in the invoice currency", async () => {
+    const us = (await c.post("/api/v1/invoicing/buyers", { name: "US Buyer", taxId: "12-3456789", countryCode: "US", addressLine1: "1 Main St" })).body.id;
+    const np = [{ name: "Consulting", unit: "h", quantity: "1", unitNetPrice: "100.00", vatRate: "np I" }];
+    const inv = await issued({ buyerId: us, lines: np });
+    expect(inv.currency).toBe("PLN");
+    expect((await c.post(`/api/v1/invoicing/invoices/${inv.id}/payments`, { newTransaction: { amountMinor: 10000, occurredAt: "2026-05-12T10:00:00+02:00" } })).status).toBe(201);
+    const d = await detail(inv.id);
+    const r = await edit(d, { buyerId: us, lines: np, currency: "USD" });
+    expect({ status: r.status, code: r.body.error?.code, field: r.body.error?.details?.field }).toEqual({ status: 400, code: "validation_failed", field: "currency" });
+    expect((await detail(inv.id)).currency).toBe("PLN");
+    // Naming the same currency is fine.
+    expect((await edit(d, { buyerId: us, lines: np, currency: "PLN" })).status).toBe(200);
+  });
+
+  test("with a correction draft open, buyer, split payment and sale kind stay as the draft copied them", async () => {
+    const inv = await issued();
+    const k = await c.post(`/api/v1/invoicing/invoices/${inv.id}/corrections`, { ...body(), correctionReason: "Rabat", lines: [line("80.00")] });
+    expect(k.status).toBe(201);
+    for (const [over, field] of [[{ buyerId: otherBuyerId }, "buyerId"], [{ splitPayment: true }, "splitPayment"], [{ saleKind: "goods" }, "saleKind"]] as const) {
+      const r = await edit(await detail(inv.id), over);
+      expect({ field, status: r.status, got: r.body.error?.details?.field }).toEqual({ field, status: 400, got: field });
+    }
+    // Lines and dates may still change; the draft correction recomputes against them.
+    expect((await edit(await detail(inv.id), { lines: [line("120.00")] })).status).toBe(200);
+    expect((await c.del(`/api/v1/invoicing/invoices/${k.body.id}`)).status).toBe(200);
+    expect((await edit(await detail(inv.id), { buyerId: otherBuyerId, splitPayment: true, saleKind: "goods" })).status).toBe(200);
+  });
+
   test("drafts are not edited through this endpoint", async () => {
     const d = await c.post("/api/v1/invoicing/invoices", body());
     frozen(await edit(d.body));
