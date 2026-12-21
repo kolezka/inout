@@ -507,6 +507,58 @@ try {
     await page.waitFor(`${rows} === ${all} && !document.querySelector('.tagx')`);
   });
 
+  await step("desktop: delete a draft, hide an issued invoice with its title, find it under Usunięte and restore it", async () => {
+    await page.click(".sidebar button", "Faktury");
+    await page.click("[data-testid=new-invoice]");
+    await page.waitFor("[...(document.querySelector('[data-testid=buyer]')?.options ?? [])].some((o) => o.textContent.includes('Nabywca E2E'))");
+    await page.eval("(() => { const s = document.querySelector('[data-testid=buyer]'); s.value = [...s.options].find((o) => o.textContent.includes('Nabywca E2E')).value; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+    await page.waitFor("document.querySelector('[data-testid=invoice-document-title]')?.placeholder === 'Faktura VAT'");
+    await page.fill("[data-testid=invoice-document-title]", "Rachunek E2E");
+    await page.fill("[data-testid=line-name]", "Usługa do usunięcia");
+    await page.fill("[data-testid=line-price]", "10.00");
+    await page.click("[data-testid=save-invoice]");
+    await page.waitFor("!!document.querySelector('[data-testid=delete-invoice]') && !!document.querySelector('[data-testid=issue]')");
+    const draftHash = await page.eval<string>("location.hash");
+
+    // A draft: the dialog says it is final, and it is gone afterwards.
+    await page.click("[data-testid=delete-invoice]");
+    await page.waitFor("document.body.textContent.includes('Usunąć szkic?') && document.body.textContent.includes('Tego nie można cofnąć.')");
+    await page.click("[data-testid=confirm-ok]");
+    await page.waitFor("location.hash === '#invoices'");
+    const gone = await page.eval<number>(`fetch('/api/v1/invoicing/invoices/${draftHash.split('/')[1]}').then(r => r.status)`);
+    if (gone !== 404) throw new Error(`deleted draft still answers ${gone}`);
+
+    // An issued, unsent invoice with a custom title: the dialog warns about the numbering gap.
+    await page.click("[data-testid=new-invoice]");
+    await page.waitFor("[...(document.querySelector('[data-testid=buyer]')?.options ?? [])].some((o) => o.textContent.includes('Nabywca E2E'))");
+    await page.eval("(() => { const s = document.querySelector('[data-testid=buyer]'); s.value = [...s.options].find((o) => o.textContent.includes('Nabywca E2E')).value; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+    await page.fill("[data-testid=invoice-document-title]", "Rachunek E2E");
+    await page.fill("[data-testid=line-name]", "Usługa ukryta");
+    await page.fill("[data-testid=line-price]", "10.00");
+    await page.click("[data-testid=save-invoice]");
+    await page.click("[data-testid=issue]");
+    await page.waitFor("/^TEST-FV\\//.test(document.querySelector('[data-testid=invoice-number]')?.textContent ?? '')");
+    const number = (await page.eval<string>("document.querySelector('[data-testid=invoice-number]').textContent")).trim();
+    const id = (await page.eval<string>("location.hash")).split("/")[1];
+    const doc = await page.eval<string>(`fetch('/api/v1/invoicing/invoices/${id}/document').then(r => r.text())`);
+    if (!doc.includes(`<title>Rachunek E2E ${number}</title>`)) throw new Error("custom document title missing from the issued document");
+    await page.click("[data-testid=delete-invoice]");
+    await page.waitFor(`document.body.textContent.includes('Numer ${number} zostanie luką w numeracji')`);
+    await page.click("[data-testid=confirm-ok]");
+    await page.waitFor("document.querySelector('[data-testid=deleted-banner]')?.textContent.includes('Faktura usunięta') && !!document.querySelector('[data-testid=restore]') && !document.querySelector('[data-testid=delete-invoice]') && !document.querySelector('[data-testid=pay-new]')");
+    await layoutCheck(page, 1280);
+
+    await page.click(".sidebar button", "Faktury");
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-list]')");
+    if (await page.eval<boolean>(`document.querySelector('[data-testid=invoice-list]').textContent.includes('${number}')`)) throw new Error("deleted invoice still in the default list");
+    await page.click(".chip", "Usunięte");
+    await page.waitFor(`location.hash === '#invoices?f=deleted' && document.querySelector('[data-testid=deleted-row]')?.textContent.includes('${number}')`);
+    await page.click("[data-testid=restore-row]");
+    await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Brak usuniętych faktur.')");
+    await page.click(".chip", "Wszystkie");
+    await page.waitFor(`document.querySelector('[data-testid=invoice-list]')?.textContent.includes('${number}')`);
+  });
+
   await step("labels, empty state, validation and offline failure", async () => {
     // Every visible form control has an accessible name; icon buttons have aria-label.
     await page.click(".sidebar button", "Pulpit");
