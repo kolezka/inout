@@ -203,7 +203,8 @@ export const invoices: ModuleSpec = {
       reset: numberingReset,
       period: { type: "string", example: "2026", description: "Counter period of `today`: `YYYY`, `YYYY-MM` or `all`." },
       nextNumber: { type: "integer", minimum: 1, description: "Sequence value the counter gives next in `period`." },
-      preview: { type: "string", example: "FV/8/2026", description: "Number the next invoice issued today gets; numbers already held by other invoices are skipped." },
+      preview: { ...nullable({ type: "string" }), example: "FV/8/2026", description: "Number the next invoice issued today gets; numbers already held by other invoices are skipped. Null when none of the next 1000 is free." },
+      previewError: { ...nullable({ type: "string" }), description: "Why `preview` is null; the series needs a higher next number or another format." },
     }),
     NumberingView: object({ environment, today: ref("Date"), series: arrayOf(ref("NumberingSeries")) }),
     InvoiceDetail: object({
@@ -419,7 +420,7 @@ export const invoices: ModuleSpec = {
             ["nextNumber"],
           ),
         ),
-        responses: { 200: jsonResponse(ref("NumberingView")), ...errors(400, 401, 403) },
+        responses: { 200: jsonResponse(ref("NumberingView")), ...errors(400, 401, 403, 409) },
       },
     },
     "/invoicing/fx-preview": {

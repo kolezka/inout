@@ -45,8 +45,8 @@ describe("invoice numbering settings", () => {
     expect(r.status).toBe(200);
     expect(r.body.environment).toBe("test");
     expect(r.body.series).toEqual([
-      { kind: "vat", code: "FV-TEST", format: "TEST-FV/{NR}/{RRRR}", reset: "yearly", period: year, nextNumber: 1, preview: `TEST-FV/1/${year}` },
-      { kind: "correction", code: "KOR-TEST", format: "TEST-KOR/{NR}/{RRRR}", reset: "yearly", period: year, nextNumber: 1, preview: `TEST-KOR/1/${year}` },
+      { kind: "vat", code: "FV-TEST", format: "TEST-FV/{NR}/{RRRR}", reset: "yearly", period: year, nextNumber: 1, preview: `TEST-FV/1/${year}`, previewError: null },
+      { kind: "correction", code: "KOR-TEST", format: "TEST-KOR/{NR}/{RRRR}", reset: "yearly", period: year, nextNumber: 1, preview: `TEST-KOR/1/${year}`, previewError: null },
     ]);
     const inv = await issued();
     expect(inv.number).toBe(`TEST-FV/1/${year}`);
@@ -189,5 +189,34 @@ describe("numbering under concurrency", () => {
       expect(res.map((r) => r.status)).toEqual([200, 200]);
       expect(res[0]!.body.number).not.toBe(res[1]!.body.number);
     }
+  });
+});
+
+describe("numbering when the next numbers are all taken", () => {
+  const reserveRange = (prefix: string) => ctx.db`insert into invoices (kind, status, origin, environment, series_id, number, buyer_id, issue_date, sale_date, due_date,
+    seller_snapshot, buyer_snapshot, totals_snapshot, amount_due_minor, document_sha256)
+    select 'vat', 'issued', 'imported', 'test', null, ${prefix} || n, ${buyerId}, ${today}, ${today}, ${today}, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 0, 'x'
+    from generate_series(1, 1000) n`;
+
+  test("a change with no free number in reach is refused before it is saved", async () => {
+    const before = await vat();
+    await reserveRange("Z-");
+    const r = await c.put("/api/v1/invoicing/numbering/vat", { format: "Z-{NR}", reset: "never", nextNumber: 1 });
+    expect({ status: r.status, code: r.body.error?.code }).toEqual({ status: 409, code: "conflict" });
+    const g = await c.get("/api/v1/invoicing/numbering");
+    expect(g.status).toBe(200);
+    expect(g.body.series[0]).toMatchObject({ format: before.format, reset: before.reset, nextNumber: before.nextNumber });
+    // Past the reserved block it is accepted.
+    expect((await c.put("/api/v1/invoicing/numbering/vat", { format: "Z-{NR}", reset: "never", nextNumber: 1001 })).body.series[0].preview).toBe("Z-1001");
+  });
+
+  test("reading the settings never fails on the scan: no preview, with the reason", async () => {
+    expect((await c.put("/api/v1/invoicing/numbering/vat", { format: "Y-{NR}", reset: "never", nextNumber: 1 })).status).toBe(200);
+    await reserveRange("Y-");
+    const g = await c.get("/api/v1/invoicing/numbering");
+    expect(g.status).toBe(200);
+    expect(g.body.series[0]).toMatchObject({ format: "Y-{NR}", nextNumber: 1, preview: null });
+    expect(g.body.series[0].previewError).toMatch(/1000/);
+    expect(g.body.series[1].previewError).toBeNull();
   });
 });

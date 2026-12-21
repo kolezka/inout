@@ -6,23 +6,31 @@ import { lockNumbering, rule, seriesFor, type Env3 } from "./service.ts";
 export type SeriesKind = "vat" | "correction";
 export const SERIES_KINDS: readonly SeriesKind[] = ["vat", "correction"];
 export const NEXT_NUMBER_MAX = 999_999_999;
+const SCAN = 1000;
+const NO_FREE = `No free number among the next ${SCAN} from the next number; set a higher next number or another format`;
 
-/** First number from `from` on that no invoice of the environment holds yet; the issue step skips the same way. */
-async function firstFree(db: Db, env: Env3, s: SeriesFormat, date: string, from: number): Promise<string> {
-  for (let n = from; n < from + 1000; n++) {
+/** First number from `from` on that no invoice of the environment holds yet, or null; the issue step skips the same way. */
+async function firstFree(db: Db, env: Env3, s: SeriesFormat, date: string, from: number): Promise<string | null> {
+  for (let n = from; n < from + SCAN; n++) {
     const number = formatInvoiceNumber(s, date, n);
     const [taken] = await db`select 1 from invoices where environment = ${env} and number = ${number}`;
     if (!taken) return number;
   }
-  throw fail("conflict", "No free invoice number found in this series", 409);
+  return null;
+}
+
+async function nextOf(db: Db, seriesId: string, period: string): Promise<number> {
+  const [ctr] = await db`select last_value from numbering_counters where series_id = ${seriesId} and period = ${period}`;
+  return (ctr ? Number(ctr.last_value) : 0) + 1;
 }
 
 async function seriesView(db: Db, env: Env3, kind: SeriesKind, today: string) {
   const s = await seriesFor(db, kind, env);
   const period = numberingPeriod(s, today);
-  const [ctr] = await db`select last_value from numbering_counters where series_id = ${s.id} and period = ${period}`;
-  const nextNumber = (ctr ? Number(ctr.last_value) : 0) + 1;
-  return { kind, code: s.code as string, format: s.format as string, reset: s.reset as NumberingReset, period, nextNumber, preview: await firstFree(db, env, s, today, nextNumber) };
+  const nextNumber = await nextOf(db, s.id, period);
+  // Reading the settings never fails on the scan, so the owner can still open the page and fix it.
+  const preview = await firstFree(db, env, s, today, nextNumber);
+  return { kind, code: s.code as string, format: s.format as string, reset: s.reset as NumberingReset, period, nextNumber, preview, previewError: preview ? null : NO_FREE };
 }
 
 export async function numberingView(db: Db, env: Env3, today: string) {
@@ -54,12 +62,13 @@ export async function updateNumbering(db: Db, env: Env3, kind: SeriesKind, input
     await lockNumbering(tx, env);
     const s = await seriesFor(tx, kind, env);
     await tx`update numbering_series set format = ${input.format}, reset = ${input.reset} where id = ${s.id}`;
+    const period = numberingPeriod(input, today);
     if (input.nextNumber !== undefined) {
-      // Same row lock the issue step takes, so a concurrent issue sees either the old or the new counter.
-      const period = numberingPeriod(input, today);
       await tx`insert into numbering_counters (series_id, period, last_value) values (${s.id}, ${period}, ${input.nextNumber - 1})
         on conflict (series_id, period) do update set last_value = excluded.last_value`;
     }
+    // Checked before commit: a change that leaves no number to issue is not saved.
+    if (!(await firstFree(tx, env, input, today, input.nextNumber ?? (await nextOf(tx, s.id, period))))) throw fail("conflict", NO_FREE, 409, { field: "nextNumber" });
   });
   return numberingView(db, env, today);
 }

@@ -3,7 +3,7 @@
   import { get, put, errorText } from "../../lib/api.ts";
   import { formatInvoiceNumber, validateNumberFormat, type NumberingReset } from "../../../../../packages/domain/src/invoices.ts";
 
-  type Series = { kind: "vat" | "correction"; code: string; format: string; reset: NumberingReset; period: string; nextNumber: number; preview: string };
+  type Series = { kind: "vat" | "correction"; code: string; format: string; reset: NumberingReset; period: string; nextNumber: number; preview: string | null; previewError: string | null };
   type Form = { format: string; reset: NumberingReset; next: string };
 
   let view = $state<{ today: string; series: Series[] } | null>(null);
@@ -27,6 +27,7 @@
   }
   onMount(load);
 
+  const NO_FREE = "Wszystkie z 1000 kolejnych numerów są już zajęte. Ustaw wyższy następny numer albo inny format.";
   const MESSAGES: [RegExp, string][] = [
     [/required/, "Podaj format numeru."],
     [/at most/, "Format może mieć najwyżej 64 znaki."],
@@ -36,6 +37,7 @@
     [/exactly one/, "Format musi zawierać dokładnie jeden znacznik {NR}."],
     [/yearly series/, "Numeracja roczna wymaga {RRRR} lub {RR}."],
     [/monthly series/, "Numeracja miesięczna wymaga {MM} oraz {RRRR} lub {RR}."],
+    [/No free number/, NO_FREE],
   ];
   function polish(m: string): string {
     for (const [re, pl] of MESSAGES) {
@@ -85,6 +87,7 @@
       <form class="card sform mt" onsubmit={(e) => save(e, s)} data-testid="numbering-{s.kind}">
         <div class="sgrid">
           <p class="sf full headline">{TITLE[s.kind]}</p>
+          {#if s.previewError}<p class="sf full footnote" style="color:var(--bad)" role="alert" data-testid="numbering-error-{s.kind}">{NO_FREE}</p>{/if}
           <div class="sf full">
             <label for="nf-{s.kind}">Format numeru</label>
             <input id="nf-{s.kind}" bind:value={f.format} maxlength="64" autocapitalize="characters" spellcheck="false" data-testid="numbering-format-{s.kind}" />
