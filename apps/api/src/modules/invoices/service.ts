@@ -530,6 +530,11 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
       await tx`update ksef_submissions set xml = ${xml}, xml_sha256_b64 = ${hash}, updated_at = now() where id = ${sub.id}`;
     }
     await recordEvent(tx, id, "edited", opts.source);
+    // The public link was handed to the old buyer; it must not show the invoice of another one.
+    if (d.buyerId !== inv.buyer_id) {
+      const dropped = await tx`delete from invoice_shares where invoice_id = ${id} returning invoice_id`;
+      if (dropped.length) await recordEvent(tx, id, "share_disabled", opts.source);
+    }
   });
 }
 

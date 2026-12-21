@@ -249,6 +249,27 @@ describe("editing an issued invoice before KSeF", () => {
     expect((await edit(await detail(inv.id), { buyerId: otherBuyerId, splitPayment: true, saleKind: "goods" })).status).toBe(200);
   });
 
+  test("a new buyer turns the public link off; other edits keep it", async () => {
+    const inv = await issued();
+    const share = await c.post(`/api/v1/invoicing/invoices/${inv.id}/share`);
+    expect(share.status).toBe(201);
+    const path = new URL(share.body.url).pathname;
+    expect((await c.get(path)).status).toBe(200);
+
+    expect((await edit(await detail(inv.id), { lines: [line("110.00")] })).status).toBe(200);
+    const same = await c.get(path);
+    expect(same.status).toBe(200);
+    expect(same.body).toContain("135,30");
+
+    const r = await edit(await detail(inv.id), { buyerId: otherBuyerId });
+    expect(r.status).toBe(200);
+    const gone = await c.get(path);
+    expect(String(gone.body)).not.toContain("Drugi Nabywca");
+    expect(gone.status).toBe(404);
+    expect(r.body.share).toEqual({ active: false, createdAt: null });
+    expect(r.body.events.slice(0, 2).map((e: any) => e.kind).sort()).toEqual(["edited", "share_disabled"]);
+  });
+
   test("drafts are not edited through this endpoint", async () => {
     const d = await c.post("/api/v1/invoicing/invoices", body());
     frozen(await edit(d.body));
