@@ -61,6 +61,26 @@ export interface DraftInput {
   /** Omitted: off / service on a new draft, the original's on a correction. */
   splitPayment?: boolean;
   saleKind?: SaleKind;
+  /** Null: the default title of the invoice kind in the document language. */
+  documentTitle: string | null;
+  /** Null: the invoice number. */
+  transferTitle: string | null;
+}
+
+export const TITLE_MAX = 120;
+// C0 and C1 controls plus line and paragraph separators: a title is one printed line.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+/** Optional one-line title: trimmed, empty means none. */
+function titleInput(o: any, field: string): string | null {
+  const v = o?.[field];
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string") throw fail("validation_failed", `${field} must be a string`, 400, { field });
+  const t = v.trim();
+  if (!t) return null;
+  if (t.length > TITLE_MAX) throw fail("validation_failed", `${field} is longer than ${TITLE_MAX} characters`, 400, { field });
+  if (CONTROL.test(t)) throw fail("validation_failed", `${field} cannot contain control characters`, 400, { field });
+  return t;
 }
 
 export type SaleKind = "service" | "goods";
@@ -87,6 +107,8 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     notes,
     lines: o.lines.map((l: any) => ({ name: String(l?.name ?? ""), unit: String(l?.unit ?? ""), quantity: String(l?.quantity ?? ""), unitNetPrice: String(l?.unitNetPrice ?? ""), vatRate: String(l?.vatRate ?? ""), lumpSumRate: lumpSumRateInput(l?.lumpSumRate) })),
     templateId: o.templateId ? uuid(o.templateId, "templateId") : null,
+    documentTitle: titleInput(o, "documentTitle"),
+    transferTitle: titleInput(o, "transferTitle"),
   };
   if (o.currency !== undefined && o.currency !== null) {
     if (!isInvoiceCurrency(o.currency)) throw fail("validation_failed", "currency must be PLN or USD", 400, { field: "currency" });
@@ -153,7 +175,7 @@ export async function seriesFor(tx: Db, kind: "vat" | "correction", env: Env3) {
 /** Totals the correction starts from: the latest issued state of the original, leaving out the correction itself. */
 async function currentStateOf(tx: Db, originalId: string, exceptId: string | null = null): Promise<InvoiceTotals> {
   const [lastCorr] = await tx`
-    select totals_snapshot from invoices where corrected_invoice_id = ${originalId} and status = 'issued' and id is distinct from ${exceptId}
+    select totals_snapshot from invoices where corrected_invoice_id = ${originalId} and status = 'issued' and deleted_at is null and id is distinct from ${exceptId}
     order by issued_at desc limit 1`;
   if (lastCorr) return lastCorr.totals_snapshot.after as InvoiceTotals;
   const [orig] = await tx`select totals_snapshot from invoices where id = ${originalId}`;
@@ -185,8 +207,9 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: Create
     let splitPayment = d.splitPayment ?? false;
     let saleKind: SaleKind = d.saleKind ?? "service";
     if (correctedId) {
-      const [orig] = await tx`select kind, status, origin, buyer_id, environment, currency, language, split_payment, sale_kind from invoices where id = ${correctedId} for update`;
+      const [orig] = await tx`select kind, status, origin, buyer_id, environment, currency, language, split_payment, sale_kind, deleted_at from invoices where id = ${correctedId} for update`;
       if (!orig || orig.status !== "issued") throw fail("validation_failed", "Only issued invoices can be corrected", 400);
+      refuseDeleted(orig);
       if (orig.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app; correct it where it was issued", 422);
       if (orig.kind !== "vat") throw fail("invoice_type_unsupported", "Correct the original invoice, not a correction", 422);
       if (orig.buyer_id !== d.buyerId) throw fail("invoice_type_unsupported", "Changing the buyer by correction is not supported", 422);
@@ -210,8 +233,8 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: Create
     const totals = rule(() => computeLines(lines));
     draftRules(totals, currency, b.kind);
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind, document_title, transfer_title)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind}, ${d.documentTitle}, ${d.transferTitle})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
     await recordEvent(tx, inv.id, "created", opts.source);
@@ -242,7 +265,8 @@ async function draftChange(tx: Db, inv: any, d: DraftInput) {
 async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput, ch: Awaited<ReturnType<typeof draftChange>>) {
   await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${ch.currency}, language = ${ch.language}, split_payment = ${ch.splitPayment}, sale_kind = ${ch.saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
     place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
-    correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId}, updated_at = now()
+    correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId},
+    document_title = ${d.documentTitle}, transfer_title = ${d.transferTitle}, updated_at = now()
     where id = ${id}`;
   await writeLines(tx, id, ch.totals.lines);
 }
@@ -259,9 +283,66 @@ export async function updateDraft(db: Db, id: string, version: number, d: DraftI
   });
 }
 
-export async function deleteDraft(db: Db, id: string) {
-  const rows = await db`delete from invoices where id = ${id} and status = 'draft' returning id`;
-  if (!rows.length) throw fail("invoice_frozen", "Only drafts can be deleted", 409);
+/** A deleted invoice is read-only until it is restored. */
+export function refuseDeleted(inv: { deleted_at?: unknown }) {
+  if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
+}
+
+/**
+ * A draft is removed. An issued invoice is hidden (deleted_at): its number stays taken and its KSeF record and
+ * document stay. Refused while KSeF delivery is under way or a correction of it exists; a queued submission the
+ * worker has not claimed is cancelled, and the public link is dropped.
+ */
+export async function deleteInvoice(db: Db, id: string, source: EventSource): Promise<{ mode: "draft" | "issued" }> {
+  return db.begin(async (tx) => {
+    const [inv] = await tx`select id, status, deleted_at from invoices where id = ${id} for update`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    if (inv.status === "draft") {
+      await tx`delete from invoices where id = ${id}`;
+      return { mode: "draft" as const };
+    }
+    if (inv.deleted_at) return { mode: "issued" as const };
+    const [kor] = await tx`select 1 from invoices where corrected_invoice_id = ${id} and deleted_at is null limit 1`;
+    if (kor) throw fail("invoice_has_corrections", "This invoice has corrections; delete them first", 409);
+    // Same lock as the issued edit: a worker claim waits for this transaction, and a claimed submission is refused.
+    const [sub] = await tx`select id, state, session_reference from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub) {
+      if (sub.state === "submitted" || (sub.state === "queued" && sub.session_reference))
+        throw fail("ksef_in_flight", "The invoice is being sent to KSeF; wait for the outcome before deleting it", 409);
+      if (sub.state === "needs_reconciliation") throw fail("ksef_in_flight", "KSeF delivery of this invoice needs operator review; resolve it before deleting", 409);
+      if (sub.state === "queued") {
+        await tx`update ksef_submissions set cancelled_at = now(), updated_at = now() where id = ${sub.id}`;
+        await tx`update jobs set state = 'done', locked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + sub.id}`;
+        await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'cancelled')`;
+      }
+    }
+    await tx`update invoices set deleted_at = now() where id = ${id}`;
+    const dropped = await tx`delete from invoice_shares where invoice_id = ${id} returning invoice_id`;
+    if (dropped.length) await recordEvent(tx, id, "share_disabled", source);
+    await recordEvent(tx, id, "deleted", source);
+    return { mode: "issued" as const };
+  });
+}
+
+/** Undoes a delete. A KSeF submission the delete cancelled is queued again with its frozen XML. */
+export async function restoreInvoice(db: Db, id: string, source: EventSource) {
+  return db.begin(async (tx) => {
+    const [inv] = await tx`select id, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    if (!inv.deleted_at) return;
+    if (inv.corrected_invoice_id) {
+      const [orig] = await tx`select deleted_at from invoices where id = ${inv.corrected_invoice_id} for update`;
+      if (orig.deleted_at) throw fail("invoice_deleted", "The corrected invoice is deleted; restore it first", 409);
+    }
+    await tx`update invoices set deleted_at = null where id = ${id}`;
+    const [sub] = await tx`select id, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at) {
+      await tx`update ksef_submissions set cancelled_at = null, updated_at = now() where id = ${sub.id}`;
+      await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + sub.id}`;
+      await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'requeued')`;
+    }
+    await recordEvent(tx, id, "restored", source);
+  });
 }
 
 function sellerSnap(s: any): PartySnapshot {
@@ -330,6 +411,8 @@ export async function buildPreview(db: Db, id: string) {
     language: inv.language,
     splitPayment: inv.split_payment,
     testMarking: await testMarking(db),
+    documentTitle: inv.document_title,
+    transferTitle: inv.transfer_title,
   }, tpl.compiled);
 }
 
@@ -414,6 +497,8 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     fx: p.fx,
     splitPayment: inv.split_payment,
     testMarking: await testMarking(tx),
+    documentTitle: inv.document_title,
+    transferTitle: inv.transfer_title,
   }, tpl.compiled);
   const sha = createHash("sha256").update(html).digest("hex");
   const fx = p.fx;
@@ -469,20 +554,21 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
  */
 export async function issuedEditBlocker(tx: Db, inv: any, lock: boolean): Promise<string | null> {
   if (inv.status !== "issued") return "Only issued invoices are edited this way; save the draft instead";
+  if (inv.deleted_at) return "This invoice is deleted; restore it first";
   if (inv.origin === "imported") return "This invoice was issued outside the app; it cannot be edited here";
   const [sub] = lock
     ? await tx`select id, state, session_reference, invoice_reference from ksef_submissions where invoice_id = ${inv.id} for update`
     : await tx`select id, state, session_reference, invoice_reference from ksef_submissions where invoice_id = ${inv.id}`;
   if (sub) {
-    // The enqueue step writes one operator/queued row; any other attempt means the worker has started.
-    const [tried] = await tx`select 1 from ksef_attempts where submission_id = ${sub.id} and not (kind = 'operator' and outcome = 'queued') limit 1`;
+    // The enqueue, delete and restore steps write operator rows; any other attempt means the worker has started.
+    const [tried] = await tx`select 1 from ksef_attempts where submission_id = ${sub.id} and not (kind = 'operator' and outcome in ('queued', 'cancelled', 'requeued')) limit 1`;
     if (sub.state !== "queued" || sub.session_reference || sub.invoice_reference || tried) return "The invoice has already been sent to KSeF; issue a correction instead";
   }
   if (inv.kind === "vat") {
-    const [kor] = await tx`select 1 from invoices where corrected_invoice_id = ${inv.id} and status = 'issued' limit 1`;
+    const [kor] = await tx`select 1 from invoices where corrected_invoice_id = ${inv.id} and status = 'issued' and deleted_at is null limit 1`;
     if (kor) return "A correction of this invoice has been issued; issue another correction instead";
   } else {
-    const [later] = await tx`select 1 from invoices where corrected_invoice_id = ${inv.corrected_invoice_id} and status = 'issued' and id <> ${inv.id} and issued_at > ${inv.issued_at} limit 1`;
+    const [later] = await tx`select 1 from invoices where corrected_invoice_id = ${inv.corrected_invoice_id} and status = 'issued' and deleted_at is null and id <> ${inv.id} and issued_at > ${inv.issued_at} limit 1`;
     if (later) return "A later correction of the same invoice has been issued; correct that one instead";
   }
   return null;
@@ -498,6 +584,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     // A correction's later-correction check and its starting state both depend on the original: hold it first.
     if (inv.corrected_invoice_id) await tx`select id from invoices where id = ${inv.corrected_invoice_id} for update`;
+    refuseDeleted(inv);
     const blocked = await issuedEditBlocker(tx, inv, true);
     if (blocked) throw fail("invoice_frozen", blocked, 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
@@ -555,7 +642,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
 export async function settlementOf(tx: Db, originalId: string) {
   const [r] = await tx`
     select i.currency, i.amount_due_minor
-      + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0) as due,
+      + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued' and c.deleted_at is null), 0) as due,
       coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid
     from invoices i where i.id = ${originalId}`;
   const due = Number(r.due);
@@ -580,8 +667,9 @@ export async function addPayment(db: Db, invoiceId: string, p: PaymentInput, sou
 /** addPayment inside a caller's transaction, so a bank row and its payment commit together. */
 export async function addPaymentIn(tx: Db, invoiceId: string, p: PaymentInput, source: EventSource, txSource: "invoice_payment" | "bank" = "invoice_payment") {
   // Lock order: invoice, then transaction. Every allocation path follows it.
-  const [inv] = await tx`select id, kind, status, number, currency from invoices where id = ${invoiceId} for update`;
+  const [inv] = await tx`select id, kind, status, number, currency, deleted_at from invoices where id = ${invoiceId} for update`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
+  refuseDeleted(inv);
   if (inv.status !== "issued") throw fail("validation_failed", "Payments can only be recorded for issued invoices", 400);
   if (inv.kind !== "vat") throw fail("validation_failed", "Record payments against the original invoice", 400);
   const s = await settlementOf(tx, invoiceId);
@@ -635,7 +723,8 @@ export async function addPaymentIn(tx: Db, invoiceId: string, p: PaymentInput, s
 
 export async function removePayment(db: Db, invoiceId: string, paymentId: string, source: EventSource) {
   return db.begin(async (tx) => {
-    await tx`select id from invoices where id = ${invoiceId} for update`;
+    const [inv] = await tx`select deleted_at from invoices where id = ${invoiceId} for update`;
+    if (inv) refuseDeleted(inv);
     const rows = await tx`delete from invoice_payments where id = ${paymentId} and invoice_id = ${invoiceId} returning id`;
     if (!rows.length) throw fail("not_found", "Payment not found", 404);
     await recordEvent(tx, invoiceId, "payment_removed", source);
@@ -645,7 +734,7 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
-    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, u.id as source_upload_id
+    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     where i.id = ${id}`;
@@ -655,7 +744,7 @@ export async function invoiceDetail(db: Db, id: string) {
   const payments = await db`
     select p.id, p.amount_minor, p.settled_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor
     from invoice_payments p join transactions t on t.id = p.transaction_id where p.invoice_id = ${id} order by t.occurred_at`;
-  const corrections = await db`select id, number, status, amount_due_minor from invoices where corrected_invoice_id = ${id} order by created_at`;
+  const corrections = await db`select id, number, status, amount_due_minor from invoices where corrected_invoice_id = ${id} and deleted_at is null order by created_at`;
   const [share] = await db`select created_at from invoice_shares where invoice_id = ${id}`;
   const settle = inv.status === "issued" && inv.kind === "vat" ? await settlementOf(db, id) : null;
   const totals = inv.status === "issued" ? inv.totals_snapshot : liveTotals;
@@ -671,6 +760,7 @@ export async function invoiceDetail(db: Db, id: string) {
     environment: inv.environment,
     number: inv.number,
     version: inv.version,
+    deletedAt: inv.deleted_at ? new Date(inv.deleted_at).toISOString() : null,
     // Drafts always; an issued invoice only until KSeF delivery starts or a correction builds on it.
     editable: inv.status === "draft" || (await issuedEditBlocker(db, inv, false)) === null,
     buyerId: inv.buyer_id,
@@ -687,6 +777,8 @@ export async function invoiceDetail(db: Db, id: string) {
     language: inv.language,
     splitPayment: inv.split_payment as boolean,
     saleKind: inv.sale_kind as SaleKind,
+    documentTitle: (inv.document_title ?? null) as string | null,
+    transferTitle: (inv.transfer_title ?? null) as string | null,
     fx,
     pln: fx ? { netMinor: toPlnMinor(totals.netMinor, fx.rate), vatMinor: toPlnMinor(totals.vatMinor, fx.rate), grossMinor: toPlnMinor(totals.grossMinor, fx.rate) } : null,
     amountInWords: amountInWords(amountDue, inv.currency, inv.language),
@@ -707,7 +799,7 @@ export async function invoiceDetail(db: Db, id: string) {
     settlement: settle,
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
-    ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null },
+    ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
     attachments: (await db`select id, file_name, file_mime, file_size, created_at from invoice_attachments where invoice_id = ${id} order by created_at, id`).map((a: any) => ({
       id: a.id,
       fileName: a.file_name,
@@ -725,6 +817,7 @@ export async function invoiceDetail(db: Db, id: string) {
 export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource): Promise<string> {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
+  refuseDeleted(inv);
   if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "A correction cannot be duplicated; duplicate the original invoice", 409);
   if (inv.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app and cannot be duplicated", 409);
   const lines = await loadLines(db, id);
@@ -746,17 +839,23 @@ export async function duplicateInvoice(db: Db, id: string, today: string, source
     language: inv.language,
     splitPayment: inv.split_payment,
     saleKind: inv.sale_kind,
+    // The transfer title usually names the copied invoice; the new one starts from its own number.
+    documentTitle: inv.document_title,
+    transferTitle: null,
   }, { source, duplicatedFrom: id });
 }
 
-export async function listInvoices(db: Db) {
+/** Invoices in use by default; `deleted` lists only the deleted ones instead. */
+export async function listInvoices(db: Db, opts: { deleted?: boolean } = {}) {
+  const deleted = opts.deleted ?? false;
   const rows = await db`
     select i.id, i.kind, i.status, i.origin, i.environment, i.number, i.issue_date, i.due_date, i.amount_due_minor, i.corrected_invoice_id, i.currency, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name,
       (select u.id from received_invoices u where u.invoice_id = i.id) as source_upload_id,
       coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
-      i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued'), 0) as due,
-      k.state as ksef_state
+      i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued' and c.deleted_at is null), 0) as due,
+      k.state as ksef_state, i.deleted_at
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
+    where (i.deleted_at is not null) = ${deleted}
     order by i.created_at desc limit 500`;
   return rows.map((r: any) => {
     const due = r.due == null ? null : Number(r.due);
@@ -778,6 +877,7 @@ export async function listInvoices(db: Db) {
       settlementStatus: s?.status ?? null,
       remainingMinor: s?.remainingMinor ?? null,
       ksefState: r.ksef_state ?? "not_sent",
+      deletedAt: r.deleted_at ? new Date(r.deleted_at).toISOString() : null,
     };
   });
 }

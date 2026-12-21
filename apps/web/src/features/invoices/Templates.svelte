@@ -130,7 +130,7 @@
   }
 
   const FIELDS = [
-    ["{{number}}", "numer faktury"], ["{{title}}", "Faktura VAT / korygująca"], ["{{issueDate}} {{saleDate}} {{dueDate}}", "daty"],
+    ["{{number}}", "numer faktury"], ["{{title}}", "tytuł z faktury albo Faktura VAT / korygująca"], ["{{#transferTitle}}{{transferTitle}}{{/transferTitle}}", "tytuł przelewu (z faktury albo jej numer)"], ["{{issueDate}} {{saleDate}} {{dueDate}}", "daty"],
     ["{{placeOfIssue}} {{paymentMethod}} {{notes}}", "miejsce, płatność, uwagi"], ["{{seller.name}} {{seller.nip}} {{seller.addressLine1}} {{seller.addressLine2}} {{seller.bankAccount}} {{seller.bankName}} {{seller.swift}} {{seller.email}}", "sprzedawca"],
     ["{{buyer.name}} {{buyer.nip}} {{buyer.addressLine1}} {{buyer.addressLine2}}", "nabywca"], ["{{#lines}}{{@index}} {{name}} {{quantity}} {{unit}} {{unitNetPrice}} {{vatRate}} {{net}} {{lumpSumRate}}{{/lines}}", "pozycje (pętla); lumpSumRate tylko przy ryczałcie"],
     ["{{#rates}}{{rate}} {{net}} {{vat}} {{gross}}{{/rates}}", "sumy według stawek"], ["{{totals.net}} {{totals.vat}} {{totals.gross}}", "sumy"], ["{{amountDue.label}}: {{amountDue.value}}", "do zapłaty / do zwrotu"], ["{{amountInWords}}", "kwota słownie"], ["{{#splitPayment}}{{splitPayment}}{{/splitPayment}}", "mechanizm podzielonej płatności"],
