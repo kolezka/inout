@@ -6,7 +6,7 @@ import { computeLines, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATE
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
-import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, duplicateInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteDraft, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, updateDraft } from "./service.ts";
 import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -226,6 +226,19 @@ export function invoiceRoutes() {
     const d = parseDraft(o, k.kind);
     d.buyerId = uuid(d.buyerId, "buyerId");
     await updateDraft(deps.db, id, ver(o), d);
+    return c.json(await invoiceDetail(deps.db, id));
+  });
+
+  // Same body as the draft save. Only for an issued invoice not yet sent to KSeF; it keeps its number.
+  r.put("/invoices/:id/issued", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    const o = obj(await c.req.json().catch(() => null));
+    const [k] = await deps.db`select kind from invoices where id = ${id}`;
+    if (!k) throw fail("not_found", "Invoice not found", 404);
+    const d = parseDraft(o, k.kind);
+    d.buyerId = uuid(d.buyerId, "buyerId");
+    await editIssuedInvoice(deps.db, id, ver(o), d, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id));
   });
 

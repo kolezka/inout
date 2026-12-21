@@ -5,6 +5,7 @@ import type { Db } from "../../db.ts";
 export type EventKind =
   | "created"
   | "issued"
+  | "edited"
   | "duplicated"
   | "ksef_sent"
   | "ksef_accepted"

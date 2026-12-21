@@ -213,6 +213,10 @@ export const invoices: ModuleSpec = {
       environment,
       number: nullable({ type: "string" }),
       version: { type: "integer" },
+      editable: {
+        type: "boolean",
+        description: "Drafts: always. Issued: true while it can still be changed with `PUT /invoicing/invoices/{id}/issued` (made in the app, not yet picked up for KSeF delivery, no later issued correction).",
+      },
       origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
       sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
       buyerId: ref("Uuid"),
@@ -276,7 +280,7 @@ export const invoices: ModuleSpec = {
     InvoiceEvent: object({
       kind: {
         type: "string",
-        enum: ["created", "issued", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed"],
+        enum: ["created", "issued", "edited", "duplicated", "ksef_sent", "ksef_accepted", "ksef_rejected", "pdf_downloaded", "html_downloaded", "payment_added", "payment_removed", "share_enabled", "share_disabled", "attachment_added", "attachment_removed"],
       },
       source: { type: "string", enum: ["web", "api", "worker"], description: "web: a browser session; api: another authenticated client; worker: the KSeF worker." },
       at: ref("Instant"),
@@ -498,6 +502,18 @@ export const invoices: ModuleSpec = {
         operationId: "deleteInvoiceDraft",
         parameters: [pathId()],
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 409) },
+      },
+    },
+    "/invoicing/invoices/{id}/issued": {
+      put: {
+        tags,
+        summary: "Edit an issued invoice not yet sent to KSeF",
+        description:
+          "Same body as the draft save. Allowed while `editable` is true: an invoice made in the app, with no KSeF submission or one still queued that the worker has not picked up, and no later issued correction. Otherwise 409 `invoice_frozen`; issue a correction instead. The number, issue time and seller snapshot stay; buyer, dates and lines come from the body. The document, its hash and a queued FA(3) XML are rebuilt and an `edited` event is recorded. An issue date in another numbering period than the number returns 400 (`field: issueDate`). Payments above the new amount due return 409 `over_allocation`.",
+        operationId: "editIssuedInvoice",
+        parameters: [pathId()],
+        requestBody: jsonBody({ allOf: [ref("InvoiceDraftInput"), object({ version, correctionReason }, ["correctionReason"])] }),
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409, 422, 503) },
       },
     },
     "/invoicing/invoices/{id}/corrections": {
