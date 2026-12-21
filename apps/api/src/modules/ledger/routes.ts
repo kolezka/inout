@@ -5,9 +5,9 @@ import { fail, obj, oneOf, parseTransactionInput, str, uuid } from "../../../../
 import { CATEGORY_CODE_RE } from "../../../../../packages/domain/src/categories.ts";
 import { DIRECTIONS } from "../../../../../packages/domain/src/ledger.ts";
 import { createCategory, listCategories, setArchived, updateCategory } from "./categories.ts";
-import { periodMonth, previousPeriod } from "../../../../../packages/domain/src/period.ts";
+import { periodMonth } from "../../../../../packages/domain/src/period.ts";
 import { periodQuery } from "./period-query.ts";
-import { insertTransaction, listTransactions, openReceivables, periodSummary, toApiTransaction, updateTransaction, voidTransaction } from "./service.ts";
+import { insertTransaction, listTransactions, summaryWithComparison, toApiTransaction, transactionDetail, updateTransaction, voidTransaction } from "./service.ts";
 
 function version(o: Record<string, unknown>) {
   const v = o.version;
@@ -69,14 +69,7 @@ export function ledgerRoutes() {
 
   r.get("/transactions/:id", async (c) => {
     const id = uuid(c.req.param("id"), "id");
-    const db = c.get("deps").db;
-    const [row] = await db`
-      select t.*, c.code as category_code,
-        (select coalesce(sum(p.amount_minor), 0) from invoice_payments p where p.transaction_id = t.id) as allocated_minor
-      from transactions t left join categories c on c.id = t.category_id where t.id = ${id}`;
-    if (!row) throw fail("not_found", "Transaction not found", 404);
-    const audit = await db`select action, before, after, at from transaction_audit where transaction_id = ${id} order by id`;
-    return c.json({ ...toApiTransaction(row), audit });
+    return c.json(await transactionDetail(c.get("deps").db, id));
   });
 
   r.put("/transactions/:id", async (c) => {
@@ -100,22 +93,7 @@ export function ledgerRoutes() {
     const period = periodQuery(c.req.query(), deps.config.now?.() ?? new Date());
     const s = c.req.query("scope");
     if (s !== undefined && s !== "personal" && s !== "business") throw fail("validation_failed", "scope must be personal or business", 400, { field: "scope" });
-    const prev = previousPeriod(period);
-    const [cur, before, receivables] = await Promise.all([periodSummary(deps.db, period, s), periodSummary(deps.db, prev, s), openReceivables(deps.db)]);
-    // Comparison and receivables are computed here so the browser never does money arithmetic.
-    const byCategory = cur.byCategory.map((r) => {
-      const p = before.byCategory.find((b) => b.direction === r.direction && b.categoryCode === r.categoryCode)?.amountMinor ?? 0;
-      return { ...r, previousMinor: p, deltaMinor: r.amountMinor - p, deltaPercent: p === 0 ? null : Math.round(((r.amountMinor - p) / p) * 100) };
-    });
-    return c.json({
-      ...cur,
-      scope: s ?? null,
-      previousFrom: prev.from,
-      previousTo: prev.to,
-      previousMonth: periodMonth(prev),
-      byCategory,
-      openReceivables: receivables,
-    });
+    return c.json(await summaryWithComparison(deps.db, period, s));
   });
 
   return r;

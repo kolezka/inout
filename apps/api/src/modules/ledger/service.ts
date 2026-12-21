@@ -1,7 +1,7 @@
 import type { Db } from "../../db.ts";
 import { fail, type TransactionInput } from "../../../../../packages/contracts/src/index.ts";
 import { TIME_ZONE } from "../../../../../packages/domain/src/ledger.ts";
-import { addDays, periodMonth, type Period } from "../../../../../packages/domain/src/period.ts";
+import { addDays, periodMonth, previousPeriod, type Period } from "../../../../../packages/domain/src/period.ts";
 
 export type Tx = Db; // Bun SQL transaction handles share the tagged-template interface.
 
@@ -216,4 +216,35 @@ export async function openReceivables(db: Db): Promise<Receivables> {
   const byCurrency: Receivables["byCurrency"] = rows.map((r: any) => ({ currency: r.currency as string, count: r.n as number, remainingMinor: Number(r.total) }));
   const pln = byCurrency.find((r) => r.currency === "PLN");
   return { count: pln?.count ?? 0, remainingMinor: pln?.remainingMinor ?? 0, byCurrency };
+}
+
+/** One entry with its category code, the amount allocated to invoices and the audit trail. */
+export async function transactionDetail(db: Db, id: string) {
+  const [row] = await db`
+    select t.*, c.code as category_code,
+      (select coalesce(sum(p.amount_minor), 0) from invoice_payments p where p.transaction_id = t.id) as allocated_minor
+    from transactions t left join categories c on c.id = t.category_id where t.id = ${id}`;
+  if (!row) throw fail("not_found", "Transaction not found", 404);
+  const audit = await db`select action, before, after, at from transaction_audit where transaction_id = ${id} order by id`;
+  return { ...toApiTransaction(row), audit };
+}
+
+/** Period totals compared with the previous period of the same length, plus open receivables. */
+export async function summaryWithComparison(db: Db, period: Period, scope?: "personal" | "business") {
+  const prev = previousPeriod(period);
+  const [cur, before, receivables] = await Promise.all([periodSummary(db, period, scope), periodSummary(db, prev, scope), openReceivables(db)]);
+  // Comparison and receivables are computed here so no client ever does money arithmetic.
+  const byCategory = cur.byCategory.map((r) => {
+    const p = before.byCategory.find((b) => b.direction === r.direction && b.categoryCode === r.categoryCode)?.amountMinor ?? 0;
+    return { ...r, previousMinor: p, deltaMinor: r.amountMinor - p, deltaPercent: p === 0 ? null : Math.round(((r.amountMinor - p) / p) * 100) };
+  });
+  return {
+    ...cur,
+    scope: scope ?? null,
+    previousFrom: prev.from,
+    previousTo: prev.to,
+    previousMonth: periodMonth(prev),
+    byCategory,
+    openReceivables: receivables,
+  };
 }

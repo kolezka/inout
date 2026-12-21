@@ -46,10 +46,15 @@ export interface DeviceInfo {
   credentialId: string;
 }
 
+export interface AgentInfo {
+  tokenId: string;
+}
+
 export type Env = {
   Variables: {
     session: SessionInfo;
     device: DeviceInfo;
+    agent: AgentInfo;
     deps: Deps;
   };
 };

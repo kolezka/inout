@@ -9,6 +9,7 @@ Stack: Bun, Hono, Svelte 5 (built with Bun, no Vite), PostgreSQL 18.
 1. A Shortcut retry never creates a duplicate. Two separate purchases with the same amount stay two entries (`eventId` per Wallet transaction).
 2. An invoice is a receivable, not income. Cash changes only when a payment is recorded; linking an existing payment does not count it twice.
 3. The app computes every amount. The AI only explains the numbers it is given, never sees descriptions or counterparties, and cannot change records.
+4. An AI agent connected over MCP can only read. It uses an owner-issued `agt_` token, sees what the owner sees (including descriptions and counterparties) and cannot change records. Rule 3 covers the built-in assistant, which sends data to a provider on its own.
 
 ## Layout
 
@@ -48,5 +49,15 @@ PG_BIN_DIR=... KSEF_SECRETS_DIR=... bun run tests/ops/stack-smoke.ts   # fresh d
 ```
 
 Opt-in: `KSEF_LIVE=1 KSEF_SECRETS_DIR=<dir> bun test tests/ksef/live.test.ts` sends one synthetic invoice to KSeF TEST.
+
+## AI agents (MCP)
+
+Settings → Agenci AI creates a token. The endpoint is `<origin>/api/v1/mcp` (Streamable HTTP, stateless, read-only tools). For Claude Code:
+
+```sh
+claude mcp add --transport http inout https://<origin>/api/v1/mcp --header "Authorization: Bearer agt_..."
+```
+
+Tools: `get_summary`, `list_transactions`, `get_transaction`, `list_categories`, `list_invoices`, `get_invoice`, `list_received_invoices`, `get_received_invoice`.
 
 Deployment and backups: [docs/runbooks](docs/runbooks).
