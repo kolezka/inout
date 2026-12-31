@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, jest, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { Client, loggedIn, setup, type TestCtx } from "../helpers.ts";
@@ -295,22 +295,39 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
     expect(await pdf.visibleText(html)).not.toContain("TOPSECRET");
   });
 
-  test("a render past the deadline kills the browser and the next render works", async () => {
-    const slow = chromiumPdf(chrome, { timeoutMs: 300 });
+  // Only advance time on a warm browser. Startup and recovery use the real clock.
+  async function renderWithElapsedTime(ms: number) {
+    jest.useFakeTimers();
     try {
-      await slow.render("<p>warm</p>");
-      const first = slow.pid();
-      // One screen tall (passes the length guard) but very slow to lay out.
-      const huge = `<div style="height:900px;overflow:hidden;font-size:1px">${"<span>x</span>".repeat(400000)}</div>`;
-      await expect(slow.render(huge)).rejects.toThrow("timed out");
-      expect(first).not.toBeNull();
-      expect(() => process.kill(first!, 0)).toThrow();
-      const ok = await slow.render("<p>after</p>");
-      expect(new TextDecoder().decode(ok.slice(0, 5))).toBe("%PDF-");
-      expect(slow.pid()).not.toBe(first);
+      const pending = pdf.render("<p>pending</p>");
+      // Let the queue arm the deadline before Chromium can reply over the socket.
+      await Promise.resolve();
+      jest.advanceTimersByTime(ms);
+      return await pending;
     } finally {
-      await slow.close();
+      jest.useRealTimers();
     }
+  }
+
+  test.serial("a render just inside the deadline keeps the same browser", async () => {
+    await pdf.render("<p>warm</p>");
+    const first = pdf.pid();
+    expect(first).not.toBeNull();
+    const bytes = await renderWithElapsedTime(9_999);
+    expect(new TextDecoder().decode(bytes.slice(0, 5))).toBe("%PDF-");
+    expect(pdf.pid()).toBe(first);
+  });
+
+  test.serial("a render past the deadline kills the browser and the next render works", async () => {
+    await pdf.render("<p>warm</p>");
+    const first = pdf.pid();
+    expect(first).not.toBeNull();
+    await expect(renderWithElapsedTime(10_000)).rejects.toMatchObject({ status: 503, code: "internal", message: "PDF rendering timed out" });
+    expect(() => process.kill(first!, 0)).toThrow();
+    const ok = await pdf.render("<p>after</p>");
+    expect(new TextDecoder().decode(ok.slice(0, 5))).toBe("%PDF-");
+    expect(pdf.pid()).not.toBeNull();
+    expect(pdf.pid()).not.toBe(first);
   });
 
   test("renders queue one at a time and all finish", async () => {
