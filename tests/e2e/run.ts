@@ -1,7 +1,7 @@
 // Real-browser acceptance: builds the SPA, starts the API on a throwaway PostgreSQL, drives Chromium at 390px and desktop width.
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { startDevPg } from "../../scripts/dev-db.ts";
 import { migrate } from "../../scripts/migrate.ts";
 import { createDb } from "../../apps/api/src/db.ts";
@@ -10,6 +10,7 @@ import { setQuiet } from "../../apps/api/src/log.ts";
 import { hashPassword } from "../../apps/api/src/modules/auth/tokens.ts";
 import { buildWeb } from "../../scripts/build-web.ts";
 import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
+import { validateFa3 } from "../../integrations/ksef/validate.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
 import type { EnableBankingApi } from "../../apps/api/src/modules/bank/enable-banking.ts";
@@ -341,7 +342,8 @@ try {
   await step("desktop: seller, invoice 2×100 @23% → 246,00; issue; pay → paid; cash +246", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.fill("#sn", "Sprzedawca E2E");
-    await page.fill("#snip", generateSyntheticNip());
+    // Synthetic NIPs from the FA(3) fixtures: the schema also restricts their prefixes.
+    await page.fill("#snip", "9256116092");
     await page.fill("#sa1", "ul. Testowa 1, 00-001 Warszawa");
     await page.click("button[type=submit]", "Zapisz dane sprzedawcy");
     await page.waitFor("document.body.textContent.includes('Zapisano dane sprzedawcy')");
@@ -350,7 +352,7 @@ try {
     await page.click("[data-testid=new-invoice]");
     await page.click("button", "Nowy nabywca");
     await page.fill("[data-testid=buyer-name]", "Nabywca E2E");
-    await page.fill("[data-testid=buyer-nip]", generateSyntheticNip());
+    await page.fill("[data-testid=buyer-nip]", "5265877635");
     await page.fill("[data-testid=buyer-address]", "ul. Przykładowa 2");
     await page.click("[data-testid=buyer-add]");
     await page.waitFor("document.querySelector('[data-testid=buyer]')?.selectedOptions[0]?.textContent.includes('Nabywca E2E')");
@@ -359,10 +361,25 @@ try {
     await page.fill("[data-testid=line-price]", "100.00");
     await page.waitFor("document.querySelector('[data-testid=gross]')?.textContent.replace(/\\s/g,'').includes('246,00')");
     await page.click("[data-testid=save-invoice]");
+    await page.waitFor("!!document.querySelector('[data-testid=issue]')");
+    if (await page.eval("!!document.querySelector('[data-testid=download-xml]')")) throw new Error("XML offered on a draft");
     await page.click("[data-testid=issue]");
     await page.waitFor("document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/1/')");
     // Issued but unsent: the next action is KSeF, the lifecycle shows two steps done.
     await page.waitFor("document.querySelector('[data-testid=next]')?.textContent.includes('Wyślij fakturę do KSeF') && document.querySelectorAll('[data-testid=steps] .step.done').length === 2");
+    const dir = mkdtempSync(join(ART, "invoice-xml-"));
+    await page.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dir });
+    const number = (await page.text("[data-testid=invoice-number]")).trim();
+    const path = join(dir, `faktura-${number.replaceAll("/", "_")}.xml`);
+    await page.click("[data-testid=download-xml]");
+    const deadline = Date.now() + 5000;
+    // Chromium can reserve an empty file under the final name while writing the download.
+    while (!Bun.file(path).size && Date.now() < deadline) await Bun.sleep(50);
+    const xml = await Bun.file(path).text();
+    if (!xml.includes(`<P_2>${number}</P_2>`) || !xml.includes("<P_15>246.00</P_15>")) throw new Error(`Wrong invoice number or gross amount in ${xml.length} characters of XML`);
+    const validation = await validateFa3(xml);
+    if (!validation.valid) throw new Error(`Downloaded XML failed FA(3) validation: ${validation.errors.join("; ")}`);
+    await page.send("Browser.setDownloadBehavior", { behavior: "default" });
     // The detail lives in the URL: refresh keeps it, back returns to the list.
     await page.reload();
     await page.waitFor("/^#invoices\\/[0-9a-f-]{36}$/.test(location.hash) && document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/1/')");
@@ -744,7 +761,7 @@ try {
     await page.click("[data-testid=received-accept]");
     await page.waitFor("/^#invoices\\/[0-9a-f-]{36}$/.test(location.hash) && document.querySelector('[data-testid=invoice-number]')?.textContent === 'ZEW/1/2026'", 15000);
     await page.waitFor("!!document.querySelector('[data-testid=imported-badge]') && !!document.querySelector('[data-testid=imported-original]') && !!document.querySelector('[data-testid=pay-new]')");
-    if (await page.eval("!!document.querySelector('[data-testid=send-ksef]') || !!document.querySelector('[data-testid=download-pdf]') || !!document.querySelector('[data-testid=ksef]')")) throw new Error("KSeF or document actions shown on an imported invoice");
+    if (await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=download-pdf], [data-testid=download-xml], [data-testid=ksef]')")) throw new Error("KSeF or document actions shown on an imported invoice");
     await page.screenshot(join(ART, "desktop-imported-detail.png"));
     await page.goto(`${ORIGIN}/#invoices`);
     await page.waitFor("[...document.querySelectorAll('[data-testid=invoice-list] .row')].some((r) => r.textContent.includes('ZEW/1/2026') && r.textContent.includes('Wczytana'))");

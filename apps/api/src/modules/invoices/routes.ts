@@ -2,12 +2,12 @@ import { Hono } from "hono";
 import type { Env } from "../../context.ts";
 import { requireSession } from "../auth/routes.ts";
 import { amount, fail, instant, obj, str, uuid } from "../../../../../packages/contracts/src/index.ts";
-import { computeLines, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATES, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
+import { computeLines, invoiceFileName, InvoiceRuleError, isIsoDate, isLumpSumRate, LUMP_SUM_RATES, isValidNip, normalizeNip } from "../../../../../packages/domain/src/invoices.ts";
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
-import { enqueueKsef, ksefDetail, operatorAction } from "../ksef/service.ts";
+import { enqueueKsef, invoiceXml, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
 import { GALLERY, galleryPreset } from "./gallery.ts";
@@ -283,7 +283,7 @@ export function invoiceRoutes() {
     if (!inv) throw fail("not_found", "Issued document not found", 404);
     if (inv.origin === "imported") throw importedNoDocument();
     await recordEvent(db, id, "html_downloaded", sourceOf(c));
-    const file = `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.html`;
+    const file = invoiceFileName(inv.number, "html");
     return new Response(inv.document_html, {
       headers: {
         "content-type": "text/html; charset=utf-8",
@@ -306,7 +306,7 @@ export function invoiceRoutes() {
     const pdf = await deps.pdf.render(html);
     // The inline preview is viewing, not a download. Recorded after rendering, so a failed render leaves no event.
     if (c.req.query("inline") !== "1") await recordEvent(deps.db, id, "pdf_downloaded", sourceOf(c));
-    const file = inv.status === "issued" ? `faktura-${String(inv.number).replace(/[^A-Za-z0-9-]+/g, "_")}.pdf` : "szkic-faktury.pdf";
+    const file = inv.status === "issued" ? invoiceFileName(inv.number, "pdf") : "szkic-faktury.pdf";
     return new Response(pdf, { headers: { "content-type": "application/pdf", "content-disposition": `${c.req.query("inline") === "1" ? "inline" : "attachment"}; filename="${file}"`, "cache-control": "no-store" } });
   });
 
@@ -430,6 +430,17 @@ export function invoiceRoutes() {
   });
 
   r.get("/invoices/:id/ksef", async (c) => c.json(await ksefDetail(c.get("deps").db, uuid(c.req.param("id"), "id"))));
+
+  r.get("/invoices/:id/ksef/xml", async (c) => {
+    const { number, xml } = await invoiceXml(c.get("deps").db, uuid(c.req.param("id"), "id"));
+    return new Response(xml, {
+      headers: {
+        "content-type": "application/xml; charset=utf-8",
+        "content-disposition": `attachment; filename="${invoiceFileName(number, "xml")}"`,
+        "cache-control": "private, no-store",
+      },
+    });
+  });
 
   r.get("/invoices/:id/ksef/upo", async (c) => {
     const [k] = await c.get("deps").db`select upo_xml, ksef_number from ksef_submissions where invoice_id = ${uuid(c.req.param("id"), "id")}`;

@@ -3,6 +3,7 @@ import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
 import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
+import { validateFa3 } from "../../../../../integrations/ksef/validate.ts";
 import { isoDate } from "../invoices/service.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
@@ -52,9 +53,8 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
     splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
-    totals: sums.byRate
-      .filter((r) => !isKor || r.netMinor !== 0 || r.vatMinor !== 0)
-      .map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: NO_VAT_AMOUNT.has(RATE_MAP[r.vatRate]!) ? undefined : minorToDecimalString(r.vatMinor) })),
+    // Both sets of correction lines are present, so unchanged rates need their zero deltas too.
+    totals: sums.byRate.map((r) => ({ vatRate: RATE_MAP[r.vatRate]!, net: minorToDecimalString(r.netMinor), vat: NO_VAT_AMOUNT.has(RATE_MAP[r.vatRate]!) ? undefined : minorToDecimalString(r.vatMinor) })),
     grossTotal: minorToDecimalString(sums.grossMinor),
     correction: isKor
       ? {
@@ -94,6 +94,20 @@ export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; ha
     throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
   }
   return { xml, hash: sha256Base64(xml) };
+}
+
+/** Read the invoice and its frozen payload together, even if a queued invoice is being edited. */
+export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: string; xml: string }> {
+  const [inv] = await db`
+    select i.*, k.xml as submitted_xml from invoices i
+    left join ksef_submissions k on k.invoice_id = i.id where i.id = ${invoiceId}`;
+  if (!inv) throw fail("not_found", "Invoice not found", 404);
+  if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
+  if (inv.origin === "imported" || inv.status !== "issued") throw fail("validation_failed", "XML is available only for invoices issued in this app", 400);
+
+  const xml = inv.submitted_xml ?? (await submissionXml(db, inv)).xml;
+  if (!(await validateFa3(xml)).valid) throw fail("validation_failed", "Invoice XML does not match the FA(3) schema", 422);
+  return { number: inv.number, xml };
 }
 
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
