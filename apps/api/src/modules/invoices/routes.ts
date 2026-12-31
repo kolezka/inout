@@ -7,6 +7,7 @@ import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parti
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
+import { manualReceipt } from "../ksef/manual.ts";
 import { enqueueKsef, invoiceXml, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -392,7 +393,7 @@ export function invoiceRoutes() {
 
   r.post("/invoices/:id/ksef", async (c) => {
     const deps = c.get("deps");
-    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c), deps.config.ksefEnvironment);
     return c.json(res, res.created ? 202 : 200);
   });
 
@@ -442,10 +443,18 @@ export function invoiceRoutes() {
     });
   });
 
+  for (const action of ["verify", "confirm"] as const) {
+    r.post(`/invoices/:id/ksef/manual/${action}`, async (c) => {
+      const body = await c.req.json().catch(() => null);
+      c.header("cache-control", "private, no-store");
+      return c.json(await manualReceipt(c.get("deps"), uuid(c.req.param("id"), "id"), body, action, sourceOf(c)));
+    });
+  }
+
   r.get("/invoices/:id/ksef/upo", async (c) => {
     const [k] = await c.get("deps").db`select upo_xml, ksef_number from ksef_submissions where invoice_id = ${uuid(c.req.param("id"), "id")}`;
     if (!k?.upo_xml) throw fail("not_found", "UPO not available yet", 404);
-    return new Response(k.upo_xml, { headers: { "content-type": "application/xml", "content-disposition": `attachment; filename="UPO-${k.ksef_number}.xml"` } });
+    return new Response(k.upo_xml, { headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox", "content-type": "application/xml", "content-disposition": `attachment; filename="UPO-${k.ksef_number}.xml"` } });
   });
 
   r.post("/invoices/:id/ksef/operator", async (c) => {

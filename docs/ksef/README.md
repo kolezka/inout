@@ -1,6 +1,6 @@
 # KSeF 2.0 integration adapter
 
-Code lives in `integrations/ksef/`. Bun built-ins and `node:crypto` only, no npm dependencies.
+Code lives in `integrations/ksef/`. The delivery client uses Bun and `node:crypto`. Offline verification of uploaded UPO files uses `xml-crypto` and `@xmldom/xmldom`.
 Checked against the live TEST API on 2026-11-28 (API 2.10.1, build `2.10.1-te-20261126.1`).
 
 ## Sources (checked 2026-11-28)
@@ -107,20 +107,71 @@ After an ambiguous failure:
    440 "Duplikat faktury" with the original KSeF number in `extensions`, so a resend cannot create a second invoice.
    Resend the same XML bytes only; a rebuilt XML with a new `DataWytworzeniaFa` has a different hash.
 
-## Manual upload
+## Manual upload and receipt confirmation
 
-On an invoice issued in InOut, **Pobierz XML do KSeF** downloads the FA(3) document without sending
-it. Use either manual upload or delivery from InOut, not both. Manual upload does not update the
-submission status in InOut or lock the invoice for editing. Do not edit or resend a manually accepted
-invoice. The XML is an invoice, not a UPO receipt.
+1. On an issued invoice, **Pobierz XML do KSeF** downloads FA(3). Upload the file unchanged in the **same**
+   KSeF environment. Do not also use **Wyślij do KSeF**. A download is neither a request to send nor proof
+   of acceptance. InOut does not observe activity on the KSeF website.
+2. Once accepted, obtain the signed XML UPO **for one invoice** (not the invoice XML, a PDF, or a batch
+   receipt). Select **Potwierdź ręczną wysyłkę** and **Sprawdź UPO**. Review the invoice, environment,
+   number and time. Cancelling leaves the invoice unchanged. TEST and DEMO are not production acceptance.
+3. **Potwierdź przyjęcie** records the original receipt and invoice XML, both hashes, session, KSeF number,
+   receipt timestamps and an operator audit entry. The accepted record is read-only. Use a correction,
+   not a second send or an edit. Hiding and restoring the invoice preserves its acceptance and UPO.
 
-`GET /api/v1/invoicing/invoices/{id}/ksef/xml` requires an owner session. It reads the saved XML if a
-submission exists, otherwise it uses the same invoice snapshots and builder as delivery. It excludes
-drafts, imports, deleted invoices and VAT-exempt sellers. To export a new correction InOut must know
-the original's KSeF number and the last accepted amounts must match the correction's starting point.
-InOut does not receive this information from manual uploads.
-The runtime image includes `xmllint` for offline validation before download. Install `libxml2-utils` on
-Debian for local development. Without `xmllint` the download returns 503, not a structurally checked file.
+### Trust configuration
+
+Manual confirmation works **offline**. No tax credentials, worker, remote reads or invoice transmission are
+needed. The API needs `xmllint` (`libxml2-utils`, included in the image) and one independently trusted
+**MF UPO signing leaf certificate** SHA-256 fingerprint, 64 hex digits, for the current `KSEF_ENV`:
+`KSEF_UPO_SIGNER_SHA256_TEST`, `KSEF_UPO_SIGNER_SHA256_DEMO` or `KSEF_UPO_SIGNER_SHA256_PROD`.
+No pin means 503, not a bypass. No test pin or certificate is trusted by default. Production still requires
+`KSEF_ALLOW_PRODUCTION=true`. Do not use the seller's certificate or the MF session encryption key.
+
+Obtain the signing certificate through a separately authenticated MF source or a known genuine UPO
+retrieved directly from the correct MF service. Verify the seal identity, certificate chain and validity
+independently **before** pinning. For a trusted PEM certificate, `openssl x509 -in mf-upo.pem -outform DER | openssl dgst -sha256`
+prints its fingerprint. Do not establish trust from the file being imported. Change the pin and restart
+the API after independently checking a rotated signer. Remove the pin if trust is withdrawn. Existing
+receipts stay available. This is signature integrity and explicit leaf trust, not a legal validation
+service: no online revocation checks, trusted timestamp validation, or automatic certificate discovery.
+
+### Evidence and concurrency contract
+
+- Owner session and same-origin writes only. `GET /api/v1/invoicing/invoices/{id}/ksef/xml` returns the
+  stored XML for a submission, otherwise the deterministic FA(3) from the current issued snapshots.
+  Drafts, imports, deleted invoices and unsupported sellers are not eligible.
+- `POST .../ksef/manual/verify` takes `{version, environment, upoXml}` (UTF-8, max 128 KiB). It writes
+  nothing. `POST .../ksef/manual/confirm` takes the same fields plus the reviewed `ksefNumber`.
+  No client verdict is trusted. Both verify the enveloped RSA-SHA256 signature and its document and
+  SignedProperties references, including the signing certificate digest and validity at signing time.
+  Only authenticated content is read. The supported profile is UPO v4-3, one `Dokument`, FA (3) 1-0E.
+  The signed receiver must match the configured environment **and** the invoice environment. The
+  published XSD lacks the signature slot and fixes the production receiver name. Only the validation
+  copy of the signed payload uses that name after the signed TE/TR/production name was checked.
+- Compare seller NIP, invoice number, issue date and standard Base64 SHA-256 of the **exact** FA(3) UTF-8
+  bytes to the same signed document. No invoice XML canonicalization or whitespace normalization. A
+  builder change, edit or external reformat that changes bytes prevents confirmation. If the upload was
+  accepted but the evidence does not match, reconcile the original file and UPO outside InOut. Do not resend.
+- Each write locks the invoice, then the original for a correction, before inspecting any submission.
+  Confirm rechecks version and XML under these locks. A concurrent edit or enqueue either wins first or
+  observes acceptance. An existing automatic submission, even queued or rejected, cannot be taken over.
+  A repeated identical confirmation returns the existing result. There is one accepted number per
+  environment (migration 027 rejects existing duplicates rather than guessing which invoice owns them).
+  No `ksef_sent` event or job is created. The normal accepted state blocks edits and operator retries.
+- A correction uses the original's accepted number from that environment, regardless of delivery method.
+  Its starting amounts must match the latest accepted state. Pending competing corrections block the
+  next delta. Hidden accepted corrections still count in KSeF: restore them before creating a new delta.
+  A worker for another environment defers a job without contacting KSeF; restarting the matching worker
+  allows it to continue. A status for different XML goes to reconciliation, not acceptance.
+
+References checked 2026-12-31: MF [invoice UPO and XAdES](https://github.com/CIRFMF/ksef-docs/blob/ac7de0f7/faktury/sesje/sesja-sprawdzenie-stanu-i-pobranie-upo.md#L158-L206),
+[environment names](https://github.com/CIRFMF/ksef-docs/blob/ac7de0f7/api-changelog.md#L563-L574),
+[UPO v4-3](https://github.com/CIRFMF/ksef-docs/blob/ac7de0f7/faktury/upo/schemy/upo-v4-3.xsd),
+[xml-crypto 6.4.0 verified references](https://github.com/node-saml/xml-crypto#verifying-xml-documents),
+[PostgreSQL 18 row locks](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS).
+Run `KSEF_LIVE=0 bun test tests/ksef` and `bun run test:e2e` on a local throwaway database. The test
+signer is generated in memory. Do not run `stack-smoke.ts` or `test-roundtrip.ts` as offline tests.
 
 ## Validation
 
@@ -142,8 +193,8 @@ fallback is not XSD validation.
   KOR must carry the original's KSeF number. Verified on TEST 2026-11-28: TEST-KOR accepted with status 200 and UPO.
 - The TEST UPO does not validate against the published `upo-v4-3.xsd`: `NazwaPodmiotuPrzyjmujacego` is
   "Ministerstwo Finansów - środowisko testowe (TE)" (XSD fixes "Ministerstwo Finansów") and the XSD has no slot
-  for the enveloped `ds:Signature`. The parser does not depend on either. The UPO signature (MF Certum cert)
-  verifies with `xmlsec1`; the adapter does not verify it itself.
+  for the enveloped `ds:Signature`. The automatic worker relies on its authenticated API response and
+  compares the number and hash. Manual confirmation instead verifies the uploaded signature as above.
 - `auth_v2-0.xsd` does not compile in libxml2 (regex with `\b`); use `auth_v2-1.xsd` for checks.
 - Session AES key lives only in memory (`OnlineSession.sessionKey`); a crashed process cannot send more
   invoices to that session, but can still read status/UPO with a fresh access token.

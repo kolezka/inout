@@ -9,7 +9,8 @@ import { createApp } from "../../apps/api/src/app.ts";
 import { setQuiet } from "../../apps/api/src/log.ts";
 import { hashPassword } from "../../apps/api/src/modules/auth/tokens.ts";
 import { buildWeb } from "../../scripts/build-web.ts";
-import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
+import { syntheticUpo } from "../ksef/synthetic-upo.ts";
+import { generateSyntheticNip, generateTestSealCertificate } from "../../integrations/ksef/selfsigned.ts";
 import { validateFa3 } from "../../integrations/ksef/validate.ts";
 import { launch, type Page } from "./cdp.ts";
 import { chromiumPdf } from "../../apps/api/src/modules/invoices/pdf.ts";
@@ -191,7 +192,8 @@ const bankApi: EnableBankingApi = {
     return { transactions: [t], continuation_key: null };
   },
 };
-const app = createApp({ db, pdf, bankApi, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
+const receiptSigner = generateTestSealCertificate({ nip: "9256116092", organizationName: "E2E test signer" });
+const app = createApp({ db, pdf, bankApi, config: { ksefUpoSignerSha256: receiptSigner.sha256Fingerprint, publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
 
 const browser = await launch();
 const page = browser.page;
@@ -339,7 +341,7 @@ try {
     await page.screenshot(join(ART, "desktop-month.png"));
   });
 
-  await step("desktop: seller, invoice 2×100 @23% → 246,00; issue; pay → paid; cash +246", async () => {
+  await step("seller, invoice 2×100 @23% → 246,00; download, verify and confirm manual UPO on phone; pay → paid; cash +246", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.fill("#sn", "Sprzedawca E2E");
     // Synthetic NIPs from the FA(3) fixtures: the schema also restricts their prefixes.
@@ -380,10 +382,45 @@ try {
     const validation = await validateFa3(xml);
     if (!validation.valid) throw new Error(`Downloaded XML failed FA(3) validation: ${validation.errors.join("; ")}`);
     await page.send("Browser.setDownloadBehavior", { behavior: "default" });
+    // Check an invalid file, preview the synthetic UPO, cancel, then confirm on the phone.
+    const issueDate = xml.match(/<P_1>([^<]+)<\/P_1>/)![1]!;
+    const proof = syntheticUpo(receiptSigner, { number, issueDate, nip: "9256116092", xml }, { now: new Date() });
+    const receiptPath = join(dir, "UPO.xml");
+    await Bun.write(receiptPath, proof.upoXml);
+    async function selectFile(file: string) {
+      const { root } = await page.send("DOM.getDocument");
+      const { nodeId } = await page.send("DOM.querySelector", { nodeId: root.nodeId, selector: "[data-testid=upo-file]" });
+      await page.send("DOM.setFileInputFiles", { nodeId, files: [file] });
+      await page.click("[data-testid=verify-upo]");
+    }
+    for (const [width, height] of [[1280, 860], [390, 844]] as const) {
+      await page.viewport(width, height, width === 390);
+      await page.click("[data-testid=manual-ksef]");
+      await page.waitFor("!!document.querySelector('dialog[open] [data-testid=upo-file]')");
+      if (width === 1280) {
+        await selectFile(path);
+        await page.waitFor("!!document.querySelector('dialog [role=alert]')");
+      }
+      await selectFile(receiptPath);
+      await page.waitFor(`document.querySelector('dialog')?.textContent.includes('${proof.ksefNumber}') && !!document.querySelector('[data-testid=confirm-upo]')`);
+      await layoutCheck(page, width);
+      if (await page.eval("Math.abs(document.querySelector('dialog').getBoundingClientRect().x + document.querySelector('dialog').offsetWidth / 2 - innerWidth / 2) > 10")) throw new Error("UPO dialog is off center");
+      await page.screenshot(join(ART, `ksef-preview-${width}.png`));
+      if (width === 1280) {
+        await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+        await page.waitFor("!document.querySelector('dialog[open]') && !!document.querySelector('[data-testid=edit-issued]:enabled')");
+        if ((await db`select id from ksef_submissions`).length) throw new Error("Download or preview created a submission");
+      }
+    }
+    await page.click("[data-testid=confirm-upo]");
+    await page.waitFor(`document.querySelector('[data-testid=manual-accepted]')?.textContent.includes('${proof.ksefNumber}')`);
+    await page.viewport(1280, 860, false);
     // The detail lives in the URL: refresh keeps it, back returns to the list.
     await page.reload();
     await page.waitFor("/^#invoices\\/[0-9a-f-]{36}$/.test(location.hash) && document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/1/')");
 
+    await page.waitFor("!!document.querySelector('[data-testid=manual-accepted] a[download]')");
+    if (await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=edit-issued], [data-testid=manual-ksef]')")) throw new Error("Confirmed invoice still offers edit or delivery");
     await page.click(".sidebar button", "Pulpit");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
     // Issued invoice shows as a receivable, not as income.

@@ -1,16 +1,20 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { get, post, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { invoiceFileName } from "../../../../../packages/domain/src/invoices.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
+  import ManualKsef, { ORIGINAL_REQUIRED, environmentName, type Receipt } from "./ManualKsef.svelte";
   let { id, correcting = false, go }: { id: string; correcting?: boolean; go: (hash: string) => void } = $props();
 
   let inv = $state<any>(null);
   // Drafts have no seller snapshot yet; the live profile stands in for bank details and the signatory.
   let liveSeller = $state<any>(null);
   let ksef = $state<any>(null);
+  let manual = $state(false);
+  let acceptedNotice = $state<HTMLDivElement>();
   let error = $state("");
   let busy = $state(false);
   let pay = $state<null | { mode: "new" | "link"; amount: string; settled: string; when: string; txId: string; candidates: any[] }>(null);
@@ -26,6 +30,7 @@
   const money = (m: number | null | undefined) => pln(m, cur);
 
   async function load() {
+    manual = false;
     error = "";
     try {
       inv = await get(`/invoicing/invoices/${id}`);
@@ -47,7 +52,7 @@
       await f();
       await load();
     } catch (e) {
-      error = errorText(e);
+      error = e instanceof ApiFailure && e.code === "ksef_original_not_accepted" ? ORIGINAL_REQUIRED : errorText(e);
     } finally {
       busy = false;
     }
@@ -145,6 +150,16 @@
   }
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
 
+  async function refreshAfterManual(receipt?: Receipt) {
+    // Keep send/edit locked even if refreshing the invoice after confirmation fails.
+    if (receipt) ksef = { ...receipt, state: "accepted", deliveryMethod: "manual", upoAvailable: true };
+    busy = true;
+    await load();
+    busy = false;
+    await tick();
+    acceptedNotice?.focus();
+  }
+
   // Fetch first so a rejected export is shown on the invoice, not saved as a JSON file.
   async function downloadXml() {
     const invoice = inv;
@@ -158,7 +173,7 @@
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (e) {
-      if (e instanceof ApiFailure && e.code === "ksef_original_not_accepted") error = "Do korekty potrzebny jest numer KSeF faktury pierwotnej. InOut nie zna numerów nadanych po ręcznym wgraniu XML.";
+      if (e instanceof ApiFailure && e.code === "ksef_original_not_accepted") error = ORIGINAL_REQUIRED;
       else if (e instanceof ApiFailure && e.code === "conflict") error = "Korekta nie uwzględnia stanu potwierdzonego w KSeF. Sprawdź przyjęcie wcześniejszych korekt.";
       else if (e instanceof ApiFailure && e.status === 503) error = "Serwer nie może sprawdzić zgodności XML ze schematem FA(3). Plik nie został pobrany.";
       else if (e instanceof ApiFailure && e.code === "invoice_type_unsupported") error = "Eksport XML do KSeF nie obsługuje jeszcze sprzedawców zwolnionych z VAT.";
@@ -271,7 +286,9 @@
   const today = warsawDay(new Date());
   const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
   const overdueDays = $derived(inv && inv.status === "issued" && remaining > 0 && inv.dueDate && inv.dueDate < today ? daysBetween(inv.dueDate, today) : 0);
-  const kstate = $derived(ksef?.state ?? "not_sent");
+  const kstate = $derived(ksef?.state ?? inv?.ksef?.state ?? "not_sent");
+  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && ksef?.state === "not_sent");
+  const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const shortDate = (d: string | null | undefined) => (d ? new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`)) : "");
 
   // Steps follow the record: draft, issued, KSeF, paid. Corrections and zero-due invoices have no payment step.
@@ -316,8 +333,7 @@
     if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
     if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
     if (kstate === "not_sent") {
-      const target = inv.environment === "prod" ? "Produkcyjny KSeF." : inv.environment === "demo" ? "Środowisko demonstracyjne KSeF." : "Środowisko testowe KSeF.";
-      return { tone: "", title: "Wyślij fakturę do KSeF", body: `${target} InOut nie śledzi ręcznej wysyłki XML. Po przyjęciu pliku przez KSeF nie edytuj faktury ani nie wysyłaj jej ponownie.` };
+      return { tone: "", title: "Wyślij fakturę do KSeF lub potwierdź ręczną wysyłkę", body: `Środowisko ${environmentName(inv.environment)}. Jeśli KSeF już przyjął XML, nie edytuj faktury ani nie wysyłaj jej ponownie. Wczytaj UPO, aby zapisać numer KSeF.` };
     }
     if (remaining > 0)
       return overdueDays
@@ -358,6 +374,16 @@
         </ol>
       </section>
 
+      {#if confirmedManually && ksef}
+        <div class="alert ok mt" role="status" tabindex="-1" bind:this={acceptedNotice} data-testid="manual-accepted">
+          <span class="grow" style="overflow-wrap:anywhere">
+            <b>KSeF przyjął fakturę wysłaną ręcznie</b>
+            <span class="num">Numer KSeF: {ksef.ksefNumber}</span>
+            {#if ksef.acceptedAt} · Przyjęto {dateTimeText(ksef.acceptedAt)}{/if}
+            {#if ksef.upoAvailable} · <a class="link" href="/api/v1/invoicing/invoices/{id}/ksef/upo" download>Pobierz UPO</a>{/if}
+          </span>
+        </div>
+      {/if}
       {#if next}
         <div class="alert {next.tone} mt" data-testid={deleted ? "deleted-banner" : "next"}>
           <span class="grow"><b>{next.title}</b><span class="sec">{next.body}</span></span>
@@ -384,8 +410,12 @@
           {/if}
           {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
-          {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
-          {#if inv.editable}<button class="btn secondary" disabled={busy} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
+          {#if kstate === "not_sent"}<button class="btn" disabled={busy || manual} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
+          <button class="btn secondary" disabled={busy} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
+          {#if canConfirm}
+            <button class="btn secondary" disabled={busy} aria-haspopup="dialog" onclick={() => { error = ""; manual = true; }} data-testid="manual-ksef">Potwierdź ręczną wysyłkę…</button>
+          {/if}
+          {#if inv.editable && !confirmedManually}<button class="btn secondary" disabled={busy || manual} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
           {#if remaining > 0 && !pay}
             <button class="btn" class:secondary={kstate === "not_sent"} disabled={busy} onclick={() => openPay("new")} data-testid="pay-new">Dodaj płatność</button>
             <button class="btn secondary" disabled={busy} onclick={() => openPay("link")} data-testid="pay-link">Powiąż istniejący wpływ</button>
@@ -393,13 +423,16 @@
           {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
-          <button class="btn secondary" disabled={busy} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
           {#if inv.kind === "vat" && remaining > 0 && !pay}<button class="btn secondary" disabled={busy} onclick={markPaid} data-testid="mark-paid">Oznacz jako zapłaconą</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" disabled={busy} onclick={duplicate} data-testid="duplicate">Wystaw podobną</button>{/if}
         {/if}
         {#if !deleted}<button class="btn secondary" style="color:var(--bad)" disabled={busy} onclick={removeInvoice} data-testid="delete-invoice">Usuń</button>{/if}
       </div>
+
+      {#if manual && canConfirm}
+        <ManualKsef invoice={inv} formatTime={dateTimeText} onCancel={() => (manual = false)} onRefresh={refreshAfterManual} />
+      {/if}
 
       {#if fxForm}
         <form class="card" onsubmit={issueManualFx} style="margin-bottom:16px" data-testid="fx-form">
@@ -544,7 +577,8 @@
               <h2 class="card-h">KSeF</h2>
               <dl class="desc" style="border:0;border-radius:0" data-testid="ksef">
                 <div><dt>Status</dt><dd>{KSEF_TEXT[kstate] ?? kstate}</dd></div>
-                {#if inv.ksef?.sentAt}<div><dt>Wysłano do KSeF</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
+                {#if confirmedManually}<div><dt>Wysyłka</dt><dd>Ręczna · potwierdzona UPO</dd></div>{/if}
+                {#if inv.ksef?.sentAt}<div><dt>{confirmedManually ? "Wysłano ręcznie" : "Wysłano do KSeF"}</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
                 {#if ksef.ksefNumber}<div><dt>Numer KSeF</dt><dd class="footnote num">{ksef.ksefNumber}</dd></div>{/if}
                 {#if ksef.statusDescription && kstate === "rejected"}<div><dt>Powód</dt><dd>{ksef.statusDescription}</dd></div>{/if}
                 {#if ksef.upoAvailable}<div><dt>UPO</dt><dd><a class="link" href="/api/v1/invoicing/invoices/{id}/ksef/upo" download>Pobierz UPO</a></dd></div>{/if}

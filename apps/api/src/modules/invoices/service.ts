@@ -29,7 +29,7 @@ import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.t
 import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { submissionXml } from "../ksef/service.ts";
+import { correctionBase, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -327,7 +327,7 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
 /** Undoes a delete. A KSeF submission the delete cancelled is queued again with its frozen XML. */
 export async function restoreInvoice(db: Db, id: string, source: EventSource) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, kind, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (!inv.deleted_at) return;
     if (inv.corrected_invoice_id) {
@@ -337,6 +337,7 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource) {
     await tx`update invoices set deleted_at = null where id = ${id}`;
     const [sub] = await tx`select id, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
     if (sub?.cancelled_at) {
+      await correctionBase(tx, inv);
       await tx`update ksef_submissions set cancelled_at = null, updated_at = now() where id = ${sub.id}`;
       await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + sub.id}`;
       await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'requeued')`;
@@ -734,7 +735,7 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
-    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
+    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.delivery_method, k.ksef_number, (k.upo_xml is not null) as upo_available, coalesce(k.manual_submitted_at, k.created_at) as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     where i.id = ${id}`;
@@ -799,7 +800,7 @@ export async function invoiceDetail(db: Db, id: string) {
     settlement: settle,
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
-    ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
+    ksef: { state: inv.ksef_state ?? "not_sent", deliveryMethod: inv.delivery_method ?? null, ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
     attachments: (await db`select id, file_name, file_mime, file_size, created_at from invoice_attachments where invoice_id = ${id} order by created_at, id`).map((a: any) => ({
       id: a.id,
       fileName: a.file_name,

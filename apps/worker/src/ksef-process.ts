@@ -7,7 +7,7 @@
 // anything inconclusive       -> needs_reconciliation (held for the operator)
 import type { Db } from "../../api/src/db.ts";
 import { recordEvent } from "../../api/src/modules/invoices/events.ts";
-import type { InvoiceStatus } from "../../../integrations/ksef/client.ts";
+import type { InvoiceStatus, KsefEnvironment } from "../../../integrations/ksef/client.ts";
 import { parseUpo } from "../../../integrations/ksef/upo.ts";
 import { createHash } from "node:crypto";
 
@@ -16,6 +16,7 @@ export interface GatewaySession {
 }
 
 export interface KsefGateway {
+  readonly environment: KsefEnvironment;
   openSession(): Promise<GatewaySession>;
   send(session: GatewaySession, xml: string): Promise<{ invoiceRef: string; hashB64: string }>;
   status(sessionRef: string, invoiceRef: string): Promise<InvoiceStatus>;
@@ -68,6 +69,12 @@ function errInfo(e: unknown): Classified {
 async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: number): Promise<StepResult> {
   const code = st.status.code;
   if (code === 200 && st.ksefNumber) {
+    if (st.invoiceHash !== sub.xml_sha256_b64) {
+      const reason = "KSeF status hash does not match the stored XML";
+      await setState(db, sub.id, { state: "needs_reconciliation", last_error: reason });
+      await attempt(db, sub.id, "status", "mismatch");
+      return { next: "held", reason };
+    }
     await setFinalState(db, sub, {
       state: "accepted",
       ksef_number: st.ksefNumber,
@@ -99,6 +106,9 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
 export async function processSubmission(db: Db, gw: KsefGateway, submissionId: string, attemptNo: number): Promise<StepResult> {
   const [sub] = await db`select * from ksef_submissions where id = ${submissionId}`;
   if (!sub) return { next: "held", reason: "submission missing" };
+
+  if (sub.delivery_method === "manual") return { next: "done" };
+  if (sub.environment !== gw.environment) return { next: "retry", delayMs: 60_000, reason: "worker KSeF environment mismatch" };
 
   switch (sub.state) {
     case "queued": {
@@ -213,13 +223,15 @@ async function reconcile(db: Db, gw: KsefGateway, sub: any, attemptNo: number): 
 
 export const JOB_LOCK_STALE_SEC = 300;
 
-export async function claimJob(db: Db, queue: string, workerId: string) {
+export async function claimJob(db: Db, queue: string, workerId: string, environment: KsefEnvironment) {
   // A running job whose lock is stale belonged to a crashed worker; the submission state decides what happens next.
   const [job] = await db`
     update jobs set state = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1, updated_at = now()
     where id = (
       select id from jobs
-      where queue = ${queue} and (
+      where queue = ${queue}
+        and not exists (select 1 from ksef_submissions s where s.id::text = jobs.payload->>'submissionId' and s.environment <> ${environment})
+        and (
         (state = 'pending' and run_at <= now()) or
         (state = 'running' and locked_at < now() - make_interval(secs => ${JOB_LOCK_STALE_SEC}))
       )
@@ -235,7 +247,7 @@ export async function finishJob(db: Db, jobId: number, r: StepResult) {
 }
 
 export async function runOnce(db: Db, gw: KsefGateway, workerId = "w"): Promise<boolean> {
-  const job = await claimJob(db, "ksef", workerId);
+  const job = await claimJob(db, "ksef", workerId, gw.environment);
   if (!job) return false;
   let r: StepResult;
   try {

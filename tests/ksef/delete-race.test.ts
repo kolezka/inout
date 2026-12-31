@@ -14,6 +14,7 @@ const body = () => ({ buyerId, issueDate: "2026-06-01", saleDate: "2026-06-01", 
 
 /** Records what reached KSeF; hooks run inside the worker step, between its reads and writes. */
 class HookedKsef implements KsefGateway {
+  readonly environment = "test";
   opened = 0;
   sent: string[] = [];
   onOpen: () => Promise<void> = async () => {};

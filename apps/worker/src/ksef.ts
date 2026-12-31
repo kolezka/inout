@@ -49,6 +49,7 @@ export function createGateway(client: KsefClient, creds: KsefCredentials): KsefG
   }
 
   return {
+    environment: client.environment,
     async openSession() {
       const at = await accessToken();
       keys ??= await client.getPublicKeys();
