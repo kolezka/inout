@@ -1,10 +1,10 @@
-// Only the worker opens the KSeF credential bundle. The API never receives the key or passphrase.
+// Only the worker opens the KSeF credential bundle. The API never receives the token or signing secrets.
 import { checkValidity, CredentialError, prepareCredentials, workerCredentials, type KsefCredentials } from "./ksef-credentials.ts";
 export { credentialsFromEnv, loadCredentials } from "./ksef-credentials.ts";
 import { createDb } from "../../api/src/db.ts";
 import { log } from "../../api/src/log.ts";
-import { createKsefClient, KsefError, type KsefClient, type OnlineSession, type PublicKeyCertificate } from "../../../integrations/ksef/client.ts";
-import { runOnce, type KsefGateway } from "./ksef-process.ts";
+import { createKsefClient, KsefError, type KsefClient, type OnlineSession } from "../../../integrations/ksef/client.ts";
+import { AuthenticationPause, runOnce, type KsefGateway } from "./ksef-process.ts";
 import { createEnableBankingClient, enableBankingFromEnv, type EnableBankingConfig } from "../../api/src/modules/bank/enable-banking.ts";
 import { syncDue } from "../../api/src/modules/bank/sync.ts";
 import { nbpLookup } from "../../api/src/modules/invoices/nbp.ts";
@@ -14,25 +14,35 @@ const BANK_CHECK_MS = 10 * 60_000;
 
 /** Adapts the KSeF client to the worker gateway. Session keys live only in this process. */
 export function createGateway(client: KsefClient, creds: KsefCredentials): KsefGateway {
-  const { nip, cert, key, subjectIdentifierType } = prepareCredentials(creds, client.environment);
+  const credential = prepareCredentials(creds, client.environment);
+  const { nip } = credential;
   let token: { value: string; until: number } | null = null;
-  let keys: PublicKeyCertificate[] | null = null;
+  let pause: AuthenticationPause | undefined;
   const sessions = new Map<string, { session: OnlineSession; access: string }>();
 
   async function accessToken(): Promise<string> {
-    checkValidity(cert);
-    if (token && token.until - Date.now() > 60_000) return token.value;
+    if (pause && Date.now() < pause.until) throw pause;
     try {
-      const auth = await client.authenticateXades(cert.toString(), key, nip, { subjectIdentifierType, verifyCertificateChain: client.environment !== "test" });
+      if (credential.method === "certificate") checkValidity(credential.cert);
+      if (token && token.until - Date.now() > 60_000) return token.value;
+      const auth = credential.method === "token"
+        ? await client.authenticateWithKsefToken(credential.ksefToken, nip)
+        : await client.authenticateXades(credential.cert.toString(), credential.key, nip, {
+            subjectIdentifierType: credential.subjectIdentifierType, verifyCertificateChain: client.environment !== "test",
+          });
       await client.waitForAuth(auth);
       const t = await client.redeemToken(auth);
       token = { value: t.accessToken.token, until: Date.parse(t.accessToken.validUntil) };
       return token.value;
     } catch (e) {
-      // A server or transport error can include the signed request. Never persist it in job diagnostics.
-      const error = new Error("KSeF authentication failed");
-      if (e instanceof KsefError) Object.assign(error, { kind: e.kind, status: e.status });
-      throw error;
+      // A server or transport error can include authentication material. Never persist it in job diagnostics.
+      const error = e instanceof KsefError ? e : undefined;
+      const retryAfter = error?.retryAfterSec ?? 0;
+      const delayMs = Math.max(300_000, Number.isSafeInteger(retryAfter * 1000) ? retryAfter * 1000 : 0);
+      // One login serves every job on this worker, so the cooldown must be shared too.
+      pause = new AuthenticationPause(Date.now() + delayMs, error?.kind, error?.status);
+      log("warn", pause.message, { event: "ksef_auth_wait", status: pause.status, kind: pause.kind, delayMs });
+      throw pause;
     }
   }
 
@@ -41,8 +51,7 @@ export function createGateway(client: KsefClient, creds: KsefCredentials): KsefG
     nip,
     async openSession() {
       const at = await accessToken();
-      keys ??= await client.getPublicKeys();
-      const s = await client.openOnlineSession(at, { publicKeys: keys });
+      const s = await client.openOnlineSession(at);
       // Finish authentication before the worker takes its final seller lock and commits the send claim.
       sessions.set(s.referenceNumber, { session: s, access: at });
       return { sessionRef: s.referenceNumber };

@@ -2,8 +2,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { loggedIn, setup, type Client, type TestCtx } from "../helpers.ts";
-import type { InvoiceStatus } from "../../integrations/ksef/client.ts";
+import type { InvoiceStatus, KsefClient, OnlineSession } from "../../integrations/ksef/client.ts";
 import { KsefError } from "../../integrations/ksef/client.ts";
+import { generateTestSealCertificate } from "../../integrations/ksef/selfsigned.ts";
+import { workerCredentials } from "../../apps/worker/src/ksef-credentials.ts";
+import { createGateway } from "../../apps/worker/src/ksef.ts";
 import { runOnce, type KsefGateway } from "../../apps/worker/src/ksef-process.ts";
 
 const UPO_TEMPLATE = readFileSync(new URL("../../integrations/ksef/fixtures/upo-invoice-test.xml", import.meta.url), "utf8");
@@ -212,6 +215,46 @@ describe("KSeF delivery", () => {
     expect((await detail(id)).state).toBe("accepted");
   });
 
+  test("a submitted invoice survives restarts from seal to token and back without another send", async () => {
+    const remote = new FakeKsef();
+    remote.opts.pending = 1;
+    const { nip } = remote;
+    const seal = { nip, ...generateTestSealCertificate({ nip, organizationName: "Synthetic" }) };
+    const token = workerCredentials({ KSEF_CREDENTIALS_ENV: "test", KSEF_NIP: nip, KSEF_TOKEN: "synthetic-token" })!;
+    const auth: string[] = [];
+    const client = {
+      environment: "test",
+      authenticateXades: async () => { auth.push("xades"); },
+      authenticateWithKsefToken: async (value: string, context: string) => { auth.push(`${value}:${context}`); },
+      waitForAuth: async () => {},
+      redeemToken: async () => ({ accessToken: { token: "local", validUntil: new Date(Date.now() + 3600000).toISOString() } }),
+      getPublicKeys: async () => [],
+      openOnlineSession: async () => ({ referenceNumber: (await remote.openSession()).sessionRef }),
+      sendInvoice: async (_access: string, session: OnlineSession, xml: string) => {
+        const sent = await remote.send({ sessionRef: session.referenceNumber }, xml);
+        return { invoiceReferenceNumber: sent.invoiceRef, invoiceHashB64: sent.hashB64 };
+      },
+      getInvoiceStatus: (_access: string, session: string, ref: string) => remote.status(session, ref),
+      closeSession: async () => {},
+      getUpo: (_access: string, session: string, number: string) => remote.upo(session, number),
+    } as unknown as KsefClient;
+
+    const id = await issuedInvoice();
+    await send(id);
+    expect(await runOnce(ctx.db, createGateway(client, seal))).toBe(true);
+    expect((await detail(id)).state).toBe("submitted");
+    await ctx.db`update jobs set run_at = now() where state = 'pending'`;
+    expect(await runOnce(ctx.db, createGateway({ ...client, environment: "demo" }, { ...token, environment: "demo" }))).toBe(false);
+    expect(await runOnce(ctx.db, createGateway(client, { ...token, nip: "5265877635" }))).toBe(false);
+    expect(await runOnce(ctx.db, createGateway(client, token))).toBe(true);
+    expect((await detail(id)).attempts.at(-1)).toMatchObject({ kind: "status", outcome: "pending" });
+
+    await drain(createGateway(client, seal));
+    expect(await detail(id)).toMatchObject({ state: "accepted", upoAvailable: true, job: { state: "done" } });
+    expect(auth).toEqual(["xades", `synthetic-token:${nip}`, "xades"]);
+    expect(remote.received).toHaveLength(1);
+  });
+
   test("expired or unavailable session on open is retried safely", async () => {
     const id = await issuedInvoice();
     const gw = new FakeKsef();
@@ -220,6 +263,53 @@ describe("KSeF delivery", () => {
     await drain(gw);
     expect(gw.received).toHaveLength(1);
     expect((await detail(id)).state).toBe("accepted");
+  });
+
+  for (const phase of ["queued", "reconcile", "submitted", "accepted"] as const) {
+    test(`a failed token login while ${phase} preserves the delivery budget and resumes without resending`, async () => {
+      const id = await issuedInvoice();
+      const remote = new FakeKsef();
+      if (phase === "reconcile") remote.opts.sendMode = "timeout_after_accept";
+      await send(id);
+      if (phase !== "queued") await drain(remote, phase === "accepted" ? 2 : 1);
+      const before = await detail(id);
+      const attempts = phase === "queued" ? 0 : phase === "reconcile" ? 5 : 39;
+      await ctx.db`update jobs set attempts = ${attempts} where dedupe_key = ${"ksef:" + before.submissionId}`;
+      const broken = createGateway({
+        environment: "test",
+        authenticateWithKsefToken: async () => { throw ke("unauthorized", "do-not-store", 401); },
+      } as unknown as KsefClient, { nip: remote.nip, environment: "test", ksefToken: "synthetic" });
+      await drain(broken, 1);
+      const paused = await detail(id);
+      await drain(remote);
+      expect(paused.job).toMatchObject({ state: "pending", attempts, sellerBlockedAt: null, lastError: "KSeF authentication failed" });
+      expect(paused.state).toBe(before.state);
+      expect(JSON.stringify(paused)).not.toContain("do-not-store");
+      expect(await detail(id)).toMatchObject({ state: "accepted", upoAvailable: true, job: { state: "done" } });
+      expect(remote.received).toHaveLength(1);
+    });
+  }
+
+  test("a token login rate limit delays all jobs on this gateway, not just the first one", async () => {
+    const remote = new FakeKsef();
+    const ids = [await issuedInvoice(), await issuedInvoice()];
+    for (const id of ids) await send(id);
+    let logins = 0;
+    const limited = createGateway({
+      environment: "test",
+      authenticateWithKsefToken: async () => {
+        logins++;
+        throw new KsefError({ kind: "rate_limited", status: 429, retryAfterSec: 600, operation: "auth", message: "synthetic" });
+      },
+    } as unknown as KsefClient, { nip: remote.nip, environment: "test", ksefToken: "synthetic" });
+    const start = Date.now();
+    await runOnce(ctx.db, limited);
+    await runOnce(ctx.db, limited);
+    const jobs = await Promise.all(ids.map(detail));
+    await drain(remote);
+    expect(logins).toBe(1);
+    for (const { job } of jobs) expect(Date.parse(job.runAt) - start).toBeGreaterThanOrEqual(599_000);
+    expect(remote.received).toHaveLength(2);
   });
 
   test("slow processing and late UPO are waited for", async () => {

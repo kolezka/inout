@@ -36,7 +36,18 @@ interface Classified {
   message: string;
 }
 
-export type StepResult = { next: "done" } | { next: "retry" | "wait"; delayMs: number; reason: string } | { next: "held"; reason: string };
+export type StepResult = { next: "done" } | { next: "retry" | "wait" | "auth_wait"; delayMs: number; reason: string } | { next: "held"; reason: string };
+
+/** No invoice operation took place. In particular this is never a rejection of the invoice. */
+export class AuthenticationPause extends Error {
+  constructor(readonly until: number, readonly kind?: string, readonly status?: number) {
+    super("KSeF authentication failed");
+  }
+
+  wait(): StepResult {
+    return { next: "auth_wait", delayMs: Math.max(0, this.until - Date.now()), reason: this.message };
+  }
+}
 
 export const STATUS_POLL_LIMIT = 40;
 const RECONCILE_LIMIT = 6;
@@ -119,6 +130,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         const i = errInfo(e);
         await setState(db, sub.id, { last_error: `open session: ${i.message}` });
         await attempt(db, sub.id, "send", "session_failed", { kind: i.kind, status: i.status });
+        if (e instanceof AuthenticationPause) return e.wait();
         // Nothing was sent yet, so any failure here is safe to retry.
         return { next: "retry", delayMs: backoffMs(attemptNo), reason: "session open failed" };
       }
@@ -168,6 +180,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         const i = errInfo(e);
         await attempt(db, sub.id, "status", "error", { kind: i.kind, status: i.status });
         await setState(db, sub.id, { last_error: `status: ${i.message}` });
+        if (e instanceof AuthenticationPause) return e.wait();
         if (attemptNo >= STATUS_POLL_LIMIT) {
           await setState(db, sub.id, { state: "needs_reconciliation" });
           return { next: "held", reason: "status reads keep failing" };
@@ -194,6 +207,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         const i = errInfo(e);
         await attempt(db, sub.id, "upo", "error", { kind: i.kind, status: i.status });
         await setState(db, sub.id, { last_error: `upo: ${i.message}` });
+        if (e instanceof AuthenticationPause) return e.wait();
         // Acceptance stands; only the receipt is pending.
         return attemptNo >= STATUS_POLL_LIMIT ? { next: "held", reason: "UPO unavailable" } : { next: "retry", delayMs: backoffMs(attemptNo), reason: "upo not ready" };
       }
@@ -215,6 +229,7 @@ async function reconcile(db: Db, gw: KsefGateway, sub: any, attemptNo: number): 
   } catch (e) {
     const i = errInfo(e);
     await attempt(db, sub.id, "reconcile", "error", { kind: i.kind, status: i.status });
+    if (e instanceof AuthenticationPause) return e.wait();
   }
   if (attemptNo >= RECONCILE_LIMIT) {
     // Inconclusive: stop. The operator checks KSeF and either reconciles or explicitly allows one resend.
@@ -249,10 +264,10 @@ async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
 export async function finishJob(db: Db, jobId: number, r: StepResult) {
   if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
   else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
-  // Waiting for owner review is not an attempt against the remote status/reconciliation budget.
+  // Neither seller review nor authentication consumes the status, reconciliation or receipt budget.
   else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
     seller_blocked_at = case when ${r.next === "wait" && r.delayMs > 0} then coalesce(seller_blocked_at, now()) else null end,
-    attempts = greatest(0, attempts - ${r.next === "wait" ? 1 : 0}::int), last_error = ${r.reason}, locked_at = null, updated_at = now()
+    attempts = greatest(0, attempts - ${r.next === "retry" ? 0 : 1}::int), last_error = ${r.reason}, locked_at = null, updated_at = now()
     where id = ${jobId}`;
 }
 

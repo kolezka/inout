@@ -14,6 +14,9 @@ Production deploy needs explicit owner approval. Nothing here runs automatically
 .env                         # from .env.example; NODE_ENV=production, PUBLIC_ORIGIN, POSTGRES_PASSWORD, TRUST_PROXY=true
 ops/secrets/ksef/environment # credential origin, independent of KSEF_ENV
 ops/secrets/ksef/nip         # seller NIP
+# Choose either this file:
+ops/secrets/ksef/token       # KSeF token for this environment and seller NIP
+# Or these three:
 ops/secrets/ksef/seal-cert.pem
 ops/secrets/ksef/seal-key.pem # encrypted PKCS#8
 ops/secrets/ksef/seal-key.passphrase # separate secret
@@ -53,7 +56,7 @@ Migrations are append-only. Editing an applied migration makes `migrate` fail on
 `KSEF_ENV=test` by default. Switching to production requires all of:
 
 1. `KSEF_ENV=prod` and `KSEF_ALLOW_PRODUCTION=true` in `.env` (worker exits otherwise).
-2. A worker-only [type 1 bundle](../ksef/README.md#worker-secrets) for PROD in `ops/secrets/ksef/`. Stop old workers first; they cannot isolate jobs by environment.
+2. A worker-only [token or type 1 bundle](../ksef/README.md#worker-secrets) for PROD in `ops/secrets/ksef/`. Stop old workers first; versions before migration 028 cannot isolate jobs by environment.
 3. Seller data saved and confirmed in the app. Migration 028 clears legacy stamps; every edit clears confirmation. Check pending deliveries before confirming: matching jobs may resume automatically.
 
 ## Recovery
