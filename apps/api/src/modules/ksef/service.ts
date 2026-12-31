@@ -1,3 +1,4 @@
+import { requireDeliverySeller, requireEnvironment, type KsefScope } from "../invoices/seller.ts";
 import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
@@ -124,16 +125,17 @@ export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: s
 }
 
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
-export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource) {
+export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
     if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
+    requireEnvironment(scope, inv.environment);
     const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
-    if (inv.environment === "prod" && process.env.KSEF_ALLOW_PRODUCTION !== "true") throw fail("forbidden", "Production KSeF delivery is disabled", 403);
+    await requireDeliverySeller(tx, inv);
     const { xml, hash } = await submissionXml(tx, inv);
     const [sub] = await tx`
       insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
@@ -177,12 +179,15 @@ export async function ksefDetail(db: Db, invoiceId: string) {
  * - retry_reconcile: look up the remote state again (never resends by itself).
  * - mark_rejected_resend: operator confirmed in KSeF that nothing was accepted; allow one new send.
  */
-export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend", note: string) {
+export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend", note: string, scope: KsefScope) {
   return db.begin(async (tx) => {
     const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (!k) throw fail("not_found", "No KSeF submission", 404);
     // The delete holds this row lock too, so a deleted invoice is seen here once its delete has committed.
-    const [inv] = await tx`select deleted_at from invoices where id = ${invoiceId}`;
+    const [inv] = await tx`select deleted_at, environment, seller_snapshot from invoices where id = ${invoiceId}`;
+    requireEnvironment(scope, inv.environment);
+    requireEnvironment(scope, k.environment);
+    if (action === "mark_rejected_resend") await requireDeliverySeller(tx, inv);
     if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
       throw fail("conflict", `Operator action not allowed in state ${k.state}`, 409);

@@ -41,6 +41,8 @@ async function issuedInvoice(lines = [service]) {
 
 /** Scripted remote KSeF. It records what actually reached it. */
 class FakeKsef implements KsefGateway {
+  readonly environment = "test";
+  readonly nip = "9256116092";
   received: { sessionRef: string; invoiceRef: string; xml: string; hash: string; ksefNumber: string; code: number }[] = [];
   sessions = 0;
   opts: { failOpen?: number; sendMode?: "ok" | "reject" | "timeout_after_accept" | "timeout_before_accept"; statusCode?: number; pending?: number; upoFails?: number; findFails?: number } = {};

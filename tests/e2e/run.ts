@@ -6,6 +6,7 @@ import { startDevPg } from "../../scripts/dev-db.ts";
 import { migrate } from "../../scripts/migrate.ts";
 import { createDb } from "../../apps/api/src/db.ts";
 import { createApp } from "../../apps/api/src/app.ts";
+import type { AppConfig } from "../../apps/api/src/context.ts";
 import { setQuiet } from "../../apps/api/src/log.ts";
 import { hashPassword } from "../../apps/api/src/modules/auth/tokens.ts";
 import { buildWeb } from "../../scripts/build-web.ts";
@@ -191,7 +192,8 @@ const bankApi: EnableBankingApi = {
     return { transactions: [t], continuation_key: null };
   },
 };
-const app = createApp({ db, pdf, bankApi, config: { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
+const config: AppConfig = { publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") };
+const app = createApp({ db, pdf, bankApi, config });
 
 const browser = await launch();
 const page = browser.page;
@@ -339,15 +341,72 @@ try {
     await page.screenshot(join(ART, "desktop-month.png"));
   });
 
-  await step("desktop: seller, invoice 2×100 @23% → 246,00; issue; pay → paid; cash +246", async () => {
+  await step("seller: review only the saved profile, not unsaved edits, at desktop and phone widths", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.fill("#sn", "Sprzedawca E2E");
     // Synthetic NIPs from the FA(3) fixtures: the schema also restricts their prefixes.
-    await page.fill("#snip", "9256116092");
+    await page.fill("#snip", "925-611-60-92");
     await page.fill("#sa1", "ul. Testowa 1, 00-001 Warszawa");
+    if (await page.eval("!!document.querySelector('[data-testid=seller-confirm]')")) throw new Error("new seller can be confirmed before saving");
     await page.click("button[type=submit]", "Zapisz dane sprzedawcy");
     await page.waitFor("document.body.textContent.includes('Zapisano dane sprzedawcy')");
+    const review = await page.text("[data-testid=seller-review]");
+    for (const value of ["Sprzedawca E2E", "9256116092", "ul. Testowa 1, 00-001 Warszawa", "Czynny podatnik VAT"]) {
+      if (!review.includes(value)) throw new Error(`saved seller review missing ${value}`);
+    }
+    if (!(await page.eval("document.querySelector('[data-testid=seller-confirm]')?.disabled"))) throw new Error("saving bypassed explicit review");
+    await page.click("[data-testid=seller-reviewed]");
+    await page.click("[data-testid=seller-edit]");
+    await page.fill("#sn", "Niezapisana zmiana");
+    if (await page.eval("!!document.querySelector('[data-testid=seller-confirm]')")) throw new Error("unsaved edits can be confirmed");
+    await page.click("#s-firma button", "Anuluj");
+    await page.waitFor("document.querySelector('[data-testid=seller-review]')?.textContent.includes('Sprzedawca E2E') && document.querySelector('[data-testid=seller-confirm]')?.disabled");
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await page.eval("window.scrollTo(0, 0)");
+      await layoutCheck(page, w);
+      await visualCheck(page, `seller review ${w}px`);
+      await page.screenshot(join(ART, `${mobile ? "phone" : "desktop"}-seller-review.png`));
+    }
+  });
 
+  await step("seller: a stale review needs a fresh read and a new confirmation", async () => {
+    await page.click("[data-testid=seller-reviewed]");
+    // Another editor replaces the saved profile while this review is open.
+    const status = await page.eval<number>(`fetch('/api/v1/invoicing/seller', { method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Zmieniony sprzedawca E2E', nip: '9256116092', addressLine1: 'ul. Testowa 1, 00-001 Warszawa', vatStatus: 'vat' }) }).then(r => r.status)`);
+    if (status !== 200) throw new Error(`second seller edit: ${status}`);
+    await page.click("[data-testid=seller-confirm]");
+    await page.waitFor("document.querySelector('[data-testid=seller-error]')?.textContent.includes('Wczytaj dane ponownie') && !document.querySelector('[data-testid=seller-confirm]')");
+    await page.click("[data-testid=seller-reload]");
+    await page.waitFor("document.querySelector('[data-testid=seller-review]')?.textContent.includes('Zmieniony sprzedawca E2E') && document.querySelector('[data-testid=seller-confirm]')?.disabled");
+    await page.click("[data-testid=seller-reviewed]");
+    await page.click("[data-testid=seller-confirm]", "Potwierdź dane dla TEST");
+    await page.waitFor("document.querySelector('[data-testid=seller-status]')?.textContent === 'Potwierdzone'");
+  });
+
+  await step("seller: TEST confirmation is local to that environment and saving a change clears it", async () => {
+    // Only read Settings in the other environments. No KSeF client or worker runs in this local app.
+    try {
+      for (const env of ["demo", "prod", "test"] as const) {
+        config.ksefEnvironment = env;
+        await page.reload();
+        await page.waitFor("!!document.querySelector('[data-testid=seller-review]')");
+        const label = await page.text("[data-testid=seller-environment]");
+        if (label !== `KSeF ${env.toUpperCase()}`) throw new Error(`seller environment ${env}: got ${label}`);
+        const status = await page.text("[data-testid=seller-status]");
+        if (status !== (env === "test" ? "Potwierdzone" : "Do sprawdzenia")) throw new Error(`seller status in ${env}: ${status}`);
+      }
+    } finally {
+      config.ksefEnvironment = "test";
+    }
+    await page.click("[data-testid=seller-edit]");
+    await page.fill("#sn", "Sprzedawca E2E");
+    await page.click("button[type=submit]", "Zapisz dane sprzedawcy");
+    await page.waitFor("document.querySelector('[data-testid=seller-status]')?.textContent === 'Do sprawdzenia' && document.querySelector('[data-testid=seller-confirm]')?.disabled");
+  });
+
+  await step("desktop: invoice 2×100 @23% → 246,00; issue; pay → paid; cash +246", async () => {
     await page.click(".sidebar button", "Faktury");
     await page.click("[data-testid=new-invoice]");
     await page.click("button", "Nowy nabywca");

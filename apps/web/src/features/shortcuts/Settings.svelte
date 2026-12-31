@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { get, post, put, errorText } from "../../lib/api.ts";
+  import { get, post, errorText } from "../../lib/api.ts";
   import { MISC } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
   import Categories from "../categories/Categories.svelte";
   import Templates from "../invoices/Templates.svelte";
   import { ask } from "../../lib/confirm.ts";
+  import SellerSettings from "./SellerSettings.svelte";
   import SystemSettings from "./SystemSettings.svelte";
   import AgentTokens from "./AgentTokens.svelte";
   import NumberingSettings from "./NumberingSettings.svelte";
@@ -18,45 +19,14 @@
   let shortcut = $state<{ url: string | null; host: string }>({ url: null, host: "" });
   let label = $state("iPhone");
   let shownToken = $state<{ label: string; token: string } | null>(null);
-  const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"];
-  let seller = $state<any>({ name: "", nip: "", addressLine1: "", addressLine2: "", bankAccount: "", bankName: "", swift: "", signatoryName: "", incomeTaxForm: "none", lumpSumRate: "", email: "", vatStatus: "vat", exemptionBasis: "", logo: "" });
-  let logoError = $state("");
-  // Base64 grows the file by 4/3; this keeps the data URI under the server limit of 200000 characters.
-  const LOGO_MAX_BYTES = 140_000;
-  function pickLogo(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = "";
-    logoError = "";
-    if (!file) return;
-    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
-      logoError = "Logo musi być plikiem PNG, JPEG lub WebP.";
-      return;
-    }
-    if (file.size > LOGO_MAX_BYTES) {
-      logoError = `Logo jest za duże (${Math.round(file.size / 1024)} KB). Maksymalnie 140 KB.`;
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => (seller.logo = String(reader.result));
-    reader.onerror = () => (logoError = "Nie udało się wczytać pliku.");
-    reader.readAsDataURL(file);
-  }
-  let sellerConfirmed = $state<string | null>(null);
-  let env = $state("test");
   let error = $state("");
   let saved = $state("");
 
   async function load() {
     try {
-      const [d, s] = await Promise.all([get("/devices"), get("/invoicing/seller")]);
+      const d = await get("/devices");
       devices = d.devices;
       if (d.shortcut) shortcut = d.shortcut;
-      env = s.environment;
-      if (s.seller) {
-        seller = { ...seller, ...Object.fromEntries(Object.entries(s.seller).map(([k, v]) => [k, v ?? ""])) };
-        sellerConfirmed = s.seller.confirmedAt;
-      }
     } catch (e) {
       error = errorText(e);
     }
@@ -88,10 +58,6 @@
   const revoke = async (d: any) => {
     if (!(await ask({ title: `Odwołać „${d.label}”?`, body: "Skrót na tym urządzeniu przestanie działać. Tego nie można cofnąć.", ok: "Odwołaj", danger: true }))) return;
     run(() => post(`/devices/${d.id}/revoke`));
-  };
-  const saveSeller = (e: Event) => {
-    e.preventDefault();
-    run(() => put("/invoicing/seller", seller), "Zapisano dane sprzedawcy.");
   };
   // Side nav scrolls within the page; the hash stays #settings so routing is untouched.
   function jump(e: Event, id: string) {
@@ -132,52 +98,7 @@
       <section class="sset" id="s-firma">
         <h3 class="title3">Sprzedawca i faktury</h3>
         <p class="footnote sec">Dane na fakturach i w KSeF.</p>
-        <form class="card sform" onsubmit={saveSeller}>
-          <div class="sform-top">
-            <Tile tile={MISC.seller} />
-            <span class="grow">{seller.name || "Dane sprzedawcy"}<span class="footnote sec" style="display:block">KSeF {env === "test" ? "testowy" : "produkcyjny"}</span></span>
-            <span class="badge {sellerConfirmed ? 'b-green' : 'b-orange'}">{sellerConfirmed ? "Potwierdzone" : "Niepotwierdzone"}</span>
-          </div>
-          <div class="sgrid">
-            <div class="sf full"><label for="sn">Nazwa</label><input id="sn" bind:value={seller.name} required /></div>
-            <div class="sf"><label for="snip">NIP</label><input id="snip" inputmode="numeric" bind:value={seller.nip} required /></div>
-            <div class="sf">
-              <label for="sv">VAT</label>
-              <select id="sv" bind:value={seller.vatStatus}><option value="vat">Czynny podatnik VAT</option><option value="exempt">Zwolniony</option></select>
-            </div>
-            {#if seller.vatStatus === "exempt"}<div class="sf full"><label for="se">Podstawa zwolnienia</label><input id="se" bind:value={seller.exemptionBasis} required /></div>{/if}
-            <div class="sf"><label for="sa1">Adres</label><input id="sa1" bind:value={seller.addressLine1} required /></div>
-            <div class="sf"><label for="sa2">Adres c.d.</label><input id="sa2" bind:value={seller.addressLine2} /></div>
-            <div class="sf full"><label for="sb">Konto bankowe</label><input id="sb" bind:value={seller.bankAccount} /></div>
-            <div class="sf"><label for="sbn">Nazwa banku</label><input id="sbn" bind:value={seller.bankName} maxlength="100" data-testid="seller-bank-name" /></div>
-            <div class="sf"><label for="ssw">SWIFT</label><input id="ssw" bind:value={seller.swift} maxlength="11" autocapitalize="characters" data-testid="seller-swift" /></div>
-            <div class="sf">
-              <label for="stf">Forma opodatkowania</label>
-              <select id="stf" bind:value={seller.incomeTaxForm} data-testid="seller-tax-form">
-                <option value="none">Nie podano</option><option value="lump_sum">Ryczałt</option><option value="scale">Skala podatkowa</option><option value="linear">Podatek liniowy</option>
-              </select>
-            </div>
-            {#if seller.incomeTaxForm === "lump_sum"}
-              <div class="sf">
-                <label for="slr">Domyślna stawka ryczałtu</label>
-                <select id="slr" bind:value={seller.lumpSumRate} data-testid="seller-lump-sum-rate"><option value="">Brak</option>{#each LUMP_SUM_RATES as r}<option value={r}>{r.replace(".", ",")}%</option>{/each}</select>
-              </div>
-            {/if}
-            <div class="sf full"><label for="ssig">Osoba upoważniona do wystawienia</label><input id="ssig" bind:value={seller.signatoryName} maxlength="100" data-testid="seller-signatory" /></div>
-            <div class="sf full">
-              <label for="slogo">Logo</label>
-              {#if seller.logo}
-                <div class="split" style="align-items:center"><img src={seller.logo} alt="Logo firmy" style="max-height:40px;max-width:160px;object-fit:contain" data-testid="seller-logo-preview" /><button type="button" class="textbtn" onclick={() => (seller.logo = "")}>Usuń logo</button></div>
-              {/if}
-              <input id="slogo" type="file" accept="image/png,image/jpeg,image/webp" onchange={pickLogo} data-testid="seller-logo" />
-              {#if logoError}<p class="error" role="alert">{logoError}</p>{:else}<span class="footnote sec">PNG, JPEG lub WebP do 140 KB. Pokazują je szablony z galerii; zapisz dane, aby zmiana trafiła na nowe faktury.</span>{/if}
-            </div>
-          </div>
-          <div class="sform-f">
-            <span class="footnote sec">{sellerConfirmed ? "Dane potwierdzone." : "Produkcja KSeF jest zablokowana do czasu potwierdzenia danych."} Zmiana danych nie zmienia wystawionych faktur.</span>
-            <button class="btn" type="submit">Zapisz dane sprzedawcy</button>
-          </div>
-        </form>
+        <SellerSettings />
         <div class="group mt">
           <button class="row" onclick={() => go("settings/templates")} data-testid="open-templates"><Tile tile={MISC.doc} /><span class="grow">Szablony faktur<span class="footnote sec" style="display:block">Wygląd dokumentu i PDF</span></span><Chevron /></button>
         </div>

@@ -378,7 +378,7 @@ export const invoices: ModuleSpec = {
         summary: "Get the seller profile",
         operationId: "getSellerProfile",
         responses: {
-          200: jsonResponse(object({ seller: nullable(ref("SellerProfile")), environment: { ...environment, description: "KSeF environment new invoices are created for." } })),
+          200: jsonResponse(object({ seller: nullable(ref("SellerProfile")), revision: nullable(ref("Uuid")), environment: { ...environment, description: "KSeF environment new invoices are created for." } })),
           ...errors(401),
         },
       },
@@ -409,6 +409,16 @@ export const invoices: ModuleSpec = {
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
+      },
+    },
+    "/invoicing/seller/confirm": {
+      post: {
+        tags,
+        summary: "Confirm the saved seller profile as its owner",
+        description: "Review the current saved revision and environment first. Edits invalidate all confirmations. Does not enable production or queue invoices.",
+        operationId: "confirmSellerProfile",
+        requestBody: jsonBody(object({ confirmed: { type: "boolean", enum: [true] }, revision: ref("Uuid"), environment })),
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 409) },
       },
     },
     "/invoicing/numbering": {

@@ -66,6 +66,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     staticDir: env.STATIC_DIR ?? join(import.meta.dir, "..", "..", "..", "dist", "web"),
     ai,
     ksefEnvironment: ksef,
+    allowKsefProduction: env.KSEF_ALLOW_PRODUCTION === "true",
     iosShortcutUrl,
     aiServer,
     secretKey,
