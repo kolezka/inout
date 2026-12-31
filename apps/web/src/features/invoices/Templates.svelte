@@ -135,6 +135,7 @@
     ["{{buyer.name}} {{buyer.nip}} {{buyer.addressLine1}} {{buyer.addressLine2}}", "nabywca"], ["{{#lines}}{{@index}} {{name}} {{quantity}} {{unit}} {{unitNetPrice}} {{vatRate}} {{net}} {{lumpSumRate}}{{/lines}}", "pozycje (pętla); lumpSumRate tylko przy ryczałcie"],
     ["{{#rates}}{{rate}} {{net}} {{vat}} {{gross}}{{/rates}}", "sumy według stawek"], ["{{totals.net}} {{totals.vat}} {{totals.gross}}", "sumy"], ["{{amountDue.label}}: {{amountDue.value}}", "do zapłaty / do zwrotu"], ["{{amountInWords}}", "kwota słownie"], ["{{#splitPayment}}{{splitPayment}}{{/splitPayment}}", "mechanizm podzielonej płatności"],
     ["{{#banner}}{{banner}}{{/banner}}", "baner szkicu lub środowiska testowego"], ["{{#correction}}{{originalNumber}} {{reason}}{{/correction}}", "korekta"],
+    ["{{#reverseCharge}}{{reverseCharge}}{{/reverseCharge}}", "adnotacja „odwrotne obciążenie” dla np II lub gdy nabywca rozlicza podatek dla np I"],
     ["{{{tables.lines}}} {{{tables.rates}}} {{{tables.before}}} {{{tables.delta}}}", "gotowe tabele HTML"], ["{{#seller.exempt}}{{seller.exemptionBasis}}{{/seller.exempt}}", "zwolnienie z VAT"],
   ];
 </script>

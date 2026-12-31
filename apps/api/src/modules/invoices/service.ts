@@ -6,6 +6,7 @@ import { fail, uuid } from "../../../../../packages/contracts/src/index.ts";
 import {
   computeLines,
   correctionDelta,
+  reverseChargeFor,
   formatInvoiceNumber,
   InvoiceRuleError,
   isIsoDate,
@@ -26,12 +27,14 @@ import { minorToDecimalString, toPlnMinor } from "../../../../../packages/domain
 import { amountInWords } from "../../../../../packages/domain/src/words.ts";
 import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
-import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
+import { documentView, renderInvoiceHtml, type DocumentInput, type FxInfo, type PartySnapshot } from "./document.ts";
 import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { checkPeriod, fxReferenceDate, incomeView, parsePeriod, periodRate, preparePeriodFx, saveIncomeFx, tableDay, type ServicePeriod } from "./periodic-fx.ts";
-import { resolveTemplate } from "./templates.ts";
+import { renderTemplate, type Compiled } from "../../../../../packages/domain/src/template.ts";
+import type { PdfRenderer } from "./pdf.ts";
+import { assertReverseChargeTemplate, resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { resumeCancelled, submissionXml } from "../ksef/service.ts";
+import { resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -62,6 +65,7 @@ export interface DraftInput {
   language?: DocLanguage;
   /** Omitted: off / service on a new draft, the original's on a correction. */
   splitPayment?: boolean;
+  buyerAccountsForTax?: boolean | null;
   saleKind?: SaleKind;
   /** Omit to keep the existing agreement on edit; null explicitly clears it. */
   servicePeriod?: ServicePeriod | null;
@@ -121,6 +125,11 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
   if (o.language !== undefined && o.language !== null) {
     if (o.language !== "pl" && o.language !== "en") throw fail("validation_failed", "language must be pl or en", 400, { field: "language" });
     d.language = o.language;
+  }
+  if (o.buyerAccountsForTax !== undefined) {
+    if (o.buyerAccountsForTax !== null && typeof o.buyerAccountsForTax !== "boolean")
+      throw fail("validation_failed", "buyerAccountsForTax must be true, false or null", 400, { field: "buyerAccountsForTax" });
+    d.buyerAccountsForTax = o.buyerAccountsForTax;
   }
   if (o.splitPayment !== undefined && o.splitPayment !== null) {
     if (typeof o.splitPayment !== "boolean") throw fail("validation_failed", "splitPayment must be true or false", 400, { field: "splitPayment" });
@@ -195,6 +204,14 @@ async function templateRef(tx: any, templateId: string | null | undefined): Prom
   return t.id;
 }
 
+const hasNpI = (t?: InvoiceTotals) => t?.lines.some((l) => l.vatRate === "np I") ?? false;
+
+// A decision belongs to this transaction, never to the buyer or to the rate by itself.
+function draftDecision(d: DraftInput, totals: InvoiceTotals, before?: InvoiceTotals, previous?: boolean | null) {
+  if (!hasNpI(totals) && !hasNpI(before)) return null;
+  return d.buyerAccountsForTax === undefined ? previous ?? null : d.buyerAccountsForTax;
+}
+
 export interface CreateOptions {
   source: EventSource;
   correctedId?: string;
@@ -237,10 +254,11 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: Create
     const s = await seriesFor(tx, d.kind, env);
     const totals = rule(() => computeLines(lines));
     draftRules(totals, currency, b.kind);
+    const decision = draftDecision(d, totals, correctedId ? await currentStateOf(tx, correctedId) : undefined);
     const period = checkPeriod(d.servicePeriod ?? null, d.kind, currency, saleKind, d.saleDate);
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind, document_title, transfer_title, service_from, income_method, vat_fx_method)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind}, ${d.documentTitle}, ${d.transferTitle}, ${period?.from ?? null}, ${period?.incomeMethod ?? null}, ${period?.vatMethod ?? null})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind, document_title, transfer_title, service_from, income_method, vat_fx_method, buyer_accounts_for_tax)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind}, ${d.documentTitle}, ${d.transferTitle}, ${period?.from ?? null}, ${period?.incomeMethod ?? null}, ${period?.vatMethod ?? null}, ${decision})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
     await recordEvent(tx, inv.id, "created", opts.source);
@@ -270,7 +288,9 @@ async function draftChange(tx: Db, inv: any, d: DraftInput) {
   const totals = rule(() => computeLines(d.lines));
   draftRules(totals, currency, b.kind);
   const period = checkPeriod(d.servicePeriod === undefined ? servicePeriodOf(inv) : d.servicePeriod, inv.kind, currency, saleKind, d.saleDate);
-  return { period, splitPayment, saleKind, currency, language, totals, templateId: await templateRef(tx, d.templateId) };
+  const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : undefined;
+  const decision = draftDecision(d, totals, before, d.buyerId === inv.buyer_id ? inv.buyer_accounts_for_tax : null);
+  return { period, decision, splitPayment, saleKind, currency, language, totals, templateId: await templateRef(tx, d.templateId) };
 }
 
 async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput, ch: Awaited<ReturnType<typeof draftChange>>) {
@@ -279,14 +299,14 @@ async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput,
     place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
     correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId},
     service_from = ${ch.period?.from ?? null}, income_method = ${ch.period?.incomeMethod ?? null}, vat_fx_method = ${ch.period?.vatMethod ?? null},
-    document_title = ${d.documentTitle}, transfer_title = ${d.transferTitle}, updated_at = now()
+    document_title = ${d.documentTitle}, transfer_title = ${d.transferTitle}, buyer_accounts_for_tax = ${ch.decision}, updated_at = now()
     where id = ${id}`;
   await writeLines(tx, id, ch.totals.lines);
 }
 
 export async function updateDraft(db: Db, id: string, version: number, d: DraftInput) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select status, version, kind, currency, language, buyer_id, split_payment, sale_kind, service_from, sale_date, income_method, vat_fx_method from invoices where id = ${id} for update`;
+    const [inv] = await tx`select status, version, kind, currency, language, buyer_id, split_payment, sale_kind, service_from, sale_date, income_method, vat_fx_method, corrected_invoice_id, buyer_accounts_for_tax from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status !== "draft") throw fail("invoice_frozen", "Issued invoices cannot be changed; create a correction", 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
@@ -340,7 +360,7 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
 /** Undoes a delete. A local restore must succeed even when resuming delivery is not allowed. */
 export async function restoreInvoice(db: Db, id: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, corrected_invoice_id, deleted_at, environment, seller_snapshot from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, corrected_invoice_id, deleted_at, environment, seller_snapshot, totals_snapshot, buyer_accounts_for_tax from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (!inv.deleted_at) return;
     if (inv.corrected_invoice_id) {
@@ -348,8 +368,9 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource, sc
       if (orig.deleted_at) throw fail("invoice_deleted", "The corrected invoice is deleted; restore it first", 409);
     }
     await tx`update invoices set deleted_at = null where id = ${id}`;
-    const [sub] = await tx`select id, environment, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
-    if (sub?.cancelled_at && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
+    const [sub] = await tx`select id, environment, cancelled_at, reviewed_buyer_tax from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at && reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? sub.reviewed_buyer_tax) !== null
+      && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
       && (inv.environment !== "prod" || await confirmedSnapshot(tx, inv.seller_snapshot))) {
       await resumeCancelled(tx, sub.id);
     }
@@ -385,7 +406,14 @@ async function testMarking(tx: Db): Promise<boolean> {
   return r?.invoice_test_marking ?? true;
 }
 
-export async function buildPreview(db: Db, id: string) {
+async function renderDocument(d: DocumentInput, template?: Compiled, pdf?: PdfRenderer) {
+  if (!template || (!hasNpI(d.totals) && !hasNpI(d.correction?.before))) return renderInvoiceHtml(d, template);
+  const view = documentView(d);
+  await assertReverseChargeTemplate(template, view, pdf);
+  return renderTemplate(template, view);
+}
+
+export async function buildPreview(db: Db, id: string, pdf?: PdfRenderer) {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   if (inv.origin === "imported") throw importedNoDocument();
@@ -401,7 +429,7 @@ export async function buildPreview(db: Db, id: string) {
     correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta: correctionDelta(before, totals) };
   }
   const tpl = await resolveTemplate(db, inv.template_id, inv.language);
-  return renderInvoiceHtml({
+  return renderDocument({
     kind: inv.kind,
     number: null,
     issueDate: isoDate(inv.issue_date),
@@ -419,10 +447,11 @@ export async function buildPreview(db: Db, id: string) {
     currency: inv.currency,
     language: inv.language,
     splitPayment: inv.split_payment,
+    buyerAccountsForTax: inv.buyer_accounts_for_tax,
     testMarking: await testMarking(db),
     documentTitle: inv.document_title,
     transferTitle: inv.transfer_title,
-  }, tpl.compiled);
+  }, tpl.compiled, pdf);
 }
 
 /** An imported invoice has no document of ours; its original is the uploaded file. */
@@ -437,6 +466,7 @@ export function isoDate(d: any): string {
 }
 
 export interface IssueOptions {
+  pdf?: PdfRenderer;
   scope: KsefScope;
   source: EventSource;
   /** NBP lookup for non-PLN invoices. */
@@ -460,6 +490,17 @@ export async function fillIncomeFx(db: Db, id: string, version: number, opts: Pi
   });
 }
 
+// Only compare a past declaration, never use it to answer the new invoice's question.
+async function previousCharge(tx: Db, inv: any): Promise<boolean | null> {
+  const [prev] = await tx`select i.totals_snapshot, i.buyer_accounts_for_tax, k.xml
+    from invoices i left join ksef_submissions k on k.invoice_id = i.id
+    where (i.id = ${inv.corrected_invoice_id} or i.corrected_invoice_id = ${inv.corrected_invoice_id})
+      and i.id <> ${inv.id} and i.status = 'issued' and i.deleted_at is null
+    order by (i.kind = 'correction') desc, i.issued_at desc limit 1`;
+  if (!prev) return null;
+  return prev.xml ? storedReverseCharge(prev.xml) : reverseChargeFor(prev.totals_snapshot, prev.buyer_accounts_for_tax);
+}
+
 /** Everything the document needs, computed from the invoice row and its lines. Shared by issue and the issued edit. */
 async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; exemption_basis: string }, opts: Pick<IssueOptions, "fx" | "manualFx">) {
   const [buyer] = await tx`select * from buyers where id = ${inv.buyer_id}`;
@@ -470,6 +511,10 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   const [orig] = isKor ? await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update` : [];
   const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
   checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
+
+  const charge = reverseChargeFor(before ? { before, after: totals } : totals, inv.buyer_accounts_for_tax);
+  if (charge === null)
+    throw fail("validation_failed", "Specify whether the buyer accounts for tax on np I before issuing", 400, { field: "buyerAccountsForTax" });
 
   // A correction repeats the rate of the original; a new invoice gets the NBP rate before its dates.
   let fx: FxInfo | null = null;
@@ -490,7 +535,10 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   let correction;
   if (before) {
     const delta = correctionDelta(before, totals);
-    if (delta.byRate.every((r) => r.netMinor === 0 && r.vatMinor === 0)) throw fail("validation_failed", "Correction changes nothing", 400);
+    if (delta.byRate.every((r) => r.netMinor === 0 && r.vatMinor === 0)) {
+      const previous = hasNpI(before) && hasNpI(totals) ? await previousCharge(tx, inv) : null;
+      if (previous === null || previous === charge) throw fail("validation_failed", "Correction changes nothing", 400);
+    }
     totalsSnapshot = { before, after: totals, delta, ...delta };
     amountDue = delta.grossMinor;
     correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta };
@@ -499,10 +547,10 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
 }
 
 /** Renders and stores the issued document. A first issue sets issued_at; an edit keeps it. */
-async function storeDocument(tx: Db, inv: any, number: string, numbering: SeriesFormat, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>) {
+async function storeDocument(tx: Db, inv: any, number: string, numbering: SeriesFormat, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>, pdf?: PdfRenderer) {
   const buyerSnapshot = buyerSnap(p.buyer);
   const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
-  const html = renderInvoiceHtml({
+  const html = await renderDocument({
     kind: inv.kind,
     number,
     issueDate: p.issueDate,
@@ -521,10 +569,11 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     language: inv.language,
     fx: p.fx,
     splitPayment: inv.split_payment,
+    buyerAccountsForTax: inv.buyer_accounts_for_tax,
     testMarking: await testMarking(tx),
     documentTitle: inv.document_title,
     transferTitle: inv.transfer_title,
-  }, tpl.compiled);
+  }, tpl.compiled, pdf);
   const sha = createHash("sha256").update(html).digest("hex");
   const fx = p.fx;
   await tx`update invoices set status = 'issued', number = ${number}, number_format = ${numbering.format}, number_reset = ${numbering.reset}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
@@ -565,7 +614,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
       if (!taken) break;
     }
 
-    await storeDocument(tx, inv, number, { format: series.format, reset: series.reset }, sellerSnap(seller), prep).catch((e: any) => {
+    await storeDocument(tx, inv, number, { format: series.format, reset: series.reset }, sellerSnap(seller), prep, opts.pdf).catch((e: any) => {
       throw isNumberConflict(e) ? fail("conflict", `Invoice number ${number} was taken at the same time; issue again`, 409, { field: "number" }) : e;
     });
     await recordEvent(tx, id, "issued", opts.source);
@@ -603,7 +652,7 @@ export async function issuedEditBlocker(tx: Db, inv: any, lock: boolean): Promis
  * Edit of an issued invoice not yet sent to KSeF. Keeps the number, issue time and seller snapshot;
  * buyer, dates and lines come from the payload. The document, its hash and a queued FA(3) XML are rebuilt.
  */
-export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "scope" | "fx" | "source">) {
+export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "scope" | "fx" | "source" | "pdf">) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
@@ -649,7 +698,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
       const paid = (await settlementOf(tx, id)).paidMinor;
       if (paid > prep.amountDue) throw fail("over_allocation", "Payments already recorded exceed the new amount due; remove a payment first", 409, { paidMinor: paid });
     }
-    await storeDocument(tx, fresh, inv.number, numbering, snap, prep);
+    await storeDocument(tx, fresh, inv.number, numbering, snap, prep, opts.pdf);
     await tx`select set_config('inout.invoice_reedit', '', true)`;
 
     const [sub] = await tx`select id from ksef_submissions where invoice_id = ${id}`;
@@ -764,7 +813,7 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
     select i.*, f.rate::text as income_rate, f.table_no as income_table, f.table_date as income_table_date,
-      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
+      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.reviewed_buyer_tax, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     left join invoice_income_fx f on f.invoice_id = i.id and f.income_date = i.sale_date
@@ -788,7 +837,11 @@ export async function invoiceDetail(db: Db, id: string) {
   // Historical non-periodic estimates keep their contract. Never fall back for an unresolved period.
   const estimateFx = servicePeriod ? income?.fx : fx;
   // A draft correction has no stored amount due yet; its live delta is the same figure the issue step will store.
-  const amountDue = inv.amount_due_minor != null ? Number(inv.amount_due_minor) : inv.kind === "correction" ? correctionDelta(await currentStateOf(db, inv.corrected_invoice_id), liveTotals).grossMinor : totals.grossMinor;
+  const before = inv.kind !== "correction" ? undefined : inv.status === "issued" ? totals.before : await currentStateOf(db, inv.corrected_invoice_id);
+  const correctionBase = inv.kind === "vat" && inv.status === "issued" && inv.origin !== "imported"
+    ? corrections.some((c: any) => c.status === "issued") ? await currentStateOf(db, inv.id) : liveTotals
+    : undefined;
+  const amountDue = inv.amount_due_minor != null ? Number(inv.amount_due_minor) : before ? correctionDelta(before, liveTotals).grossMinor : totals.grossMinor;
   return {
     id: inv.id,
     kind: inv.kind,
@@ -814,6 +867,9 @@ export async function invoiceDetail(db: Db, id: string) {
     currency: inv.currency,
     language: inv.language,
     splitPayment: inv.split_payment as boolean,
+    buyerAccountsForTax: (inv.buyer_accounts_for_tax ?? inv.reviewed_buyer_tax ?? null) as boolean | null,
+    beforeHasNpI: hasNpI(before),
+    correctionBaseHasNpI: hasNpI(correctionBase),
     saleKind: inv.sale_kind as SaleKind,
     documentTitle: (inv.document_title ?? null) as string | null,
     transferTitle: (inv.transfer_title ?? null) as string | null,
@@ -879,6 +935,8 @@ export async function duplicateInvoice(db: Db, id: string, today: string, source
     language: inv.language,
     splitPayment: inv.split_payment,
     saleKind: inv.sale_kind,
+    // A copy is a new transaction; leave np I undecided.
+    buyerAccountsForTax: null,
     // The transfer title usually names the copied invoice; the new one starts from its own number.
     documentTitle: inv.document_title,
     transferTitle: null,

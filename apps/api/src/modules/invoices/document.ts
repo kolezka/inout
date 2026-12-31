@@ -1,7 +1,7 @@
 import { formatMoney } from "../../../../../packages/domain/src/money.ts";
 import { amountInWords } from "../../../../../packages/domain/src/words.ts";
 import type { InvoiceTotals, RateTotal } from "../../../../../packages/domain/src/invoices.ts";
-import { isOutOfScopeRate } from "../../../../../packages/domain/src/invoices.ts";
+import { isOutOfScopeRate, reverseChargeFor } from "../../../../../packages/domain/src/invoices.ts";
 import { displayTaxId, type BuyerKind, type DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import { compileTemplate, renderTemplate, type Compiled } from "../../../../../packages/domain/src/template.ts";
 
@@ -53,6 +53,7 @@ export interface DocumentInput {
   fx?: FxInfo | null;
   /** Mechanizm podzielonej płatności; printed only when set. */
   splitPayment?: boolean;
+  buyerAccountsForTax?: boolean | null;
   /** Outside production, print the test-environment banner. Default true. */
   testMarking?: boolean;
   /** Owner's title for this invoice; absent or null prints the default title of its kind. */
@@ -60,13 +61,6 @@ export interface DocumentInput {
   /** Owner's transfer title; absent or null uses the invoice number. */
   transferTitle?: string | null;
 }
-
-/**
- * P_18 "odwrotne obciążenie" for "np I" lines (services to a non-EU business). To confirm with the accountant;
- * "np II" always carries it. One switch, used by the document and the FA(3) mapper.
- */
-export const REVERSE_CHARGE_FOR_NP_I = true;
-export const isReverseCharge = (rates: Iterable<string>) => [...rates].some((r) => r === "np II" || (r === "np I" && REVERSE_CHARGE_FOR_NP_I));
 
 /** Every fixed text of the document, per language. Polish strings are the ones used before languages existed. */
 export const LABELS = {
@@ -200,7 +194,9 @@ export function documentView(d: DocumentInput) {
   const amounts = (t: { netMinor: number; vatMinor: number; grossMinor: number }) => ({ net: f.money(t.netMinor), vat: f.money(t.vatMinor), gross: f.money(t.grossMinor) });
   const rates = (byRate: RateTotal[]) => byRate.map((r) => ({ rate: f.rate(r.vatRate), ...amounts(r) }));
   const allRates = [...d.totals.byRate, ...(d.correction?.before.byRate ?? [])].map((r) => r.vatRate);
-  const reverseCharge = isReverseCharge(allRates);
+  const reverseCharge = reverseChargeFor(d.correction ? { before: d.correction.before, after: d.totals } : d.totals, d.buyerAccountsForTax);
+  if (reverseCharge === null && !draft) throw new Error("Missing np I buyer tax decision");
+  const warning = lang === "pl" ? "Nie ustalono, czy nabywca rozlicza podatek dla np I." : "Buyer tax liability for np I is undecided.";
   const labels = { ...L, bannerEnv: undefined, pay: undefined };
   return {
     language: lang,
@@ -210,7 +206,7 @@ export function documentView(d: DocumentInput) {
     isCorrection: d.kind === "correction",
     isDraft: draft,
     number: d.number ?? "",
-    banner: draft ? L.bannerDraft : d.environment !== "prod" && d.testMarking !== false ? L.bannerEnv(d.environment.toUpperCase()) : "",
+    banner: draft ? (reverseCharge === null ? `${L.bannerDraft} ${warning}` : L.bannerDraft) : d.environment !== "prod" && d.testMarking !== false ? L.bannerEnv(d.environment.toUpperCase()) : "",
     issueDate: d.issueDate,
     // Every approved template already prints the date of supply. For successive settlements show its bounds.
     saleDate: d.serviceFrom ? (lang === "pl" ? `od ${d.serviceFrom} do ${d.saleDate}` : `from ${d.serviceFrom} to ${d.saleDate}`) : d.saleDate,
@@ -229,7 +225,8 @@ export function documentView(d: DocumentInput) {
     totals: amounts(d.totals),
     amountDue: { label: due >= 0 ? L.amountDue : L.amountRefund, value: f.money(Math.abs(due)) },
     amountInWords: amountInWords(Math.abs(due), currency, lang),
-    reverseCharge: reverseCharge ? L.reverseCharge : "",
+    // A mixed draft still has an independent np II obligation while np I is undecided.
+    reverseCharge: (reverseCharge ?? allRates.includes("np II")) ? L.reverseCharge : "",
     fx: d.fx ? { rate: d.fx.rate, tableNo: d.fx.tableNo, date: d.fx.date, text: `${L.fx}: 1 ${currency} = ${lang === "pl" ? d.fx.rate.replace(".", ",") : d.fx.rate} PLN, ${L.fxTable} ${d.fx.tableNo} (${d.fx.date})` } : null,
     correction: d.correction
       ? { originalNumber: d.correction.originalNumber, originalIssueDate: d.correction.originalIssueDate, reason: d.correction.reason, before: { rates: rates(d.correction.before.byRate), totals: amounts(d.correction.before) }, delta: { rates: rates(d.correction.delta.byRate), totals: amounts(d.correction.delta) } }

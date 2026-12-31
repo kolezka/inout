@@ -61,6 +61,10 @@ Migrations are append-only. Editing an applied migration makes `migrate` fail on
 
 ## Recovery
 
+For [np I upgrades](../ksef/README.md#np-i-decisions-and-upgrades), stop old writers and workers before
+migration. Never release an undecided XML without checking the actual document, the buyer's obligation
+and whether KSeF already received it.
+
 - Lost password: `docker compose run --rm app bun run scripts/owner.ts reset-password` (revokes all sessions).
 - Lost phone: **Ustawienia → Skróty iOS → Odwołaj**, or `owner.ts revoke-devices`.
 - KSeF submission in `needs_reconciliation`: check the invoice in the KSeF portal, then use the operator action (`retry_reconcile` if it is there, `mark_rejected_resend` if it is not). The app never resends on its own after an ambiguous failure.
@@ -74,6 +78,7 @@ only counts and ages; block it at the proxy if that is too much.
 Point an uptime monitor at `https://<host>/health/signals`. It returns 503 with a `problems` list when:
 
 - `backup_stale`: no backup in the last 36 hours (or none ever),
+- `ksef_buyer_tax_blocked`: review pending `np I` documents using the [frozen XML procedure](../ksef/README.md#np-i-decisions-and-upgrades),
 - `ksef_seller_blocked`: check the frozen seller and the current confirmed profile in Settings. Do not change valid data to force a match,
 - `jobs_delayed`: a KSeF job has waited more than 15 minutes. Check the worker, credential environment and context NIP against the invoice,
 - `jobs_stuck`: a worker holds a job lock for more than 5 minutes (worker down or hung),

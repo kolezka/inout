@@ -71,6 +71,7 @@ describe("invoice detail and fx preview", () => {
   let plBuyer: string;
   const draft = (buyerId: string, over: Record<string, unknown> = {}) => ({
     buyerId,
+    buyerAccountsForTax: true,
     currency: "USD",
     issueDate: "2026-12-01",
     saleDate: "2026-11-30",

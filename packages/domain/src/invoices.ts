@@ -76,6 +76,18 @@ export interface InvoiceTotals {
   grossMinor: number;
 }
 
+/** FA(3) has one P_18 for the entire document, including StanPrzed on a correction.
+ * null is an unresolved np I decision, never the negative declaration (2). */
+export function reverseChargeFor(
+  totals: InvoiceTotals | { before: InvoiceTotals; after: InvoiceTotals },
+  buyerAccountsForTax: boolean | null | undefined,
+): boolean | null {
+  const lines = "before" in totals ? [...totals.before.lines, ...totals.after.lines] : totals.lines;
+  const npI = lines.some((l) => l.vatRate === "np I");
+  if (npI && typeof buyerAccountsForTax !== "boolean") return null;
+  return lines.some((l) => l.vatRate === "np II") || (npI && buyerAccountsForTax === true);
+}
+
 export class InvoiceRuleError extends Error {
   constructor(
     public code: "validation_failed" | "invoice_type_unsupported",

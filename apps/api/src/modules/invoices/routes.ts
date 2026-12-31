@@ -262,7 +262,7 @@ export function invoiceRoutes() {
     if (!k) throw fail("not_found", "Invoice not found", 404);
     const d = parseDraft(o, k.kind);
     d.buyerId = uuid(d.buyerId, "buyerId");
-    await editIssuedInvoice(deps.db, id, ver(o), d, { scope: deps.config, fx: deps.fx, source: sourceOf(c) });
+    await editIssuedInvoice(deps.db, id, ver(o), d, { scope: deps.config, pdf: deps.pdf, fx: deps.fx, source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id));
   });
 
@@ -294,7 +294,8 @@ export function invoiceRoutes() {
   });
 
   r.get("/invoices/:id/preview", async (c) => {
-    const html = await buildPreview(c.get("deps").db, uuid(c.req.param("id"), "id"));
+    const deps = c.get("deps");
+    const html = await buildPreview(deps.db, uuid(c.req.param("id"), "id"), deps.pdf);
     return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": DOCUMENT_CSP } });
   });
 
@@ -324,7 +325,7 @@ export function invoiceRoutes() {
     if (inv.origin === "imported") throw importedNoDocument();
     if (!deps.pdf) throw fail("internal", "PDF rendering is not available on this server", 503);
     // Issued: rendered from the stored, hashed document, so the PDF always matches it.
-    const html = await buildPreview(deps.db, id);
+    const html = await buildPreview(deps.db, id, deps.pdf);
     const pdf = await deps.pdf.render(html);
     // The inline preview is viewing, not a download. Recorded after rendering, so a failed render leaves no event.
     if (c.req.query("inline") !== "1") await recordEvent(deps.db, id, "pdf_downloaded", sourceOf(c));
@@ -389,7 +390,7 @@ export function invoiceRoutes() {
     const id = uuid(c.req.param("id"), "id");
     const o = await c.req.json().catch(() => ({}));
     const fxManual = o && typeof o === "object" && o.fx ? manualFx(o.fx) : undefined;
-    const res = await issueInvoice(deps.db, id, { scope: deps.config, fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
+    const res = await issueInvoice(deps.db, id, { scope: deps.config, pdf: deps.pdf, fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
     return c.json({ ...res, invoice: await invoiceDetail(deps.db, id) });
   });
 
@@ -481,10 +482,11 @@ export function invoiceRoutes() {
   r.post("/invoices/:id/ksef/operator", async (c) => {
     const o = obj(await c.req.json().catch(() => null));
     const action = o.action;
-    if (action !== "retry_reconcile" && action !== "mark_rejected_resend") throw fail("validation_failed", "Unknown operator action", 400, { field: "action" });
+    if (action !== "retry_reconcile" && action !== "mark_rejected_resend" && action !== "confirm_queued_tax") throw fail("validation_failed", "Unknown operator action", 400, { field: "action" });
     const note = str(o, "note", { max: 500, min: 3 })!;
     const deps = c.get("deps");
-    return c.json(await operatorAction(deps.db, uuid(c.req.param("id"), "id"), action, note, deps.config));
+    const review = o.buyerAccountsForTax === undefined && o.xmlSha256 === undefined ? undefined : { buyerAccountsForTax: o.buyerAccountsForTax, xmlSha256: o.xmlSha256 };
+    return c.json(await operatorAction(deps.db, uuid(c.req.param("id"), "id"), action, note, deps.config, review));
   });
 
   return r;

@@ -26,7 +26,7 @@ test("029 does not infer a period, backfill income or rewrite an existing USD in
     const read = async () => (await db`select to_jsonb(i) as invoice, to_jsonb(k) as submission from invoices i join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.id}`)[0];
     const before = await read();
     expect((await migrate(db)).applied).toContain("029_periodic_service_fx.sql");
-    expect(await read()).toEqual({ ...before, invoice: { ...before.invoice, service_from: null, income_method: null, vat_fx_method: null } });
+    expect(await read()).toEqual({ ...before, invoice: { ...before.invoice, service_from: null, income_method: null, vat_fx_method: null, buyer_accounts_for_tax: null }, submission: { ...before.submission, reviewed_buyer_tax: null } });
     expect(await invoiceDetail(db, inv.id)).toMatchObject({ servicePeriod: null, income: null, pln: { netMinor: 410000 }, lumpSumTaxMinor: 49200 });
     expect(await db`select * from invoice_income_fx`).toHaveLength(0);
     expect((await migrate(db)).applied).toEqual([]);

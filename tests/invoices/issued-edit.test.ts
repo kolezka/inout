@@ -240,7 +240,7 @@ describe("editing an issued invoice before KSeF", () => {
   test("the currency cannot change: payments and corrections are in the invoice currency", async () => {
     const us = (await c.post("/api/v1/invoicing/buyers", { name: "US Buyer", taxId: "12-3456789", countryCode: "US", addressLine1: "1 Main St" })).body.id;
     const np = [{ name: "Consulting", unit: "h", quantity: "1", unitNetPrice: "100.00", vatRate: "np I" }];
-    const inv = await issued({ buyerId: us, lines: np });
+    const inv = await issued({ buyerId: us, lines: np, buyerAccountsForTax: false });
     expect(inv.currency).toBe("PLN");
     expect((await c.post(`/api/v1/invoicing/invoices/${inv.id}/payments`, { newTransaction: { amountMinor: 10000, occurredAt: "2026-05-12T10:00:00+02:00" } })).status).toBe(201);
     const d = await detail(inv.id);

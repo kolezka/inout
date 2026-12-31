@@ -84,8 +84,9 @@ describe("FA(3) builder", () => {
       ...base, currency: "USD", lines: [{ ...base.lines[0]!, vatRate: "np I" }],
       totals: [{ vatRate: "np I", net: "200.00" }], grossTotal: "200.00",
     };
+    expect(() => buildFa3Xml(usd)).toThrow(/explicit reverseCharge/);
     for (const exchangeRate of ["0", "-3", "4,1234", "3.1234567", "03.9876"]) {
-      expect(() => buildFa3Xml({ ...usd, exchangeRate })).toThrow(/exchangeRate/);
+      expect(() => buildFa3Xml({ ...usd, reverseCharge: false, exchangeRate })).toThrow(/exchangeRate/);
     }
   });
   test("multi-rate summary is ordered per schema", () => {

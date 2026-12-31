@@ -119,6 +119,10 @@ export function dateTime(iso: string): string {
 }
 
 export function errorText(e: unknown): string {
+  if (e instanceof ApiFailure && (e.details as any)?.field === "templateId" && e.status === 503)
+    return "Nie udało się sprawdzić wydruku. Spróbuj ponownie albo wybierz szablon wbudowany.";
+  if (e instanceof ApiFailure && e.code === "validation_failed" && (e.details as any)?.field === "buyerAccountsForTax")
+    return "Sprawdź w edytorze faktury, czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I. Wybierz „Tak” lub „Nie”.";
   if (e instanceof ApiFailure) return MESSAGES[e.code] ?? e.message;
   return "Coś poszło nie tak. Spróbuj ponownie.";
 }

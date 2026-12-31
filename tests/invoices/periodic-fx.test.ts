@@ -19,7 +19,7 @@ describe("USD service periods", () => {
   const calls: string[] = [];
   let endTable: typeof incomeFx | null;
   const body = (over = {}) => ({
-    buyerId, currency: "USD", issueDate: "2025-03-14", saleDate: period.to, dueDate: "2025-04-15", servicePeriod: period,
+    buyerId, buyerAccountsForTax: false, currency: "USD", issueDate: "2025-03-14", saleDate: period.to, dueDate: "2025-04-15", servicePeriod: period,
     lines: [{ name: "Service", unit: "h", quantity: "1", unitNetPrice: "1000.00", vatRate: "np I", lumpSumRate: "12" }], ...over,
   });
   async function draft(over = {}) {
@@ -76,6 +76,7 @@ describe("USD service periods", () => {
     const [row] = await ctx.db`select * from invoices where id = ${inv.id}`;
     const { xml, hash } = await submissionXml(ctx.db, row);
     expect(xml).toContain("<KursWaluty>4.1000</KursWaluty>");
+    expect(xml).toContain("<P_18>2</P_18>");
     expect((await validateFa3(xml)).valid).toBe(true);
     // Synthetic frozen submission, no enqueue, no worker, no external service.
     await ctx.db`insert into ksef_submissions (invoice_id, environment, state, schema_code, xml, xml_sha256_b64, ksef_number)
