@@ -171,7 +171,7 @@ describe("migration 025", () => {
       const r = await migrate(db);
       expect(r.applied).toContain("025_invoice_titles.sql");
       const after = (await db`select to_jsonb(i) as j from invoices i where id = ${inv.id}`)[0].j;
-      expect(after).toEqual({ ...before, document_title: null, transfer_title: null, service_from: null, income_method: null, vat_fx_method: null });
+      expect(after).toEqual({ ...before, document_title: null, transfer_title: null, buyer_accounts_for_tax: null, service_from: null, income_method: null, vat_fx_method: null });
       expect(after.document_html).toBe(doc);
     } finally {
       rmSync(dir, { recursive: true, force: true });

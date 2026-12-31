@@ -220,6 +220,25 @@ test("a visible paused correction blocks a competing delta, unlike a hidden canc
   expect((await c.post(`${first.url}/ksef`)).status).toBe(200);
 });
 
+test("manual acceptance preserves the explicit np I decision and rejects a different P_18", async () => {
+  const buyer = await c.post(`${api}/buyers`, { name: "Test US", countryCode: "US", taxId: "TEST1", addressLine1: "Test 2" });
+  const draft = await c.post(invoices, { ...fields(), buyerId: buyer.body.id, buyerAccountsForTax: false,
+    lines: [{ ...fields().lines[0], vatRate: "np I" }] });
+  expect(draft.status).toBe(201);
+  const id = draft.body.id;
+  const url = `${invoices}/${id}`;
+  const issued = await c.post(`${url}/issue`);
+  expect(issued.status).toBe(200);
+  const { number, version, environment } = issued.body.invoice;
+  const { invoice, confirm, request } = await exported({ id, url, number, version, environment });
+  expect(invoice.xml).toContain("<P_18>2</P_18>");
+  const other = syntheticUpo(seal, { ...invoice, xml: invoice.xml.replace("<P_18>2", "<P_18>1") });
+  expect((await c.post(confirm, { ...request, ...other })).status).toBe(422);
+  expect((await c.post(confirm, request)).status).toBe(200);
+  expect(await detail(url)).toMatchObject({ buyerAccountsForTax: false, ksef: { state: "accepted", deliveryMethod: "manual" } });
+  expect((await c.get(`${url}/ksef/xml`)).body).toBe(invoice.xml);
+});
+
 test("the same number cannot be bound to two invoices in one environment", async () => {
   const first = await exported(await issue());
   const second = await exported(await issue());

@@ -8,6 +8,7 @@
 import { ApiError } from "../../../packages/contracts/src/index.ts";
 import { correctionBase, isKsefNumberConflict } from "../../api/src/modules/ksef/service.ts";
 import type { Db } from "../../api/src/db.ts";
+import { reverseChargeFor } from "../../../packages/domain/src/invoices.ts";
 import { recordEvent } from "../../api/src/modules/invoices/events.ts";
 import { confirmedSnapshot } from "../../api/src/modules/invoices/seller.ts";
 import type { InvoiceStatus, KsefEnvironment } from "../../../integrations/ksef/client.ts";
@@ -38,7 +39,7 @@ interface Classified {
   message: string;
 }
 
-export type StepResult = { next: "done" } | { next: "retry" | "wait" | "auth_wait"; delayMs: number; reason: string } | { next: "held"; reason: string };
+export type StepResult = { next: "done" } | { next: "retry" | "wait" | "auth_wait"; delayMs: number; reason: string; sellerBlocked?: boolean; buyerTaxBlocked?: boolean } | { next: "held"; reason: string };
 
 /** No invoice operation took place. In particular this is never a rejection of the invoice. */
 export class AuthenticationPause extends Error {
@@ -129,7 +130,7 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
 }
 
 export async function processSubmission(db: Db, gw: KsefGateway, submissionId: string, attemptNo: number): Promise<StepResult> {
-  const [sub] = await db`select k.*, i.seller_snapshot, i.kind as invoice_kind from ksef_submissions k join invoices i on i.id = k.invoice_id
+  const [sub] = await db`select k.*, i.seller_snapshot, i.kind as invoice_kind, i.totals_snapshot, i.buyer_accounts_for_tax from ksef_submissions k join invoices i on i.id = k.invoice_id
     where k.id = ${submissionId} and k.environment = ${gw.environment} and i.environment = k.environment
       and i.seller_snapshot->>'nip' = ${gw.nip}`;
   if (!sub) return { next: "held", reason: "submission missing or outside worker scope" };
@@ -150,8 +151,11 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
           return { next: "held", reason: "Unsettled correction base; cancel the queue and resolve previous corrections first" };
         }
       }
-      if (gw.environment === "prod" && !(await confirmedSnapshot(db, sub.seller_snapshot)))
-        return { next: "wait", delayMs: 300_000, reason: "waiting for matching seller confirmation" };
+      // Legacy queued XML is evidence, not an explicit decision. Never interrupt reconciliation above.
+      const buyerTaxBlocked = reverseChargeFor(sub.totals_snapshot, sub.buyer_accounts_for_tax ?? sub.reviewed_buyer_tax) === null;
+      const sellerBlocked = gw.environment === "prod" && !(await confirmedSnapshot(db, sub.seller_snapshot));
+      if (buyerTaxBlocked || sellerBlocked)
+        return { next: "wait", delayMs: 300_000, reason: buyerTaxBlocked ? "waiting for np I buyer tax decision" : "waiting for matching seller confirmation", sellerBlocked, buyerTaxBlocked };
       let session: GatewaySession;
       try {
         session = await gw.openSession();
@@ -292,10 +296,11 @@ async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
 
 export async function finishJob(db: Db, jobId: number, r: StepResult) {
   if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
-  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, seller_blocked_at = null, updated_at = now() where id = ${jobId}`;
-  // Neither seller review nor authentication consumes the status, reconciliation or receipt budget.
+  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, seller_blocked_at = null, buyer_tax_blocked_at = null, updated_at = now() where id = ${jobId}`;
+  // Neither owner review nor authentication consumes the status, reconciliation or receipt budget.
   else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
-    seller_blocked_at = case when ${r.next === "wait" && r.delayMs > 0} then coalesce(seller_blocked_at, now()) else null end,
+    buyer_tax_blocked_at = case when ${r.next === "wait" && r.buyerTaxBlocked === true} then coalesce(buyer_tax_blocked_at, now()) else null end,
+    seller_blocked_at = case when ${r.next === "wait" && r.sellerBlocked === true} then coalesce(seller_blocked_at, now()) else null end,
     attempts = greatest(0, attempts - ${r.next === "retry" ? 0 : 1}::int), last_error = ${r.reason}, locked_at = null, updated_at = now()
     where id = ${jobId}`;
 }

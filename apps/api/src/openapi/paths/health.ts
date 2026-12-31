@@ -2,7 +2,7 @@ import { PUBLIC, arrayOf, jsonResponse, nullable, object, ref, type ModuleSpec }
 
 const signals = object({
   ok: { type: "boolean" },
-  problems: arrayOf({ type: "string", enum: ["backup_stale", "jobs_delayed", "jobs_held", "jobs_failed", "jobs_stuck", "ksef_seller_blocked", "ksef_needs_reconciliation"] }),
+  problems: arrayOf({ type: "string", enum: ["backup_stale", "jobs_delayed", "jobs_held", "jobs_failed", "jobs_stuck", "ksef_buyer_tax_blocked", "ksef_seller_blocked", "ksef_needs_reconciliation"] }),
   backup: object({ lastAt: nullable(ref("Instant")), lastVerifiedAt: nullable(ref("Instant")), ageHours: nullable({ type: "integer" }), stale: { type: "boolean" } }),
   jobs: object({ oldestPendingSeconds: nullable({ type: "integer" }), held: { type: "integer" }, failed: { type: "integer" }, stuckRunning: { type: "integer" } }),
   ksef: object({ needsReconciliation: { type: "integer" } }),

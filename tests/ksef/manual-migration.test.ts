@@ -10,7 +10,7 @@ test("027 rolls back conflicting numbers and preserves queued, in-flight and acc
   const dir = mkdtempSync(join(tmpdir(), "inout-upgrade-"));
   try {
     const all = join(import.meta.dir, "../../db/migrations");
-    // Main already has seller review (028) and periodic FX (029) before installing 027.
+    // Install 027 on top of the migrations already on main, including seller review, periodic FX and buyer tax.
     for (const f of readdirSync(all).filter(f => !f.startsWith("027_"))) copyFileSync(join(all, f), join(dir, f));
     await migrate(db, dir);
     const [buyer] = await db`insert into buyers (name, nip, tax_id, address_line1) values ('Synthetic', '7422265291', '7422265291', 'Test 2') returning id`;

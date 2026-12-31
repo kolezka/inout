@@ -102,9 +102,25 @@ Buyer snapshot gains `kind`, `taxId`, `countryCode`, `language`. Old snapshots w
   case, buyer outside the EU). `np II`: B2B services to an EU taxable person (art. 100 ust. 1 pkt 4).
 - Allowed combinations, enforced on save: `np II` only for `eu` buyers; `np I` for `foreign` buyers (and `eu` if the
   owner picks it). `domestic` buyers cannot use `np`.
-- Annotation on the document and FA(3) `P_18`: "Reverse charge / odwrotne obciążenie" when the invoice has `np II`
-  lines. For `np I` the default is also `P_18 = 1` with the same text (art. 106e ust. 1 pkt 18 covers art. 28b
-  services where the buyer pays the tax). **To confirm with the accountant**; it is one constant to flip.
+- For `np I`, ask whether the buyer must account for VAT or a similar tax on the supply. Neither a
+  country, a VAT ID, a currency nor `np I` itself answers that question. See [art. 106e ust. 1 pkt 18,
+  VAT Act (Dz.U. 2026 poz. 1263, p. 124)](https://api.sejm.gov.pl/eli/acts/DU/2026/1263/text/O/D20261263.pdf#page=124)
+  and the [MF FA(3) 1-0E schema, `P_18` and `P_12`](https://crd.gov.pl/wzor/2025/06/25/13775/schemat.xsd).
+  The XSD permits both values; it cannot decide the tax treatment of a transaction.
+- `buyerAccountsForTax: true` prints “Odwrotne obciążenie” / “Reverse charge” and sets `P_18=1`.
+  `false` omits the annotation and sets `P_18=2`. A document containing `np II` still requires the
+  annotation and `1` independently, including mixed invoices. Polish VAT rates alone still give `2`.
+  This decision changes neither the lines and totals nor `P_18A` (split payment).
+- A new draft, copy or correction starts undecided unless explicitly answered. `null` clears the
+  decision. Omitting it on edit keeps it for the same buyer; changing buyer without a new answer or
+  removing the last applicable line clears it. For corrections, consider both the current base and
+  the replacement lines, then freeze the correction's own answer. Do not edit the original.
+  A correction changing only the declaration may have zero monetary delta if the previous `P_18`
+  is known and different. Compare the last frozen XML or prior explicit decision, never infer a
+  new decision from either. Without evidence of a change, the existing no-op rejection stands.
+- An undecided `np I` may be saved and previewed as a draft. It cannot be issued or saved as an
+  issued edit. Templates must use the conditional `{{reverseCharge}}` value, not permanent wording.
+  See [historical documents and rollout](../ksef/README.md#np-i-decisions-and-upgrades).
 
 ### KSeF FA(3)
 
@@ -134,8 +150,10 @@ Buyer snapshot gains `kind`, `taxId`, `countryCode`, `language`. Old snapshots w
 - Template choice (builder's call): `invoice_templates` gains `language` (`pl`/`en`, existing rows `pl`), and the
   default becomes per language. An English invoice uses the English default, else the built-in English template; a
   custom Polish template is never used for an English invoice. The required-field check runs on samples in the
-  template's language only, so existing custom templates keep saving and issuing exactly as today. For the check,
-  the buyer id counts as present if `buyer.taxId` is printed (a domestic sample still requires the NIP).
+  template's language with and without the annotation, for VAT and corrections. Check the actual branch
+  of saved templates when previewing or issuing `np I`; a missing, hidden or unconditional annotation
+  can block use until updated. The buyer id counts as present if `buyer.taxId` is printed (a domestic
+  sample still requires the NIP).
 - Dates in EN as `2026-11-30` (ISO, unambiguous for a US reader), amounts with `.` decimal separator.
 
 ### Corrections

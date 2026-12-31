@@ -578,7 +578,7 @@ try {
     await page.eval("fetch('/api/v1/invoicing/templates/builtin/default', { method: 'POST' })");
   });
 
-  await step("desktop: US buyer with tax id, USD np I invoice; no NBP source → manual rate; receivables per currency", async () => {
+  await step("US buyer, USD np I: require an explicit tax answer; manual NBP rate; receivables per currency", async () => {
     await page.click(".sidebar button", "Faktury");
     await page.click("[data-testid=new-invoice]");
     await page.click("button", "Nowy nabywca");
@@ -596,7 +596,33 @@ try {
     await page.fill("[data-testid=line-name]", "Consulting");
     await page.fill("[data-testid=line-price]", "1000.00");
     await page.waitFor("document.querySelector('[data-testid=gross]')?.textContent.replace(/\\s/g,'') === '1000,00USD'");
+    const undecided = "document.querySelectorAll('[data-testid=buyer-tax] input[type=radio]').length === 2 && !document.querySelector('[data-testid=buyer-tax] input:checked')";
+    await page.waitFor(undecided);
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await page.eval("document.querySelector('[data-testid=buyer-tax]').scrollIntoView({block:'center'})");
+      await layoutCheck(page, w);
+      await page.screenshot(join(ART, `${mobile ? "phone" : "desktop"}-buyer-tax.png`));
+    }
     await page.click("[data-testid=save-invoice]");
+    await page.waitFor("document.querySelector('[data-testid=issue]')?.disabled && document.querySelector('[data-testid=next]')?.textContent.includes('np I') && document.querySelector('[data-testid=buyer-tax-answer]')?.textContent.includes('Brak odpowiedzi')");
+    await page.click("[data-testid=edit-draft]");
+    await page.waitFor(undecided);
+    await page.click("[data-testid=buyer-tax-yes]");
+    await page.click("[data-testid=buyer-tax-reset]");
+    await page.waitFor(undecided);
+    await page.click("[data-testid=buyer-tax-yes]");
+    await page.selectByText("[data-testid=buyer]", "Nabywca E2E");
+    await page.waitFor(undecided);
+    await page.selectByText("[data-testid=buyer]", "Acme Inc.");
+    await page.click("[data-testid=buyer-tax-no]");
+    await page.fill("[data-testid=line-rate]", "np II");
+    await page.waitFor("!document.querySelector('[data-testid=buyer-tax]')");
+    await page.fill("[data-testid=line-rate]", "np I");
+    await page.waitFor(undecided);
+    await page.click("[data-testid=buyer-tax-no]");
+    await page.click("[data-testid=save-invoice]");
+    await page.waitFor("document.querySelector('[data-testid=issue]')?.disabled === false && document.querySelector('[data-testid=buyer-tax-answer]')?.textContent.trim() === 'Nie'");
     await page.click("[data-testid=issue]");
     // The e2e server has no NBP lookup, so issuing asks for the rate by hand.
     await page.waitFor("!!document.querySelector('[data-testid=fx-form]')");
@@ -608,6 +634,17 @@ try {
     await page.waitFor("document.querySelector('[data-testid=invoice-gross]')?.textContent.replace(/\\s/g,'') === '1000,00USD'");
 
     await page.waitFor("!!document.querySelector('[data-testid=income-unconfirmed]') && !document.querySelector('[data-testid=invoice-pit-pln]')");
+    await page.click("[data-testid=edit-issued]");
+    await page.waitFor("document.querySelector('[data-testid=buyer-tax-no]')?.checked");
+    await page.click("[data-testid=buyer-tax-reset]");
+    await page.waitFor("document.querySelector('[data-testid=save-invoice]')?.disabled");
+    await page.click("[data-testid=cancel-invoice]");
+    await page.click("button", "Wystaw korektę");
+    await page.waitFor(undecided);
+    await page.fill("[data-testid=line-rate]", "np II");
+    await page.waitFor(`document.querySelector('[data-testid=line-rate]')?.value === 'np II' && ${undecided}`);
+    await page.click("[data-testid=cancel-invoice]");
+
     await page.click("[data-testid=pay-new]");
     await page.waitFor("!!document.querySelector('[data-testid=pay-settled]')");
     await page.fill("[data-testid=pay-amount]", "1600,00");
@@ -1183,6 +1220,7 @@ try {
     await page.fill("[data-testid=line-name]", "Monthly consulting");
     await page.fill("[data-testid=line-price]", "1000.00");
     await page.waitFor("document.querySelector('[data-testid=fx-preview]')?.textContent.includes('050/A/NBP/2025')");
+    await page.click("[data-testid=buyer-tax-yes]");
     await inspect("income-method", "period-editor");
     await page.click("[data-testid=save-invoice]");
     await page.waitFor("!!document.querySelector('[data-testid=income-draft]')");
@@ -1204,6 +1242,8 @@ try {
     await page.waitFor("document.querySelector('[data-testid=line-name]')?.value === 'Monthly consulting'");
     await page.fill('input[placeholder="np. rabat"]', "Test");
     await page.fill("[data-testid=line-price]", "800.00");
+    await page.waitFor("!document.querySelector('[data-testid=buyer-tax] input:checked')");
+    await page.click("[data-testid=buyer-tax-yes]");
     await page.click("[data-testid=save-invoice]");
     await page.waitFor("!!document.querySelector('[data-testid=issue], [role=alert].error')");
     const saveError = await page.eval<string>("document.querySelector('[role=alert].error')?.textContent ?? ''");

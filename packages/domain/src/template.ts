@@ -109,7 +109,7 @@ function lookup(stack: Frame[], path: string): unknown {
 const printable = (v: unknown) => (typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : "");
 const truthy = (v: unknown) => (Array.isArray(v) ? v.length > 0 : !!v);
 
-export function renderTemplate(c: Compiled, data: unknown): string {
+export function renderTemplate(c: Compiled, data: unknown, mapValue?: (path: string, value: string) => string): string {
   const out: string[] = [];
   let size = 0;
   const push = (s: string) => {
@@ -123,7 +123,8 @@ export function renderTemplate(c: Compiled, data: unknown): string {
       if (++steps > MAX_STEPS) throw new TemplateError(`template does more than ${MAX_STEPS} steps; check nested loops`, n.t === "section" ? n.line : 0);
       if (n.t === "text") push(n.v);
       else if (n.t === "var") {
-        const s = printable(lookup(stack, n.path));
+        const value = printable(lookup(stack, n.path));
+        const s = mapValue ? mapValue(n.path, value) : value;
         push(n.raw ? s : escapeHtml(s));
       } else {
         const v = lookup(stack, n.path);

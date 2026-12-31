@@ -72,6 +72,7 @@ describe("invoicing a US company in USD, in English", () => {
   const sellerNip = "9256116092"; // The FA(3) NIP pattern also excludes x00 prefixes, unlike a checksum alone.
   const draft = (buyerId: string, over: Record<string, unknown> = {}) => ({
     buyerId,
+    buyerAccountsForTax: true,
     currency: "USD",
     issueDate: "2026-12-01",
     saleDate: "2026-11-30",

@@ -246,9 +246,8 @@ fallback is not XSD validation.
   per-rate differences, reference to the original's KSeF number). Buyers: Polish NIP, EU VAT number
   (`KodUE`+`NrVatUE`), foreign id (`KodKraju`+`NrID`) or `BrakID`. Currencies PLN and USD; a non-PLN invoice may
   only carry rates without VAT (`np I` / `np II`, P_13_8 / P_13_9), so no `KursWalutyZ` or P_14_xW is emitted.
-  `P_18` (reverse charge) is 1 when the invoice has `np II` lines, and for `np I` while
-  `REVERSE_CHARGE_FOR_NP_I` in `apps/api/src/modules/invoices/document.ts` is true (to confirm with the
-  accountant). No advances, margin, split payment, or export of goods. See `docs/design/foreign-invoices.md`.
+  `P_18` uses the same [invoice decision](../design/foreign-invoices.md#vat-rates) as the printed
+  annotation, across both sides of a correction. `P_18A` is separate.
 - A correction is sent only after the original is accepted by KSeF (`409 ksef_original_not_accepted`), because the
   KOR must carry the original's KSeF number. Verified on TEST 2026-11-28: TEST-KOR accepted with status 200 and UPO.
 - The TEST UPO does not validate against the published `upo-v4-3.xsd`: `NazwaPodmiotuPrzyjmujacego` is
@@ -264,3 +263,34 @@ fallback is not XSD validation.
 
 `bun integrations/ksef/test-roundtrip.ts [--lab /tmp/ksef-lab] [--foreign]` runs steps 1 to 7 on TEST with synthetic NIPs and
 writes `<lab>/evidence.json` (no secrets). Private key and cert go to `<lab>/secret/`; the lab dir must be under `/tmp`.
+
+## np I decisions and upgrades
+
+1. Pause issuance, edits and delivery, stop old workers and drain any active claims. Apply
+   `030_np_i_buyer_tax.sql` before starting the matching API, web app and workers. It only adds nullable
+   columns for the invoice decision, separate frozen-XML review and job hold. No HTML, XML, hash, status or other historical data is rewritten. Do not backfill
+   from the previous automatic annotation, buyer address, rate or existing `P_18`.
+2. Review pending `np I` invoices, including `StanPrzed` on corrections. An old invoice still shows its
+   stored document and downloads its existing XML unchanged. Without a recorded decision, building a
+   new XML, enqueueing or explicitly resending is blocked. A queued job without a session waits before
+   authentication. An existing session still reconciles by the saved hash; status and UPO checks continue.
+3. For an editable, unsent invoice, verify the tax treatment and save the explicit decision. As with
+   any permitted edit, this regenerates the document and, **only for an unclaimed queued submission**,
+   its XML and hash in the same transaction. A pending worker may resume within five minutes. Review
+   before saving. For a cancelled job, resume explicitly after review. If the record is frozen, do not
+   unlock it or change the XML: review the original and the KSeF status with the accountant before
+   deciding how to correct it. An old custom template with missing or fixed wording needs updating.
+4. For frozen payloads, compare the printed document, the transaction and the exact downloaded XML.
+   Verify the remote status first. **Never send again if accepted or uncertain.** Use `retry_reconcile`
+   to investigate an uncertain outcome. If both documents agree with the verified decision and a send
+   is appropriate, use `POST /api/v1/invoicing/invoices/{id}/ksef/operator` with `note`, the explicit
+   boolean `buyerAccountsForTax` and `xmlSha256` (Base64 SHA-256 of the reviewed bytes):
+   - `confirm_queued_tax` only for `queued` without a session or invoice reference, e.g. after a failed
+     login. Active jobs can run immediately. A cancelled job still needs a separate resume.
+   - `mark_rejected_resend` only for `rejected` or `needs_reconciliation` after confirming non-receipt.
+   - A stale hash or conflicting `P_18` blocks release. This is a separate, logged operator decision,
+     not an edit to the invoice or XML. If the documents disagree, keep delivery blocked and obtain
+     accounting review. `ksef_buyer_tax_blocked` signals pending jobs requiring an answer.
+5. Rollback: stop new writes and delivery first. Keep the column and frozen payloads. The old code
+   ignores negative decisions and may emit `1`, so keep issuance, edits, XML generation and sends
+   disabled until a compatible version is restored. Do not run mixed versions.
