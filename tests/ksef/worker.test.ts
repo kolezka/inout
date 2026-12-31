@@ -47,7 +47,7 @@ let remoteNumber = 0;
 class FakeKsef implements KsefGateway {
   environment: "test" | "demo" = "test";
   readonly nip = "9256116092";
-  received: { sessionRef: string; invoiceRef: string; xml: string; hash: string; ksefNumber: string; code: number }[] = [];
+  received: { sessionRef: string; invoiceRef: string; xml: string; offlineMode?: boolean; hash: string; ksefNumber: string; code: number }[] = [];
   sessions = 0;
   opts: { failOpen?: number; sendMode?: "ok" | "reject" | "timeout_after_accept" | "timeout_before_accept"; statusCode?: number; pending?: number; upoFails?: number; findFails?: number } = {};
   private n = 0;
@@ -56,13 +56,13 @@ class FakeKsef implements KsefGateway {
     if (this.opts.failOpen && this.opts.failOpen-- > 0) throw ke("server", "unavailable", 503);
     return { sessionRef: `S-${++this.sessions}` };
   }
-  async send(session: { sessionRef: string }, xml: string) {
+  async send(session: { sessionRef: string }, xml: string, offlineMode?: boolean) {
     const { sha256Base64 } = await import("../../integrations/ksef/fa3.ts");
     const hash = sha256Base64(xml);
     const mode = this.opts.sendMode ?? "ok";
     if (mode === "reject") throw ke("rejected", "Invalid XML", 400);
     if (mode === "timeout_before_accept") throw ke("timeout", "timeout");
-    const entry = { sessionRef: session.sessionRef, invoiceRef: `I-${++this.n}`, xml, hash, ksefNumber: fakeKsefNumber(++remoteNumber), code: this.opts.statusCode ?? 200 };
+    const entry = { sessionRef: session.sessionRef, invoiceRef: `I-${++this.n}`, xml, offlineMode, hash, ksefNumber: fakeKsefNumber(++remoteNumber), code: this.opts.statusCode ?? 200 };
     if (this.received.some((r) => r.hash === hash && r.code === 200)) entry.code = 440;
     this.received.push(entry);
     if (mode === "timeout_after_accept") throw ke("timeout", "timeout");
@@ -468,5 +468,80 @@ describe("KSeF delivery", () => {
     const { validateFa3 } = await import("../../integrations/ksef/validate.ts");
     const v = await validateFa3(xml);
     expect(v.errors).toEqual([]);
+  });
+});
+
+describe("KSeF offline mode", () => {
+  for (const [label, body, offlineMode] of [
+    ["no body", undefined, false],
+    ["empty object", {}, false],
+    ["explicit online", { offlineMode: false }, false],
+    ["explicit offline", { offlineMode: true }, true],
+  ] as const) {
+    test(`${label}: the first mode and original XML survive replays and a worker retry`, async () => {
+      const id = await issuedInvoice();
+      const path = `/api/v1/invoicing/invoices/${id}/ksef`;
+      const xml = await c.get(`${path}/xml`);
+      expect(xml.status).toBe(200);
+      // Client.post substitutes {} for a missing body.
+      const first = await c.req(body && "offlineMode" in body ? "PUT" : "POST", path, body);
+      expect(first.status).toBe(202);
+      const queued = await detail(id);
+      // A worker from before the upgrade must not claim an offline request as online.
+      const legacy = await ctx.db`select id from jobs where queue = 'ksef' and dedupe_key = ${"ksef:" + first.body.submissionId}`;
+      expect(legacy).toHaveLength(offlineMode ? 0 : 1);
+      for (const replay of [{ offlineMode }, {}, undefined]) {
+        expect(await c.req("POST", path, replay)).toMatchObject({ status: 200, body: { submissionId: first.body.submissionId } });
+      }
+      expect(await c.put(path, { offlineMode })).toMatchObject({ status: 200, body: { submissionId: first.body.submissionId } });
+      const conflict = await c.put(path, { offlineMode: !offlineMode });
+      const unavailable = new FakeKsef();
+      unavailable.opts.failOpen = 1;
+      await runOnce(ctx.db, unavailable);
+      const retry = await detail(id);
+      const restarted = new FakeKsef();
+      await drain(restarted);
+
+      expect(queued).toMatchObject({ state: "queued", offlineMode });
+      expect(conflict.status).toBe(409);
+      expect(retry.attempts.at(-1)).toMatchObject({ outcome: "session_failed" });
+      expect(restarted.received).toHaveLength(1);
+      expect(restarted.received[0]).toMatchObject({ offlineMode, xml: xml.body });
+      expect(await detail(id)).toMatchObject({ state: "accepted", offlineMode, submissionId: first.body.submissionId });
+      const [saved] = await ctx.db`select offline_mode, xml from ksef_submissions where invoice_id = ${id}`;
+      expect(saved).toMatchObject({ offline_mode: offlineMode, xml: xml.body });
+    });
+  }
+
+  test("concurrent contradictory modes send only the winning request", async () => {
+    const id = await issuedInvoice();
+    const path = `/api/v1/invoicing/invoices/${id}/ksef`;
+    const [online, offline] = await Promise.all([c.put(path, { offlineMode: false }), c.put(path, { offlineMode: true })]);
+    const gw = new FakeKsef();
+    await drain(gw);
+    expect([online.status, offline.status].sort()).toEqual([202, 409]);
+    const offlineMode = offline.status === 202;
+    expect(gw.received).toHaveLength(1);
+    expect(gw.received[0]!.offlineMode).toBe(offlineMode);
+    expect(await detail(id)).toMatchObject({ offlineMode, submissionId: (offlineMode ? offline : online).body.submissionId });
+  });
+
+  test("invalid modes and unknown fields do not enqueue a submission", async () => {
+    const id = await issuedInvoice();
+    const path = `/api/v1/invoicing/invoices/${id}/ksef`;
+    for (const body of ['{"offlineMode":', new Uint8Array([0xef, 0xbb, 0xbf])]) {
+      const malformed = await ctx.app.fetch(new Request(`${c.origin}${path}`, {
+        method: "POST", headers: { origin: c.origin!, cookie: c.cookie, "content-type": "application/json" }, body,
+      }));
+      expect(malformed.status).toBe(400);
+    }
+    expect((await c.put(path)).status).toBe(400);
+    expect((await c.put(path, {})).status).toBe(400);
+    for (const body of [{ offlineMode: "false" }, { offlineMode: 1 }, { offlineMode: null }, { offlineMode: true, extra: true }]) {
+      expect((await c.post(path, body)).status).toBe(400);
+      expect((await c.put(path, body)).status).toBe(400);
+    }
+    expect((await detail(id)).state).toBe("not_sent");
+    expect(await ksefEvents(id)).toEqual([]);
   });
 });

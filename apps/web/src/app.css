@@ -302,6 +302,9 @@ button.stat:hover { border-color: var(--primary-bd); }
 .alert.ok { border-color: var(--ok-bd); background: var(--ok-bg); }
 .alert .grow { flex: 1; min-width: 0; }
 .alert b { display: block; }
+.offline-choice { display: flex; align-items: center; gap: 0.75rem; min-height: 2.75rem; margin-top: 0.5rem; cursor: pointer; }
+.offline-choice input { flex: none; width: 1.125rem; height: 2.75rem; cursor: pointer; accent-color: var(--primary-fill); }
+.offline-choice .footnote { display: block; }
 
 /* Floating add button on phones */
 .fab { position: fixed; right: 16px; bottom: calc(env(safe-area-inset-bottom) + 72px); width: 48px; height: 48px; border-radius: 24px; border: 0; background: var(--primary-fill); color: var(--on-primary); box-shadow: var(--shadow); display: grid; place-items: center; z-index: 11; cursor: pointer; }

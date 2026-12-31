@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { get, post, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
+  import { get, post, put, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { invoiceFileName } from "../../../../../packages/domain/src/invoices.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
@@ -15,6 +15,7 @@
   let liveSeller = $state<any>(null);
   let ksef = $state<any>(null);
   let manual = $state(false);
+  let offlineMode = $state(false);
   let acceptedNotice = $state<HTMLDivElement>();
   let error = $state("");
   let busy = $state(false);
@@ -179,7 +180,18 @@
       busy = false;
     }
   }
-  const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
+  const sendKsef = () => act(async () => {
+    try {
+      const mode = paused ? ksef.offlineMode : offlineMode;
+      const submission = await put(`/invoicing/invoices/${id}/ksef`, { offlineMode: mode });
+      // A committed declaration stays read-only even if the following status refresh fails.
+      ksef = { ...submission, deliveryMethod: "automatic", offlineMode: mode };
+    } catch (e) {
+      if (e instanceof ApiFailure && e.status === 404)
+        throw new ApiFailure(404, "delivery_unavailable", "Nie można potwierdzić trybu wysyłki. Odśwież stronę i sprawdź status faktury.");
+      throw e;
+    }
+  });
 
   async function refreshAfterManual(receipt?: Receipt) {
     // Keep send/edit locked even if refreshing the invoice after confirmation fails.
@@ -451,7 +463,19 @@
       {/if}
       {#if next}
         <div class="alert {next.tone} mt" data-testid={deleted ? "deleted-banner" : "next"}>
-          <span class="grow"><b>{next.title}</b><span class="sec">{next.body}</span></span>
+          <div class="grow">
+            <b>{next.title}</b><span class="sec">{next.body}</span>
+            {#if canConfirm && kstate === "not_sent"}
+              <label class="offline-choice">
+                <input type="checkbox" bind:checked={offlineMode} disabled={busy || manual}
+                  id="ksef-offline" aria-labelledby="offline-label" aria-describedby="offline-help" data-testid="ksef-offline" />
+                <span>
+                  <span class="headline" id="offline-label">Wystawiono offline</span>
+                  <span class="footnote sec" id="offline-help">Dotyczy tylko wysyłki z InOut. Nie zmienia daty ani pliku XML.</span>
+                </span>
+              </label>
+            {/if}
+          </div>
         </div>
       {/if}
       <div class="actions" style="margin-bottom:16px">
@@ -475,8 +499,8 @@
           {/if}
           {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
-          {#if paused}<button class="btn" disabled={busy || manual || missingBuyerTax} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
-          {#if kstate === "not_sent"}<button class="btn" disabled={busy || manual || missingBuyerTax} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
+          {#if paused}<button class="btn" disabled={busy || manual || missingBuyerTax} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF{ksef.offlineMode ? " (offline)" : ""}</button>{/if}
+          {#if kstate === "not_sent"}<button class="btn" disabled={busy || manual || missingBuyerTax || !ksef} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF{offlineMode ? " (offline)" : ""}</button>{/if}
           <button class="btn secondary" disabled={busy || (missingBuyerTax && kstate === "not_sent")} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
           {#if canConfirm}
             <button class="btn secondary" disabled={busy} aria-haspopup="dialog" onclick={() => { error = ""; manual = true; }} data-testid="manual-ksef">Potwierdź ręczną wysyłkę…</button>
@@ -682,6 +706,9 @@
                 <div><dt>Status</dt><dd>{ksefStatus}</dd></div>
                 {#if waitingForSeller}<div><dt>Oczekuje od</dt><dd class="num">{dateTimeText(ksef.job.sellerBlockedAt)}</dd></div>{/if}
                 {#if confirmedManually}<div><dt>Wysyłka</dt><dd>Ręczna · potwierdzona UPO</dd></div>{/if}
+                {#if typeof ksef.offlineMode === "boolean"}
+                  <div><dt>Zgłoszony tryb</dt><dd data-testid="ksef-mode">{ksef.offlineMode ? "Offline" : "Online"}</dd></div>
+                {/if}
                 {#if inv.ksef?.sentAt}<div><dt>{confirmedManually ? "Wysłano ręcznie" : "Dodano do kolejki"}</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
                 {#if ksef.ksefNumber}<div><dt>Numer KSeF</dt><dd class="footnote num">{ksef.ksefNumber}</dd></div>{/if}
                 {#if ksef.statusDescription && kstate === "rejected"}<div><dt>Powód</dt><dd>{ksef.statusDescription}</dd></div>{/if}

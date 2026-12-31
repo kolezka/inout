@@ -99,6 +99,26 @@ certificates are TEST-only; DEMO and PROD need a qualified certificate/seal or a
 No XML canonicalizer is used. The signer emits every signed fragment already in exc-c14n form, which holds only
 for XML it builds itself. Verified with `xmlsec1 --verify` and accepted by KSeF.
 
+## Declaring offline issuance
+
+Before the first automatic send, **Wystawiono offline** opts that invoice into `offlineMode: true`.
+The checkbox alone never sends. Use `PUT /api/v1/invoicing/invoices/{id}/ksef` with a required
+JSON boolean `offlineMode` for both choices. Do not retry via POST: an older server rejects PUT
+but silently ignores POST bodies. The legacy POST remains compatible with an optional mode;
+no body or `{}` defaults to false on a new submission and preserves
+the stored choice on replay or resume. An explicit different choice returns 409. GET reports the
+declaration, not MF's final classification (null for a manual receipt, absent before queueing).
+
+The [MF send request](https://github.com/CIRFMF/ksef-docs/blob/main/tryby-offline.md) carries this
+flag beside the encrypted invoice, not inside FA(3). It does not change an issue date, generate
+QR codes, extend deadlines or switch environments. MF can [classify an older invoice as offline](https://github.com/CIRFMF/ksef-docs/blob/main/offline/automatyczne-okreslanie-trybu-offline.md)
+even if the sender declared online.
+
+Apply migration 033 before starting the new services. Existing jobs keep their original online
+declaration. Offline jobs use `ksef_offline` so old workers leave them pending on rollback; keep
+the additive migration and resume with the new worker. Stale tabs cannot declare a mode on an
+older API. Reload after upgrading again and check the recorded status before retrying.
+
 ## State machine
 
 Auth status codes: 100 in progress, 200 success; 415/425/450/460/470/480/500/550 are failures.

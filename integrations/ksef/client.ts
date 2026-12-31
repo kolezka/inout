@@ -194,7 +194,7 @@ export interface KsefClient {
   refreshAccessToken(refreshToken: string): Promise<TokenInfo>;
   getPublicKeys(): Promise<PublicKeyCertificate[]>;
   openOnlineSession(accessToken: string, opts?: { formCode?: { systemCode: string; schemaVersion: string; value: string }; publicKeys?: PublicKeyCertificate[] }): Promise<OnlineSession>;
-  sendInvoice(accessToken: string, session: OnlineSession, xml: string | Uint8Array): Promise<SendInvoiceResult>;
+  sendInvoice(accessToken: string, session: OnlineSession, xml: string | Uint8Array, offlineMode?: boolean): Promise<SendInvoiceResult>;
   getInvoiceStatus(accessToken: string, sessionRef: string, invoiceRef: string): Promise<InvoiceStatus>;
   waitForInvoice(accessToken: string, sessionRef: string, invoiceRef: string, opts?: { intervalMs?: number; timeoutMs?: number }): Promise<InvoiceStatus>;
   listSessionInvoices(accessToken: string, sessionRef: string): Promise<InvoiceStatus[]>;
@@ -382,11 +382,11 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
       return { referenceNumber: r.referenceNumber, validUntil: r.validUntil, sessionKey };
     },
 
-    async sendInvoice(accessToken, session, xml) {
+    async sendInvoice(accessToken, session, xml, offlineMode = false) {
       const enc = encryptInvoice(xml, session.sessionKey);
       const r = await call<{ referenceNumber: string }>("sendInvoice", "POST", `/sessions/online/${encodeURIComponent(session.referenceNumber)}/invoices`, {
         token: accessToken,
-        json: { ...enc, offlineMode: false },
+        json: { ...enc, offlineMode },
       });
       return { invoiceReferenceNumber: r.referenceNumber, invoiceHashB64: enc.invoiceHash };
     },

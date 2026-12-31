@@ -88,7 +88,7 @@ test("download and preview are read-only; confirmed evidence freezes the invoice
   expect(accepted.ksef).toMatchObject({ state: "accepted", ksefNumber, sentAt: "2026-06-01T08:00:00.000Z", acceptedAt: "2026-06-01T08:01:00.000Z" });
   expect(accepted.events.filter((e: any) => e.kind.startsWith("ksef_")).map((e: any) => e.kind)).toEqual(["ksef_accepted"]);
   const k = await detail(`${url}/ksef`);
-  expect(k).toMatchObject({ deliveryMethod: "manual", job: null, upoAvailable: true, upoSha256: createHash("sha256").update(input.upoXml).digest("hex") });
+  expect(k).toMatchObject({ deliveryMethod: "manual", offlineMode: null, job: null, upoAvailable: true, upoSha256: createHash("sha256").update(input.upoXml).digest("hex") });
   expect(k.attempts.map((a: any) => a.outcome)).toEqual(["manual_confirmed"]);
   expect(await detail(`${url}/ksef/upo`)).toBe(input.upoXml);
   expect(await detail(`${url}/ksef/xml`)).toBe(invoice.xml);

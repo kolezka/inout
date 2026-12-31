@@ -7,6 +7,11 @@ const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string"
 const language = { type: "string", enum: ["pl", "en"] };
 const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
 const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
+const sendResponses = {
+  200: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: false } }), "Already submitted"),
+  202: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: true } }), "Queued"),
+  ...errors(400, 401, 403, 404, 409, 422),
+};
 const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
 const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
 const receiptInput = { environment, version, upoXml: str(131072, { description: "Unmodified, signed single-invoice UPO v4-3, up to 128 KiB UTF-8." }) };
@@ -348,6 +353,7 @@ export const invoices: ModuleSpec = {
         submissionId: ref("Uuid"),
         environment,
         deliveryMethod: { type: "string", enum: ["automatic", "manual"] },
+        offlineMode: { ...nullable({ type: "boolean" }), description: "Declaration frozen for automatic delivery, not the mode assigned by KSeF. Null for manual confirmation." },
         schema: { type: "string", example: "FA (3) 1-0E" },
         xmlSha256: { type: "string", description: "Base64 SHA-256 of the FA(3) XML." },
         sessionReference: nullable({ type: "string" }),
@@ -371,6 +377,7 @@ export const invoices: ModuleSpec = {
         "environment",
         "schema",
         "deliveryMethod",
+        "offlineMode",
         "xmlSha256",
         "sessionReference",
         "invoiceReference",
@@ -826,12 +833,22 @@ export const invoices: ModuleSpec = {
         summary: "Queue the invoice for KSeF delivery",
         description: "Idempotent: 202 when a submission was created, 200 for an existing automatic submission, 409 for a manually confirmed invoice. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
-        parameters: [pathId()],
-        responses: {
-          200: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: false } }), "Already submitted"),
-          202: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: true } }), "Queued"),
-          ...errors(400, 401, 403, 404, 409, 422),
+        requestBody: {
+          ...jsonBody({ ...object({ offlineMode: { type: "boolean" } }, ["offlineMode"]), additionalProperties: false },
+            "Prefer PUT for explicit declarations: old versions ignore POST bodies. Omitting the mode defaults to false for a new delivery and preserves the existing mode on replay or resume. An explicit change returns 409. Does not change the FA(3) XML."),
+          required: false,
         },
+        parameters: [pathId()],
+        responses: sendResponses,
+      },
+      put: {
+        tags,
+        summary: "Queue a KSeF delivery with an explicit issuance mode",
+        description: "Use this operation to declare the mode: older servers reject PUT but ignore POST bodies. Replays and resumes must match the initial mode or return 409. Never fall back to POST.",
+        operationId: "queueInvoiceWithKsefMode",
+        requestBody: jsonBody({ ...object({ offlineMode: { type: "boolean" } }), additionalProperties: false }),
+        parameters: [pathId()],
+        responses: sendResponses,
       },
     },
     "/invoicing/invoices/{id}/ksef/xml": {

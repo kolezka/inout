@@ -497,7 +497,7 @@ try {
     await page.waitFor("/^#invoices\\/[0-9a-f-]{36}$/.test(location.hash) && document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/1/')");
 
     await page.waitFor("!!document.querySelector('[data-testid=manual-accepted] a[download]')");
-    if (await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=edit-issued], [data-testid=manual-ksef]')")) throw new Error("Confirmed invoice still offers edit or delivery");
+    if (await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=edit-issued], [data-testid=manual-ksef], [data-testid=ksef-offline], [data-testid=ksef-mode]')")) throw new Error("Confirmed invoice still offers edit or delivery");
     await page.click(".sidebar button", "Pulpit");
     await page.waitFor("document.querySelector('[data-testid=net]')?.textContent.replace(/\\s/g,'').includes('987,66')");
     // Issued invoice shows as a receivable, not as income.
@@ -711,11 +711,59 @@ try {
     const id = (await page.eval<string>("location.hash")).split("/")[1];
     const doc = await page.eval<string>(`fetch('/api/v1/invoicing/invoices/${id}/document').then(r => r.text())`);
     if (!doc.includes(`<title>Rachunek E2E ${number}</title>`)) throw new Error("custom document title missing from the issued document");
-    // A local queue fixture only: the E2E app runs neither a gateway nor a worker.
-    const [submission] = await db`insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
-      values (${id}, 'test', 'FA (3) 1-0E', '<synthetic/>', 'local') returning id`;
-    await db`insert into jobs (queue, payload, dedupe_key, seller_blocked_at)
-      values ('ksef', ${{ submissionId: submission.id }}, ${"ksef:" + submission.id}, now())`;
+    // Exercise the real queue boundary locally. This E2E app runs neither a gateway nor a worker.
+    await page.waitFor("!!document.querySelector('[data-testid=ksef-offline]:enabled')");
+    if (await page.eval("document.querySelector('[data-testid=ksef-offline]').checked")) throw new Error("Offline must be opt-in");
+    await page.click("#offline-label");
+    await page.waitFor("document.querySelector('[data-testid=ksef-offline]').checked && document.querySelector('[data-testid=send-ksef]').textContent.includes('offline')");
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await page.eval("window.scrollTo(0, 0)");
+      await layoutCheck(page, w);
+      await visualCheck(page, `offline choice ${w}px`);
+      await page.screenshot(join(ART, `ksef-offline-${w}.png`));
+    }
+    if ((await db`select id from ksef_submissions where invoice_id = ${id}`).length) throw new Error("Checkbox alone queued an invoice");
+    // Roll back the API under an open tab: old versions ignore POST bodies and reject PUT.
+    await page.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).endsWith('/ksef') && init?.method === 'PUT')
+          return Promise.resolve(Response.json({ error: { code: 'not_found' } }, { status: 404 }));
+        if (String(url).endsWith('/ksef') && init?.method === 'POST')
+          return original(url, { ...init, body: '{}' });
+        return original(url, init);
+      };
+      window.restoreApi = () => { window.fetch = original; };
+    })()`);
+    await page.click("[data-testid=send-ksef]");
+    await page.waitFor("!!document.querySelector('[role=alert], [data-testid=ksef-mode]')");
+    const wrongMode = await db`select offline_mode from ksef_submissions where invoice_id = ${id}`;
+    if (wrongMode.length) throw new Error(`Expected no submission on rollback, received offlineMode=${wrongMode[0].offline_mode}`);
+    if (!await page.eval("document.querySelector('[data-testid=ksef-offline]:enabled')?.checked && document.querySelector('[role=alert]').textContent.includes('trybu wysyłki')"))
+      throw new Error("API rollback must show an error and retain the offline choice");
+    await page.eval("window.restoreApi()");
+    // The PUT succeeds but the subsequent GET fails. Do not offer a second choice.
+    await page.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).endsWith('/ksef') && init?.method === 'GET') {
+          window.fetch = original;
+          return Promise.resolve(Response.json({ error: { code: 'internal' } }, { status: 503 }));
+        }
+        return original(url, init);
+      };
+    })()`);
+    await page.click("[data-testid=send-ksef]");
+    await page.waitFor("!!document.querySelector('[role=alert]') && !document.querySelector('[data-testid=send-ksef]:disabled')");
+    const frozen = await page.eval("document.querySelector('[data-testid=ksef-mode]')?.textContent ?? 'missing'");
+    if (frozen !== "Offline" || await page.eval("!!document.querySelector('[data-testid=ksef-offline], [data-testid=send-ksef]')"))
+      throw new Error(`Expected frozen Offline after failed refresh, received ${frozen}`);
+    await page.reload();
+    await page.waitFor("document.querySelector('[data-testid=ksef-mode]')?.textContent === 'Offline' && !document.querySelector('[data-testid=ksef-offline]')");
+    const [submission] = await db`select id, offline_mode from ksef_submissions where invoice_id = ${id}`;
+    if (submission?.offline_mode !== true) throw new Error("Offline choice was not persisted");
+    await db`update jobs set seller_blocked_at = now() where dedupe_key = ${"ksef:" + submission.id}`;
     await page.reload();
     await page.waitFor("document.querySelector('[data-testid=next]')?.textContent.includes('KSeF czeka na potwierdzenie danych')");
     for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
@@ -731,6 +779,8 @@ try {
     await page.reload();
     await page.waitFor("!!document.querySelector('[data-testid=resume-ksef]')");
     if (!await page.eval("!!document.querySelector('[data-testid=manual-ksef]')")) throw new Error("Paused invoice cannot confirm a manual upload");
+    if (!(await page.text("[data-testid=resume-ksef]")).includes("offline") || await page.eval("!!document.querySelector('[data-testid=ksef-offline]')"))
+      throw new Error("Paused invoice must retain its declared mode");
     for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
       await page.viewport(w, h, mobile);
       await layoutCheck(page, w);
