@@ -348,6 +348,7 @@ export const invoices: ModuleSpec = {
         submissionId: ref("Uuid"),
         environment,
         deliveryMethod: { type: "string", enum: ["automatic", "manual"] },
+        offlineMode: { ...nullable({ type: "boolean" }), description: "Declaration frozen for automatic delivery, not the mode assigned by KSeF. Null for manual confirmation." },
         schema: { type: "string", example: "FA (3) 1-0E" },
         xmlSha256: { type: "string", description: "Base64 SHA-256 of the FA(3) XML." },
         sessionReference: nullable({ type: "string" }),
@@ -371,6 +372,7 @@ export const invoices: ModuleSpec = {
         "environment",
         "schema",
         "deliveryMethod",
+        "offlineMode",
         "xmlSha256",
         "sessionReference",
         "invoiceReference",
@@ -826,6 +828,11 @@ export const invoices: ModuleSpec = {
         summary: "Queue the invoice for KSeF delivery",
         description: "Idempotent: 202 when a submission was created, 200 for an existing automatic submission, 409 for a manually confirmed invoice. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
+        requestBody: {
+          ...jsonBody({ ...object({ offlineMode: { type: "boolean" } }, ["offlineMode"]), additionalProperties: false },
+            "Declare offline issuance. Omitting the mode defaults to false for a new delivery and preserves the existing mode on replay or resume. An explicit change returns 409. Does not change the FA(3) XML."),
+          required: false,
+        },
         parameters: [pathId()],
         responses: {
           200: jsonResponse(object({ submissionId: ref("Uuid"), state: ksefState, created: { type: "boolean", const: false } }), "Already submitted"),

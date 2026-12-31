@@ -56,11 +56,11 @@ export function createGateway(client: KsefClient, creds: KsefCredentials): KsefG
       sessions.set(s.referenceNumber, { session: s, access: at });
       return { sessionRef: s.referenceNumber };
     },
-    async send(session, xml) {
+    async send(session, xml, offlineMode) {
       const s = sessions.get(session.sessionRef);
       if (!s) throw new Error("session key not in memory");
       sessions.delete(session.sessionRef);
-      const r = await client.sendInvoice(s.access, s.session, xml);
+      const r = await client.sendInvoice(s.access, s.session, xml, offlineMode);
       return { invoiceRef: r.invoiceReferenceNumber, hashB64: r.invoiceHashB64 };
     },
     async status(sessionRef, invoiceRef) {

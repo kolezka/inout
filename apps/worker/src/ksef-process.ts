@@ -6,7 +6,7 @@
 // accepted without UPO        -> fetch UPO with backoff
 // anything inconclusive       -> needs_reconciliation (held for the operator)
 import { ApiError } from "../../../packages/contracts/src/index.ts";
-import { correctionBase, isKsefNumberConflict } from "../../api/src/modules/ksef/service.ts";
+import { correctionBase, isKsefNumberConflict, KSEF_QUEUE, KSEF_OFFLINE_QUEUE } from "../../api/src/modules/ksef/service.ts";
 import type { Db } from "../../api/src/db.ts";
 import { reverseChargeFor } from "../../../packages/domain/src/invoices.ts";
 import { recordEvent } from "../../api/src/modules/invoices/events.ts";
@@ -23,7 +23,7 @@ export interface KsefGateway {
   readonly environment: KsefEnvironment;
   readonly nip: string;
   openSession(): Promise<GatewaySession>;
-  send(session: GatewaySession, xml: string): Promise<{ invoiceRef: string; hashB64: string }>;
+  send(session: GatewaySession, xml: string, offlineMode: boolean): Promise<{ invoiceRef: string; hashB64: string }>;
   status(sessionRef: string, invoiceRef: string): Promise<InvoiceStatus>;
   findByHash(sessionRef: string, hashB64: string): Promise<InvoiceStatus | null>;
   close(sessionRef: string): Promise<void>;
@@ -170,7 +170,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
       // Persist the session before sending, so a crash leaves a place to look. The write also claims the row: it waits
       // out an issued-invoice edit or a delete holding the lock and re-checks the committed row; once set, both are refused.
       const claimed = await db.begin(async (tx) => {
-        const [row] = await tx`select xml, xml_sha256_b64 from ksef_submissions
+        const [row] = await tx`select xml, xml_sha256_b64, offline_mode from ksef_submissions
           where id = ${sub.id} and invoice_id = ${sub.invoice_id} and environment = ${gw.environment}
             and state = 'queued' and session_reference is null and cancelled_at is null for update`;
         if (!row) return null;
@@ -184,7 +184,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         return { next: "wait", delayMs: 0, reason: "submission changed before send" };
       }
       try {
-        const sent = await gw.send(session, claimed.xml);
+        const sent = await gw.send(session, claimed.xml, claimed.offline_mode);
         if (sent.hashB64 !== claimed.xml_sha256_b64) {
           await setState(db, sub.id, { state: "needs_reconciliation", invoice_reference: sent.invoiceRef, last_error: "hash reported by client differs from stored XML hash" });
           return { next: "held", reason: "hash mismatch" };
@@ -284,7 +284,7 @@ async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
       select j.id from jobs j
       join ksef_submissions k on k.id::text = j.payload->>'submissionId'
       join invoices i on i.id = k.invoice_id
-      where j.queue = 'ksef' and k.environment = ${gw.environment} and i.environment = k.environment
+      where j.queue in (${KSEF_QUEUE}, ${KSEF_OFFLINE_QUEUE}) and k.environment = ${gw.environment} and i.environment = k.environment
         and i.seller_snapshot->>'nip' = ${gw.nip} and (
           (j.state = 'pending' and j.run_at <= now()) or
           (j.state = 'running' and j.locked_at < now() - make_interval(secs => ${JOB_LOCK_STALE_SEC}))

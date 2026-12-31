@@ -424,7 +424,20 @@ export function invoiceRoutes() {
 
   r.post("/invoices/:id/ksef", async (c) => {
     const deps = c.get("deps");
-    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c), deps.config);
+    // Older clients queue without a body. Invalid JSON must never start a delivery.
+    const raw = await c.req.text();
+    let input: unknown;
+    try {
+      input = raw === "" ? {} : JSON.parse(raw);
+    } catch {
+      throw fail("validation_failed", "Expected a JSON object");
+    }
+    const body = obj(input);
+    if (Object.keys(body).some((key) => key !== "offlineMode")) throw fail("validation_failed", "Unexpected KSeF delivery option");
+    const { offlineMode } = body;
+    if (offlineMode !== undefined && typeof offlineMode !== "boolean")
+      throw fail("validation_failed", "offlineMode must be a boolean", 400, { field: "offlineMode" });
+    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c), deps.config, offlineMode);
     return c.json(res, res.created ? 202 : 200);
   });
 

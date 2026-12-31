@@ -300,6 +300,10 @@ describe("error classification", () => {
     expect(r).toEqual({ invoiceReferenceNumber: "INV-1", invoiceHashB64: sha256Base64("<x/>") });
     expect(sent.url).toBe("https://api-test.ksef.mf.gov.pl/v2/sessions/online/S/invoices");
     expect(sent.auth).toBe("Bearer tok");
+    expect(sent.body.offlineMode).toBe(false);
+    const offline = await c.sendInvoice("tok", session, "<x/>", true);
+    expect(sent.body.offlineMode).toBe(true);
+    expect(offline.invoiceHashB64).toBe(r.invoiceHashB64);
     expect(Buffer.from(aesDecrypt(new Uint8Array(Buffer.from(sent.body.encryptedInvoiceContent, "base64")), session.sessionKey)).toString()).toBe("<x/>");
   });
   test("findSessionInvoiceByHash", async () => {

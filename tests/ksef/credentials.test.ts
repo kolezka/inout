@@ -88,17 +88,19 @@ describe("type 1 worker preflight", () => {
   test("no reauthentication can intervene after a worker has made its final seller check", async () => {
     let authCount = 0;
     let sentWith = "";
+    let mode: boolean | undefined;
     const mock = {
       environment: "demo",
       authenticateXades: async () => { authCount++; }, waitForAuth: async () => {},
       redeemToken: async () => ({ accessToken: { token: `local-${authCount}`, validUntil: new Date(Date.now() + 59000).toISOString() } }),
       getPublicKeys: async () => [], openOnlineSession: async () => ({ referenceNumber: "local" }),
-      sendInvoice: async (value: string) => { sentWith = value; return { invoiceReferenceNumber: "local", invoiceHashB64: "local" }; },
+      sendInvoice: async (value: string, _session: unknown, _xml: string, offlineMode: boolean) => { mode = offlineMode; sentWith = value; return { invoiceReferenceNumber: "local", invoiceHashB64: "local" }; },
     } as unknown as KsefClient;
     const gw = createGateway(mock, creds);
     const session = await gw.openSession();
     const before = authCount;
-    await gw.send(session, "synthetic");
+    await gw.send(session, "synthetic", true);
+    expect(mode).toBe(true);
     expect(authCount).toBe(before);
     expect(sentWith).toBe(`local-${before}`);
   });

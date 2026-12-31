@@ -122,6 +122,7 @@ export function dateTime(iso: string): string {
 export function errorText(e: unknown): string {
   if (e instanceof ApiFailure && e.code === "conflict") {
     switch ((e.details as { field?: string } | undefined)?.field) {
+      case "offlineMode": return "Ta faktura jest już w kolejce lub została wysłana w innym trybie. Odśwież stronę, aby sprawdzić status.";
       case "correctionBase": return "Korekta nie odpowiada ostatniemu stanowi w KSeF. Sprawdź wcześniejsze korekty i ich wysyłki.";
       case "hiddenCorrection": return "Wśród usuniętych faktur jest korekta przyjęta w KSeF. Przywróć ją przed wystawieniem kolejnej korekty.";
       case "laterCorrection": return "Najpierw ukryj późniejsze korekty tej faktury.";

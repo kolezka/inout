@@ -11,6 +11,8 @@ import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
 export const KSEF_QUEUE = "ksef";
+// Workers predating offlineMode only claim 'ksef' and would silently declare online.
+export const KSEF_OFFLINE_QUEUE = "ksef_offline";
 export const isKsefNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" && e?.constraint === "ksef_accepted_number";
 const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw", "np I": "np I", "np II": "np II" };
 const NO_VAT_AMOUNT = new Set<Fa3VatRate>(["0 KR", "zw", "np I", "np II"]);
@@ -168,13 +170,15 @@ export async function resumeCancelled(tx: Db, id: string) {
   await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${id}, 'operator', 'requeued')`;
 }
 
-/** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
-export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, scope: KsefScope) {
+/** Freeze the XML and declaration together. An omitted mode on replay keeps the original choice. */
+export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, scope: KsefScope, offlineMode?: boolean) {
   return db.begin(async (tx) => {
     const inv = await lockDeliveryInvoice(tx, invoiceId);
     requireEnvironment(scope, inv.environment);
-    const [existing] = await tx`select id, state, delivery_method, cancelled_at, environment, session_reference, reviewed_buyer_tax from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    const [existing] = await tx`select id, state, delivery_method, offline_mode, cancelled_at, environment, session_reference, reviewed_buyer_tax from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (existing?.delivery_method === "manual") throw fail("conflict", "Manual KSeF acceptance already confirmed", 409);
+    if (existing && offlineMode !== undefined && offlineMode !== existing.offline_mode)
+      throw fail("conflict", "This submission already has a different delivery mode", 409, { field: "offlineMode" });
     if (existing?.state === "queued" && !existing.session_reference) requireReverseChargeDecision(inv, existing.reviewed_buyer_tax);
     if (existing?.cancelled_at) {
       requireEnvironment(scope, existing.environment);
@@ -186,9 +190,10 @@ export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource
     await requireDeliverySeller(tx, inv);
     const { xml, hash } = await submissionXml(tx, inv);
     const [sub] = await tx`
-      insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
-      values (${invoiceId}, ${inv.environment}, ${"FA (3) 1-0E"}, ${xml}, ${hash}) returning id`;
-    await tx`insert into jobs (queue, payload, dedupe_key) values (${KSEF_QUEUE}, ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
+      insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64, offline_mode)
+      values (${invoiceId}, ${inv.environment}, ${"FA (3) 1-0E"}, ${xml}, ${hash}, ${offlineMode ?? false}) returning id`;
+    const queue = offlineMode ? KSEF_OFFLINE_QUEUE : KSEF_QUEUE;
+    await tx`insert into jobs (queue, payload, dedupe_key) values (${queue}, ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'queued')`;
     await recordEvent(tx, invoiceId, "ksef_sent", source);
     return { submissionId: sub.id, state: "queued", created: true };
@@ -204,6 +209,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
     submissionId: k.id,
     environment: k.environment,
     deliveryMethod: k.delivery_method,
+    offlineMode: k.delivery_method === "automatic" ? k.offline_mode : null,
     state: k.state,
     schema: k.schema_code,
     xmlSha256: k.xml_sha256_b64,
