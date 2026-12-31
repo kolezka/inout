@@ -71,6 +71,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ai,
     ksefEnvironment: ksef,
     ksefUpoSignerSha256,
+    allowKsefProduction: env.KSEF_ALLOW_PRODUCTION === "true",
     iosShortcutUrl,
     aiServer,
     secretKey,

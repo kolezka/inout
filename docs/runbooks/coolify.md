@@ -18,8 +18,12 @@ Coolify generates `SERVICE_PASSWORD_POSTGRES` and `SERVICE_URL_APP` itself. Set 
 | `INOUT_OWNER_USERNAME`, `INOUT_OWNER_PASSWORD` | first deploy | Creates the single owner once (password at least 12 characters). Later deploys leave the owner alone; clear both after the first login. |
 | `INOUT_PUBLIC_ORIGIN` | browser address differs from the Coolify domain | The exact address the browser uses (http or https). Empty uses the Coolify domain. |
 | `KSEF_ENV` | always | `test` (default). `prod` also needs `KSEF_ALLOW_PRODUCTION=true` and separate approval. |
-| `KSEF_NIP`, `KSEF_SEAL_CERT_PEM`, `KSEF_SEAL_KEY_PEM` | to send invoices | Seller NIP and the KSeF seal certificate and key as multiline values. Leave all empty to keep KSeF delivery off; the worker then idles and logs `KSeF delivery disabled`. |
+| `KSEF_CREDENTIALS_ENV`, `KSEF_NIP` | worker, either method | Credential origin and seller NIP. The origin must match `KSEF_ENV`. |
+| `KSEF_TOKEN` | worker, token only | One literal KSeF portal token, not an access token. Leave all certificate fields empty. |
+| `KSEF_SEAL_CERT_PEM`, `KSEF_SEAL_KEY_PASSPHRASE`, `KSEF_SEAL_KEY_PEM`, optional `KSEF_SUBJECT_IDENTIFIER_TYPE` | worker, certificate only | [Type 1 bundle](../ksef/README.md#worker-secrets). Leave `KSEF_TOKEN` empty. |
 | `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | optional | Empty keeps AI explanations off. |
+
+For **KSeF TEST with a token**, set `KSEF_ENV=test`, `KSEF_ALLOW_PRODUCTION=false`, `KSEF_CREDENTIALS_ENV=test`, `KSEF_NIP` and `KSEF_TOKEN`. Use runtime-only secrets (disable build-time availability) and never mix with file secrets. Leave all worker credential fields empty to disable delivery. Check queued jobs before redeploying. A healthy worker is not proof of a successful login.
 
 ## Verify
 

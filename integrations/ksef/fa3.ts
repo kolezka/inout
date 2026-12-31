@@ -73,7 +73,11 @@ export interface Fa3Input {
   issuePlace?: string;
   /** P_6 date of supply, YYYY-MM-DD (omit if equal to issue date). */
   saleDate?: string;
+  /** OkresFa replaces P_6 for successive service periods (art. 19a(3)). */
+  servicePeriod?: { from: string; to: string };
   currency: Fa3Currency;
+  /** Frozen PLN per currency unit, shared by all lines including both states of a correction. */
+  exchangeRate?: string;
   /** P_18 "odwrotne obciążenie": the buyer accounts for the tax. */
   reverseCharge?: boolean;
   /** P_18A mechanizm podzielonej płatności. */
@@ -101,6 +105,7 @@ export interface Fa3Correction {
 }
 
 const AMOUNT = /^-?\d{1,16}(\.\d{1,2})?$/;
+const EXCHANGE_RATE = /^(?:[1-9]\d{0,15}|0)(?:\.\d{1,6})?$/;
 const QTY = /^-?\d{1,16}(\.\d{1,6})?$/;
 const PRICE = /^-?\d{1,16}(\.\d{1,8})?$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -162,8 +167,13 @@ function party(tag: "Podmiot1" | "Podmiot2", p: Omit<Fa3Party, "nip">, id: Fa3Bu
 
 export function buildFa3Xml(inv: Fa3Input): string {
   check((FA3_CURRENCIES as readonly string[]).includes(inv.currency), `unsupported currency ${inv.currency}`);
+  if (inv.exchangeRate !== undefined) {
+    check(inv.currency !== "PLN" && EXCHANGE_RATE.test(inv.exchangeRate) && Number(inv.exchangeRate) > 0, "invalid exchangeRate");
+  }
   check(DATE.test(inv.issueDate), "issueDate format");
   check(!inv.saleDate || DATE.test(inv.saleDate), "saleDate format");
+  const period = inv.servicePeriod;
+  if (period) check(!inv.saleDate && DATE.test(period.from) && DATE.test(period.to) && period.from <= period.to, "invalid service period or conflicting saleDate");
   check(inv.invoiceNumber.length > 0 && inv.invoiceNumber.length <= 256, "invoiceNumber length");
   check(inv.lines.length > 0, "at least one line");
   const kor = inv.correction;
@@ -218,6 +228,7 @@ export function buildFa3Xml(inv: Fa3Input): string {
         `<FaWiersz><NrWierszaFa>${i + 1}</NrWierszaFa><P_7>${xmlText(l.name)}</P_7>` +
         (l.unit ? `<P_8A>${xmlText(l.unit)}</P_8A>` : "") +
         `<P_8B>${l.quantity}</P_8B><P_9A>${l.unitNetPrice}</P_9A><P_11>${l.netAmount}</P_11><P_12>${l.vatRate}</P_12>` +
+        (inv.exchangeRate ? `<KursWaluty>${inv.exchangeRate}</KursWaluty>` : "") +
         (before ? `<StanPrzed>1</StanPrzed>` : "") +
         `</FaWiersz>`,
     )
@@ -251,6 +262,7 @@ export function buildFa3Xml(inv: Fa3Input): string {
     `<Fa><KodWaluty>${inv.currency}</KodWaluty><P_1>${inv.issueDate}</P_1>` +
     (inv.issuePlace ? `<P_1M>${xmlText(inv.issuePlace)}</P_1M>` : "") +
     `<P_2>${xmlText(inv.invoiceNumber)}</P_2>` +
+    (period ? `<OkresFa><P_6_Od>${period.from}</P_6_Od><P_6_Do>${period.to}</P_6_Do></OkresFa>` : "") +
     (inv.saleDate ? `<P_6>${inv.saleDate}</P_6>` : "") +
     sums +
     `<P_15>${inv.grossTotal}</P_15>` +

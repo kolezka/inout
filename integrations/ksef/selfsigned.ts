@@ -147,11 +147,12 @@ export function isValidNip(nip: string): boolean {
   return c !== 10 && c === Number(nip[9]);
 }
 
-/** Random synthetic NIP with a valid checksum (for TEST data only). */
+/** Random synthetic NIP matching FA(3) TNrNIP with a valid checksum (for TEST data only). */
 export function generateSyntheticNip(): string {
   for (;;) {
     const d = Array.from(randomBytes(9), (b) => b % 10);
     if (d[0] === 0) d[0] = 9;
+    if (d[1] === 0 && d[2] === 0) continue; // TNrNIP excludes every x00 prefix.
     const w = [6, 5, 7, 2, 3, 4, 5, 6, 7];
     const c = w.reduce((s, wi, i) => s + wi * d[i]!, 0) % 11;
     if (c === 10) continue;

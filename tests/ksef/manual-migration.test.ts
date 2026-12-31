@@ -10,7 +10,8 @@ test("027 rolls back conflicting numbers and preserves queued, in-flight and acc
   const dir = mkdtempSync(join(tmpdir(), "inout-upgrade-"));
   try {
     const all = join(import.meta.dir, "../../db/migrations");
-    for (const f of readdirSync(all).filter(f => f < "027_")) copyFileSync(join(all, f), join(dir, f));
+    // Main already has seller review (028) and periodic FX (029) before installing 027.
+    for (const f of readdirSync(all).filter(f => !f.startsWith("027_"))) copyFileSync(join(all, f), join(dir, f));
     await migrate(db, dir);
     const [buyer] = await db`insert into buyers (name, nip, tax_id, address_line1) values ('Synthetic', '7422265291', '7422265291', 'Test 2') returning id`;
     const [series] = await db`select id from numbering_series where code = 'FV-TEST'`;
@@ -27,13 +28,14 @@ test("027 rolls back conflicting numbers and preserves queued, in-flight and acc
     }
     const snapshot = () => db`select to_jsonb(s) - 'delivery_method' - 'manual_submitted_at' as submission, to_jsonb(j) as job from ksef_submissions s
       left join jobs j on j.dedupe_key = 'ksef:' || s.id order by s.id`;
+    await db`update jobs set seller_blocked_at = now() where queue = 'ksef' and attempts = 0`;
     const conflicted = await snapshot();
     await expect(migrate(db)).rejects.toThrow(/ksef_accepted_number/);
     expect(await db`select 1 from information_schema.columns where table_name = 'ksef_submissions' and column_name = 'delivery_method'`).toHaveLength(0);
     expect(await snapshot()).toEqual(conflicted);
     await db`update ksef_submissions set ksef_number = 'other' where invoice_reference = 'I4'`;
     const before = await snapshot();
-    expect((await migrate(db)).applied).toContain("027_manual_ksef_confirmation.sql");
+    expect((await migrate(db)).applied).toEqual(["027_manual_ksef_confirmation.sql"]);
     expect(await snapshot()).toEqual(before);
     expect(await db`select 1 from ksef_submissions where delivery_method = 'automatic' and manual_submitted_at is null`).toHaveLength(4);
     expect((await migrate(db)).applied).toEqual([]);

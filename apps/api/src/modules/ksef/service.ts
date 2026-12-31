@@ -1,3 +1,4 @@
+import { requireDeliverySeller, requireEnvironment, type KsefScope } from "../invoices/seller.ts";
 import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
@@ -5,6 +6,7 @@ import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { FA3_XSD, findXmllint, validateWithXsd } from "../../../../../integrations/ksef/validate.ts";
 import { isoDate } from "../invoices/service.ts";
+import { normaliseRate } from "../invoices/nbp.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
@@ -37,6 +39,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
   const snap = inv.totals_snapshot;
   const isKor = inv.kind === "correction";
   if (isKor && !corrected) throw new Error("correction needs the corrected invoice reference");
+  if (inv.currency === "USD" && inv.fx_rate == null) throw new Error("Missing exchange rate for USD invoice");
   const t = (isKor ? snap.after : snap) as InvoiceTotals;
   const sums = (isKor ? snap.delta : snap) as { byRate: InvoiceTotals["byRate"]; grossMinor: number };
   const s = inv.seller_snapshot;
@@ -49,8 +52,10 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     invoiceNumber: inv.number,
     issueDate,
     issuePlace: inv.place_of_issue || undefined,
-    saleDate: saleDate !== issueDate ? saleDate : undefined,
+    saleDate: !inv.service_from && saleDate !== issueDate ? saleDate : undefined,
+    servicePeriod: inv.service_from ? { from: isoDate(inv.service_from), to: saleDate } : undefined,
     currency: inv.currency as Fa3Currency,
+    exchangeRate: inv.fx_rate == null ? undefined : normaliseRate(String(inv.fx_rate)),
     reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
     splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
@@ -92,7 +97,7 @@ export async function lockDeliveryInvoice(tx: Db, invoiceId: string) {
 export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | undefined> {
   if (inv.kind !== "correction") return;
   const [orig] = await tx`
-    select o.number, o.issue_date, k.ksef_number,
+    select o.number, o.issue_date, k.ksef_number, o.fx_rate is distinct from i.fx_rate as wrong_rate,
       i.totals_snapshot->'before' is distinct from coalesce((
         select p.totals_snapshot->'after' from invoices p
         join ksef_submissions s on s.invoice_id = p.id and s.state = 'accepted'
@@ -107,6 +112,7 @@ export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | u
     join ksef_submissions k on k.invoice_id = o.id and k.environment = i.environment and k.state = 'accepted'
     where i.id = ${inv.id}`;
   if (!orig?.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number in this environment", 409);
+  if (orig.wrong_rate) throw fail("conflict", "Correction exchange rate differs from the accepted original", 409);
   if (orig.wrong_base || orig.competing) throw fail("conflict", "Correction does not start from the last settled KSeF state", 409, { field: "correctionBase" });
   return { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
 }
@@ -140,15 +146,31 @@ export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: s
   return { number: inv.number, xml };
 }
 
+/** Caller holds invoice and submission locks, and has checked environment and seller. */
+export async function resumeCancelled(tx: Db, id: string) {
+  const rows = await tx`update ksef_submissions set cancelled_at = null, updated_at = now()
+    where id = ${id} and cancelled_at is not null and state = 'queued' and session_reference is null returning id`;
+  if (!rows.length) throw fail("conflict", "Cannot resume an in-flight submission", 409);
+  await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, last_error = null,
+    seller_blocked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + id}`;
+  await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${id}, 'operator', 'requeued')`;
+}
+
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
-export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, environment: string) {
+export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
     const inv = await lockDeliveryInvoice(tx, invoiceId);
-    if (inv.environment !== environment) throw fail("conflict", "KSeF environment has changed", 409);
-    const [existing] = await tx`select id, state, delivery_method from ksef_submissions where invoice_id = ${invoiceId}`;
+    requireEnvironment(scope, inv.environment);
+    const [existing] = await tx`select id, state, delivery_method, cancelled_at, environment from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (existing?.delivery_method === "manual") throw fail("conflict", "Manual KSeF acceptance already confirmed", 409);
+    if (existing?.cancelled_at) {
+      requireEnvironment(scope, existing.environment);
+      await requireDeliverySeller(tx, inv);
+      await correctionBase(tx, inv);
+      await resumeCancelled(tx, existing.id);
+    }
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
-    if (inv.environment === "prod" && process.env.KSEF_ALLOW_PRODUCTION !== "true") throw fail("forbidden", "Production KSeF delivery is disabled", 403);
+    await requireDeliverySeller(tx, inv);
     const { xml, hash } = await submissionXml(tx, inv);
     const [sub] = await tx`
       insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
@@ -164,7 +186,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
   const [k] = await db`select * from ksef_submissions where invoice_id = ${invoiceId}`;
   if (!k) return { state: "not_sent" };
   const attempts = await db`select kind, outcome, detail, at from ksef_attempts where submission_id = ${k.id} order by id`;
-  const [job] = await db`select state, attempts, run_at, last_error from jobs where dedupe_key = ${"ksef:" + k.id}`;
+  const [job] = await db`select state, attempts, run_at, last_error, seller_blocked_at from jobs where dedupe_key = ${"ksef:" + k.id}`;
   return {
     submissionId: k.id,
     environment: k.environment,
@@ -183,7 +205,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
     lastError: k.last_error,
     cancelledAt: k.cancelled_at ?? null,
     operatorNote: k.operator_note,
-    job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, lastError: job.last_error } : null,
+    job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, sellerBlockedAt: job.seller_blocked_at, lastError: job.last_error } : null,
     attempts: attempts.map((a: any) => ({ kind: a.kind, outcome: a.outcome, detail: a.detail, at: a.at })),
   };
 }
@@ -193,11 +215,14 @@ export async function ksefDetail(db: Db, invoiceId: string) {
  * - retry_reconcile: look up the remote state again (never resends by itself).
  * - mark_rejected_resend: operator confirmed in KSeF that nothing was accepted; allow one new send.
  */
-export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend", note: string) {
+export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend", note: string, scope: KsefScope) {
   return db.begin(async (tx) => {
     const inv = await lockDeliveryInvoice(tx, invoiceId);
     const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (!k) throw fail("not_found", "No KSeF submission", 404);
+    requireEnvironment(scope, inv.environment);
+    requireEnvironment(scope, k.environment);
+    if (action === "mark_rejected_resend") await requireDeliverySeller(tx, inv);
     if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
       throw fail("conflict", `Operator action not allowed in state ${k.state}`, 409);
     }

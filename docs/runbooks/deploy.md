@@ -12,9 +12,14 @@ Production deploy needs explicit owner approval. Nothing here runs automatically
 
 ```
 .env                         # from .env.example; NODE_ENV=production, PUBLIC_ORIGIN, POSTGRES_PASSWORD, TRUST_PROXY=true
+ops/secrets/ksef/environment # credential origin, independent of KSEF_ENV
 ops/secrets/ksef/nip         # seller NIP
+# Choose either this file:
+ops/secrets/ksef/token       # KSeF token for this environment and seller NIP
+# Or these three:
 ops/secrets/ksef/seal-cert.pem
-ops/secrets/ksef/seal-key.pem
+ops/secrets/ksef/seal-key.pem # encrypted PKCS#8
+ops/secrets/ksef/seal-key.passphrase # separate secret
 ops/secrets/backup-public.pem
 ```
 
@@ -51,8 +56,8 @@ Migrations are append-only. Editing an applied migration makes `migrate` fail on
 `KSEF_ENV=test` by default. Switching to production requires all of:
 
 1. `KSEF_ENV=prod` and `KSEF_ALLOW_PRODUCTION=true` in `.env` (worker exits otherwise).
-2. A real seal or certificate for the seller NIP in `ops/secrets/ksef/`.
-3. Seller data saved and confirmed in the app. Any edit clears the confirmation.
+2. A worker-only [token or type 1 bundle](../ksef/README.md#worker-secrets) for PROD in `ops/secrets/ksef/`. Stop old workers first; versions before migration 028 cannot isolate jobs by environment.
+3. Seller data saved and confirmed in the app. Migration 028 clears legacy stamps; every edit clears confirmation. Check pending deliveries before confirming: matching jobs may resume automatically.
 
 ## Recovery
 
@@ -69,7 +74,8 @@ only counts and ages; block it at the proxy if that is too much.
 Point an uptime monitor at `https://<host>/health/signals`. It returns 503 with a `problems` list when:
 
 - `backup_stale`: no backup in the last 36 hours (or none ever),
-- `jobs_delayed`: a KSeF job has waited more than 15 minutes,
+- `ksef_seller_blocked`: check the frozen seller and the current confirmed profile in Settings. Do not change valid data to force a match,
+- `jobs_delayed`: a KSeF job has waited more than 15 minutes. Check the worker, credential environment and context NIP against the invoice,
 - `jobs_stuck`: a worker holds a job lock for more than 5 minutes (worker down or hung),
 - `jobs_held` / `jobs_failed`: a job stopped for operator action,
 - `ksef_needs_reconciliation`: a submission needs a manual decision (see Recovery).

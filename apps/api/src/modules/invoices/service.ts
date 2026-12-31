@@ -1,3 +1,4 @@
+import { confirmedSnapshot, environmentEnabled, requireEnvironment, sellerSnap, type KsefScope } from "./seller.ts";
 import { createHash } from "node:crypto";
 import { recordEvent, listEvents, type EventSource } from "./events.ts";
 import type { Db } from "../../db.ts";
@@ -27,9 +28,10 @@ import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
 import { normaliseRate, type FxLookup } from "./nbp.ts";
+import { checkPeriod, fxReferenceDate, incomeView, parsePeriod, periodRate, preparePeriodFx, saveIncomeFx, tableDay, type ServicePeriod } from "./periodic-fx.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { correctionBase, submissionXml } from "../ksef/service.ts";
+import { correctionBase, resumeCancelled, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -61,6 +63,8 @@ export interface DraftInput {
   /** Omitted: off / service on a new draft, the original's on a correction. */
   splitPayment?: boolean;
   saleKind?: SaleKind;
+  /** Omit to keep the existing agreement on edit; null explicitly clears it. */
+  servicePeriod?: ServicePeriod | null;
   /** Null: the default title of the invoice kind in the document language. */
   documentTitle: string | null;
   /** Null: the invoice number. */
@@ -126,6 +130,7 @@ export function parseDraft(o: any, kind: "vat" | "correction"): DraftInput {
     if (o.saleKind !== "service" && o.saleKind !== "goods") throw fail("validation_failed", "saleKind must be service or goods", 400, { field: "saleKind" });
     d.saleKind = o.saleKind;
   }
+  if (o.servicePeriod !== undefined) d.servicePeriod = o.servicePeriod === null ? null : parsePeriod(o.servicePeriod, d.saleDate);
   if (kind === "correction") {
     const r = get("correctionReason");
     if (!r || r.length > 500) throw fail("validation_failed", "Correction reason is required", 400, { field: "correctionReason" });
@@ -232,15 +237,20 @@ export async function createDraft(db: Db, env: Env3, d: DraftInput, opts: Create
     const s = await seriesFor(tx, d.kind, env);
     const totals = rule(() => computeLines(lines));
     draftRules(totals, currency, b.kind);
+    const period = checkPeriod(d.servicePeriod ?? null, d.kind, currency, saleKind, d.saleDate);
     const [inv] = await tx`
-      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind, document_title, transfer_title)
-      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind}, ${d.documentTitle}, ${d.transferTitle})
+      insert into invoices (kind, environment, series_id, buyer_id, corrected_invoice_id, correction_reason, issue_date, sale_date, due_date, place_of_issue, payment_method, notes, template_id, currency, language, split_payment, sale_kind, document_title, transfer_title, service_from, income_method, vat_fx_method)
+      values (${d.kind}, ${env}, ${s.id}, ${d.buyerId}, ${correctedId ?? null}, ${d.correctionReason ?? null}, ${d.issueDate}, ${d.saleDate}, ${d.dueDate}, ${d.placeOfIssue}, ${d.paymentMethod}, ${d.notes}, ${await templateRef(tx, d.templateId)}, ${currency}, ${language}, ${splitPayment}, ${saleKind}, ${d.documentTitle}, ${d.transferTitle}, ${period?.from ?? null}, ${period?.incomeMethod ?? null}, ${period?.vatMethod ?? null})
       returning id`;
     await writeLines(tx, inv.id, totals.lines);
     await recordEvent(tx, inv.id, "created", opts.source);
     if (opts.duplicatedFrom) await recordEvent(tx, opts.duplicatedFrom, "duplicated", opts.source);
     return inv.id as string;
   });
+}
+
+function servicePeriodOf(inv: any): ServicePeriod | null {
+  return inv.service_from ? { from: isoDate(inv.service_from), to: isoDate(inv.sale_date), incomeMethod: inv.income_method, vatMethod: inv.vat_fx_method } : null;
 }
 
 /** Field rules shared by a draft save and the edit of an issued invoice. */
@@ -259,13 +269,16 @@ async function draftChange(tx: Db, inv: any, d: DraftInput) {
   const language = isKor ? inv.language : (d.language ?? (d.buyerId !== inv.buyer_id ? b.language : inv.language));
   const totals = rule(() => computeLines(d.lines));
   draftRules(totals, currency, b.kind);
-  return { splitPayment, saleKind, currency, language, totals, templateId: await templateRef(tx, d.templateId) };
+  const period = checkPeriod(d.servicePeriod === undefined ? servicePeriodOf(inv) : d.servicePeriod, inv.kind, currency, saleKind, d.saleDate);
+  return { period, splitPayment, saleKind, currency, language, totals, templateId: await templateRef(tx, d.templateId) };
 }
 
 async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput, ch: Awaited<ReturnType<typeof draftChange>>) {
+  if (ch.period) await tx`select set_config('inout.periodic_invoice', ${id}, true)`;
   await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${ch.currency}, language = ${ch.language}, split_payment = ${ch.splitPayment}, sale_kind = ${ch.saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
     place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
     correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId},
+    service_from = ${ch.period?.from ?? null}, income_method = ${ch.period?.incomeMethod ?? null}, vat_fx_method = ${ch.period?.vatMethod ?? null},
     document_title = ${d.documentTitle}, transfer_title = ${d.transferTitle}, updated_at = now()
     where id = ${id}`;
   await writeLines(tx, id, ch.totals.lines);
@@ -273,7 +286,7 @@ async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput,
 
 export async function updateDraft(db: Db, id: string, version: number, d: DraftInput) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select status, version, kind, currency, language, buyer_id, split_payment, sale_kind from invoices where id = ${id} for update`;
+    const [inv] = await tx`select status, version, kind, currency, language, buyer_id, split_payment, sale_kind, service_from, sale_date, income_method, vat_fx_method from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status !== "draft") throw fail("invoice_frozen", "Issued invoices cannot be changed; create a correction", 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
@@ -330,10 +343,10 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
   });
 }
 
-/** Undoes a delete. A KSeF submission the delete cancelled is queued again with its frozen XML. */
-export async function restoreInvoice(db: Db, id: string, source: EventSource) {
+/** Undoes a delete. A local restore must succeed even when resuming delivery is not allowed. */
+export async function restoreInvoice(db: Db, id: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, kind, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, kind, corrected_invoice_id, deleted_at, environment, seller_snapshot from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (!inv.deleted_at) return;
     if (inv.corrected_invoice_id) {
@@ -341,21 +354,16 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource) {
       if (orig.deleted_at) throw fail("invoice_deleted", "The corrected invoice is deleted; restore it first", 409);
     }
     await tx`update invoices set deleted_at = null where id = ${id}`;
-    const [sub] = await tx`select id, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
-    if (sub?.cancelled_at) {
-      await correctionBase(tx, inv);
-      await tx`update ksef_submissions set cancelled_at = null, updated_at = now() where id = ${sub.id}`;
-      await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + sub.id}`;
-      await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'requeued')`;
+    const [sub] = await tx`select id, environment, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at) await correctionBase(tx, inv);
+    if (sub?.cancelled_at && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
+      && (inv.environment !== "prod" || await confirmedSnapshot(tx, inv.seller_snapshot))) {
+      await resumeCancelled(tx, sub.id);
     }
     await recordEvent(tx, id, "restored", source);
   });
 }
 
-function sellerSnap(s: any): PartySnapshot {
-  return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, ...(s.logo ? { logo: s.logo } : {}),
-    ...(s.bank_name ? { bankName: s.bank_name } : {}), ...(s.swift ? { swift: s.swift } : {}), ...(s.signatory_name ? { signatoryName: s.signatory_name } : {}) };
-}
 // Domestic snapshots keep exactly the old shape, so documents and XML of Polish buyers do not change.
 function buyerSnap(b: any): PartySnapshot {
   const base = { name: b.name, nip: b.nip, addressLine1: b.address_line1, addressLine2: b.address_line2, countryCode: b.country_code, email: b.email };
@@ -405,6 +413,7 @@ export async function buildPreview(db: Db, id: string) {
     number: null,
     issueDate: isoDate(inv.issue_date),
     saleDate: isoDate(inv.sale_date),
+    serviceFrom: inv.service_from ? isoDate(inv.service_from) : undefined,
     dueDate: isoDate(inv.due_date),
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
@@ -435,7 +444,7 @@ export function isoDate(d: any): string {
 }
 
 export interface IssueOptions {
-  allowProduction: boolean;
+  scope: KsefScope;
   source: EventSource;
   /** NBP lookup for non-PLN invoices. */
   fx?: FxLookup;
@@ -443,8 +452,20 @@ export interface IssueOptions {
   manualFx?: FxInfo;
 }
 
-/** The rate date rule: the last NBP table before the earlier of sale and issue date. */
-export const fxReferenceDate = (saleDate: string, issueDate: string) => (saleDate < issueDate ? saleDate : issueDate);
+/** An accounting-only action, even after KSeF acceptance. Do not reopen the frozen invoice. */
+export async function fillIncomeFx(db: Db, id: string, version: number, opts: Pick<IssueOptions, "scope" | "fx">) {
+  await db.begin(async (tx) => {
+    const [inv] = await tx`select status, environment, deleted_at, version, income_method, sale_date from invoices where id = ${id} for update`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    requireEnvironment(opts.scope, inv.environment);
+    refuseDeleted(inv);
+    if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
+    if (inv.status !== "issued" || inv.income_method !== "accrual") throw fail("conflict", "No periodic income date to resolve", 409);
+    const date = isoDate(inv.sale_date);
+    const [known] = await tx`select 1 from invoice_income_fx where invoice_id = ${id} and income_date = ${date}`;
+    if (!known) await saveIncomeFx(tx, id, date, await periodRate(date, opts.fx));
+  });
+}
 
 /** Everything the document needs, computed from the invoice row and its lines. Shared by issue and the issued edit. */
 async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; exemption_basis: string }, opts: Pick<IssueOptions, "fx" | "manualFx">) {
@@ -464,10 +485,13 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
 
   // A correction repeats the rate of the original; a new invoice gets the NBP rate before its dates.
   let fx: FxInfo | null = null;
+  const period = servicePeriodOf(inv);
   if (inv.currency !== "PLN") {
     if (isKor) {
       const [o] = await tx`select fx_rate::text as rate, fx_table_no, fx_date from invoices where id = ${inv.corrected_invoice_id}`;
       fx = o?.rate ? { rate: normaliseRate(o.rate), tableNo: o.fx_table_no, date: isoDate(o.fx_date) } : null;
+    } else if (period) {
+      fx = await preparePeriodFx(tx, inv.id, period, issueDate, opts.fx, opts.manualFx);
     } else if (opts.manualFx) fx = opts.manualFx;
     else if (opts.fx) fx = await opts.fx(inv.currency, fxReferenceDate(isoDate(inv.sale_date), issueDate));
     else throw fail("fx_unavailable", "No exchange-rate source configured; enter the NBP rate by hand", 503);
@@ -495,6 +519,7 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     number,
     issueDate: p.issueDate,
     saleDate: isoDate(inv.sale_date),
+    serviceFrom: inv.service_from ? isoDate(inv.service_from) : undefined,
     dueDate: isoDate(inv.due_date),
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
@@ -525,13 +550,13 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
+    requireEnvironment(opts.scope, inv.environment);
     if (inv.status === "issued") return { id, number: inv.number, alreadyIssued: true };
-    const [seller] = await tx`select * from seller_profile where id = 1`;
+    const [seller] = await tx`select * from seller_profile where id = 1 for share`;
     if (!seller) throw fail("validation_failed", "Set up the seller profile before issuing", 400);
-    if (inv.environment === "prod") {
-      if (!opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
-      if (!seller.confirmed_at) throw fail("forbidden", "The seller profile must be confirmed by the owner before production issuance", 403);
-    }
+    if (inv.environment === "prod" && !seller.confirmed_at)
+      throw fail("forbidden", "The seller profile must be confirmed by the owner before production issuance", 403);
+    if (inv.service_from) await tx`select set_config('inout.periodic_invoice', ${id}, true)`;
     const prep = await prepareDocument(tx, inv, seller, opts);
 
     // Series and counter are read under the environment lock, so a numbering change or another
@@ -590,7 +615,7 @@ export async function issuedEditBlocker(tx: Db, inv: any, lock: boolean): Promis
  * Edit of an issued invoice not yet sent to KSeF. Keeps the number, issue time and seller snapshot;
  * buyer, dates and lines come from the payload. The document, its hash and a queued FA(3) XML are rebuilt.
  */
-export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "allowProduction" | "fx" | "source">) {
+export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "scope" | "fx" | "source">) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
@@ -600,7 +625,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     const blocked = await issuedEditBlocker(tx, inv, true);
     if (blocked) throw fail("invoice_frozen", blocked, 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
-    if (inv.environment === "prod" && !opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
+    requireEnvironment(opts.scope, inv.environment);
 
     // The format and reset that made the number, frozen at issue; the series may have changed since.
     const numbering: SeriesFormat = { format: inv.number_format, reset: inv.number_reset };
@@ -621,10 +646,14 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     const ch = await draftChange(tx, inv, d);
     // Same currency and rate date: keep the frozen NBP rate instead of looking it up again.
     const oldFx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : undefined;
-    const keepFx = oldFx && ch.currency === inv.currency && fxReferenceDate(d.saleDate, d.issueDate) === fxReferenceDate(isoDate(inv.sale_date), oldDate) ? oldFx : undefined;
+    const before = fxReferenceDate(d.saleDate, d.issueDate);
+    const keepFx = oldFx && ch.period?.vatMethod !== "income" && ch.currency === inv.currency
+      && before === fxReferenceDate(isoDate(inv.sale_date), oldDate, inv.vat_fx_method)
+      && (!ch.period || oldFx.date === tableDay(before)) ? oldFx : undefined;
 
     await tx`select set_config('inout.invoice_reedit', ${id}, true)`;
     await writeDraftChange(tx, id, inv.kind, d, ch);
+    if (inv.service_from && !ch.period) await tx`delete from invoice_income_fx where invoice_id = ${id}`;
     const [fresh] = await tx`select * from invoices where id = ${id}`;
     const snap = inv.seller_snapshot as PartySnapshot;
     const prep = await prepareDocument(tx, fresh, { vat_status: snap.vatStatus ?? "vat", exemption_basis: snap.exemptionBasis ?? "" }, { fx: opts.fx, manualFx: keepFx });
@@ -746,12 +775,15 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
-    select i.*, case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.delivery_method, k.ksef_number, (k.upo_xml is not null) as upo_available, coalesce(k.manual_submitted_at, k.created_at) as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
+    select i.*, f.rate::text as income_rate, f.table_no as income_table, f.table_date as income_table_date,
+      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.delivery_method, k.ksef_number, (k.upo_xml is not null) as upo_available, coalesce(k.manual_submitted_at, k.created_at) as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
+    left join invoice_income_fx f on f.invoice_id = i.id and f.income_date = i.sale_date
     where i.id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
-  const lines = await loadLines(db, id);
+  // An issued edit can commit between queries. Use the same snapshot for rates, revenue and per-line tax.
+  const lines: ComputedLine[] = inv.service_from && inv.status === "issued" ? inv.totals_snapshot.lines : await loadLines(db, id);
   const liveTotals = totalsFromLines(lines);
   const payments = await db`
     select p.id, p.amount_minor, p.settled_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor
@@ -761,6 +793,12 @@ export async function invoiceDetail(db: Db, id: string) {
   const settle = inv.status === "issued" && inv.kind === "vat" ? await settlementOf(db, id) : null;
   const totals = inv.status === "issued" ? inv.totals_snapshot : liveTotals;
   const fx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : null;
+  const servicePeriod = servicePeriodOf(inv);
+  const income = incomeView(servicePeriod, inv.status, totals.netMinor, inv.income_rate ? {
+    rate: inv.income_rate, tableNo: inv.income_table, date: isoDate(inv.income_table_date),
+  } : null);
+  // Historical non-periodic estimates keep their contract. Never fall back for an unresolved period.
+  const estimateFx = servicePeriod ? income?.fx : fx;
   // A draft correction has no stored amount due yet; its live delta is the same figure the issue step will store.
   const amountDue = inv.amount_due_minor != null ? Number(inv.amount_due_minor) : inv.kind === "correction" ? correctionDelta(await currentStateOf(db, inv.corrected_invoice_id), liveTotals).grossMinor : totals.grossMinor;
   return {
@@ -791,6 +829,8 @@ export async function invoiceDetail(db: Db, id: string) {
     saleKind: inv.sale_kind as SaleKind,
     documentTitle: (inv.document_title ?? null) as string | null,
     transferTitle: (inv.transfer_title ?? null) as string | null,
+    servicePeriod,
+    income,
     fx,
     pln: fx ? { netMinor: toPlnMinor(totals.netMinor, fx.rate), vatMinor: toPlnMinor(totals.vatMinor, fx.rate), grossMinor: toPlnMinor(totals.grossMinor, fx.rate) } : null,
     amountInWords: amountInWords(amountDue, inv.currency, inv.language),
@@ -799,8 +839,7 @@ export async function invoiceDetail(db: Db, id: string) {
       const one = totalsFromLines([l]);
       return { name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, ...(l.lumpSumRate ? { lumpSumRate: l.lumpSumRate } : {}), netMinor: l.netMinor, vatMinor: one.vatMinor, grossMinor: one.grossMinor };
     }),
-    // Estimate only, for VAT invoices; a foreign invoice needs its rate, which is set at issue.
-    lumpSumTaxMinor: inv.kind === "vat" && (inv.currency === "PLN" || fx) ? lumpSumTaxMinor(lines, inv.currency === "PLN" ? null : fx!.rate) : null,
+    lumpSumTaxMinor: inv.kind === "vat" && (inv.currency === "PLN" || estimateFx) ? lumpSumTaxMinor(lines, estimateFx?.rate) : null,
     totals,
     sellerSnapshot: inv.seller_snapshot,
     buyerSnapshot: inv.buyer_snapshot,
@@ -826,10 +865,11 @@ export async function invoiceDetail(db: Db, id: string) {
 }
 
 /** "Wystaw podobną": a new draft like an app-issued VAT invoice, dated today, keeping its payment term in days. */
-export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource): Promise<string> {
+export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource, scope: KsefScope): Promise<string> {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   refuseDeleted(inv);
+  requireEnvironment(scope, inv.environment);
   if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "A correction cannot be duplicated; duplicate the original invoice", 409);
   if (inv.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app and cannot be duplicated", 409);
   const lines = await loadLines(db, id);

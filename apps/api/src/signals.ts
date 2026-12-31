@@ -8,7 +8,8 @@ export const JOB_STUCK_SECONDS = 300; // matches the worker's stale-lock takeove
 export async function operationalSignals(db: Db, now: Date) {
   const [j] = await db`
     select
-      extract(epoch from (${now}::timestamptz - min(run_at) filter (where state = 'pending' and run_at <= ${now})))::int as oldest_pending,
+      extract(epoch from (${now}::timestamptz - min(coalesce(seller_blocked_at, run_at)) filter (where state = 'pending' and coalesce(seller_blocked_at, run_at) <= ${now})))::int as oldest_pending,
+      count(*) filter (where state in ('pending', 'running') and seller_blocked_at is not null)::int as seller_blocked,
       count(*) filter (where state = 'held')::int as held,
       count(*) filter (where state = 'failed')::int as failed,
       count(*) filter (where state = 'running' and locked_at < ${now}::timestamptz - make_interval(secs => ${JOB_STUCK_SECONDS}))::int as stuck
@@ -30,6 +31,7 @@ export async function operationalSignals(db: Db, now: Date) {
   if (jobs.held > 0) problems.push("jobs_held");
   if (jobs.failed > 0) problems.push("jobs_failed");
   if (jobs.stuckRunning > 0) problems.push("jobs_stuck");
+  if (j.seller_blocked > 0) problems.push("ksef_seller_blocked");
   if (k.recon > 0) problems.push("ksef_needs_reconciliation");
   return { ok: problems.length === 0, problems, backup, jobs, ksef: { needsReconciliation: k.recon } };
 }

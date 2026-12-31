@@ -6,6 +6,8 @@ import { startDevPg } from "../../scripts/dev-db.ts";
 import { migrate } from "../../scripts/migrate.ts";
 import { createDb } from "../../apps/api/src/db.ts";
 import { createApp } from "../../apps/api/src/app.ts";
+import { fail } from "../../packages/contracts/src/index.ts";
+import type { AppConfig, Deps } from "../../apps/api/src/context.ts";
 import { setQuiet } from "../../apps/api/src/log.ts";
 import { hashPassword } from "../../apps/api/src/modules/auth/tokens.ts";
 import { buildWeb } from "../../scripts/build-web.ts";
@@ -193,7 +195,9 @@ const bankApi: EnableBankingApi = {
   },
 };
 const receiptSigner = generateTestSealCertificate({ nip: "9256116092", organizationName: "E2E test signer" });
-const app = createApp({ db, pdf, bankApi, config: { ksefUpoSignerSha256: receiptSigner.sha256Fingerprint, publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") } });
+const config: AppConfig = { ksefUpoSignerSha256: receiptSigner.sha256Fingerprint, publicOrigin: ORIGIN, sessionTtlHours: 24, trustProxy: false, ksefEnvironment: "test", ai: { provider: fakeAi, monthlyLimit: 50, timeoutMs: 5000 }, staticDir: join(ROOT, "dist/web") };
+const deps: Deps = { db, pdf, bankApi, config };
+const app = createApp(deps);
 
 const browser = await launch();
 const page = browser.page;
@@ -341,15 +345,73 @@ try {
     await page.screenshot(join(ART, "desktop-month.png"));
   });
 
-  await step("seller, invoice 2×100 @23% → 246,00; download, verify and confirm manual UPO on phone; pay → paid; cash +246", async () => {
+  await step("seller: review only the saved profile, not unsaved edits, at desktop and phone widths", async () => {
     await page.click(".sidebar button", "Ustawienia");
     await page.fill("#sn", "Sprzedawca E2E");
     // Synthetic NIPs from the FA(3) fixtures: the schema also restricts their prefixes.
-    await page.fill("#snip", "9256116092");
+    await page.fill("#snip", "925-611-60-92");
     await page.fill("#sa1", "ul. Testowa 1, 00-001 Warszawa");
+    if (await page.eval("!!document.querySelector('[data-testid=seller-confirm]')")) throw new Error("new seller can be confirmed before saving");
     await page.click("button[type=submit]", "Zapisz dane sprzedawcy");
     await page.waitFor("document.body.textContent.includes('Zapisano dane sprzedawcy')");
+    const review = await page.text("[data-testid=seller-review]");
+    for (const value of ["Sprzedawca E2E", "9256116092", "ul. Testowa 1, 00-001 Warszawa", "Czynny podatnik VAT"]) {
+      if (!review.includes(value)) throw new Error(`saved seller review missing ${value}`);
+    }
+    if (!(await page.eval("document.querySelector('[data-testid=seller-confirm]')?.disabled"))) throw new Error("saving bypassed explicit review");
+    await page.click("[data-testid=seller-reviewed]");
+    await page.click("[data-testid=seller-edit]");
+    await page.fill("#sn", "Niezapisana zmiana");
+    if (await page.eval("!!document.querySelector('[data-testid=seller-confirm]')")) throw new Error("unsaved edits can be confirmed");
+    await page.click("#s-firma button", "Anuluj");
+    await page.waitFor("document.querySelector('[data-testid=seller-review]')?.textContent.includes('Sprzedawca E2E') && document.querySelector('[data-testid=seller-confirm]')?.disabled");
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await page.eval("window.scrollTo(0, 0)");
+      await layoutCheck(page, w);
+      await visualCheck(page, `seller review ${w}px`);
+      await page.screenshot(join(ART, `${mobile ? "phone" : "desktop"}-seller-review.png`));
+    }
+  });
 
+  await step("seller: a stale review needs a fresh read and a new confirmation", async () => {
+    await page.click("[data-testid=seller-reviewed]");
+    // Another editor replaces the saved profile while this review is open.
+    const status = await page.eval<number>(`fetch('/api/v1/invoicing/seller', { method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Zmieniony sprzedawca E2E', nip: '9256116092', addressLine1: 'ul. Testowa 1, 00-001 Warszawa', vatStatus: 'vat' }) }).then(r => r.status)`);
+    if (status !== 200) throw new Error(`second seller edit: ${status}`);
+    await page.click("[data-testid=seller-confirm]");
+    await page.waitFor("document.querySelector('[data-testid=seller-error]')?.textContent.includes('Wczytaj dane ponownie') && !document.querySelector('[data-testid=seller-confirm]')");
+    await page.click("[data-testid=seller-reload]");
+    await page.waitFor("document.querySelector('[data-testid=seller-review]')?.textContent.includes('Zmieniony sprzedawca E2E') && document.querySelector('[data-testid=seller-confirm]')?.disabled");
+    await page.click("[data-testid=seller-reviewed]");
+    await page.click("[data-testid=seller-confirm]", "Potwierdź dane dla TEST");
+    await page.waitFor("document.querySelector('[data-testid=seller-status]')?.textContent === 'Potwierdzone'");
+  });
+
+  await step("seller: TEST confirmation is local to that environment and saving a change clears it", async () => {
+    // Only read Settings in the other environments. No KSeF client or worker runs in this local app.
+    try {
+      for (const env of ["demo", "prod", "test"] as const) {
+        config.ksefEnvironment = env;
+        await page.reload();
+        await page.waitFor("!!document.querySelector('[data-testid=seller-review]')");
+        const label = await page.text("[data-testid=seller-environment]");
+        if (label !== `KSeF ${env.toUpperCase()}`) throw new Error(`seller environment ${env}: got ${label}`);
+        if (env === "prod" && !(await page.text("#s-firma")).includes("mogą zostać wysłane automatycznie")) throw new Error("missing PROD queue warning");
+        const status = await page.text("[data-testid=seller-status]");
+        if (status !== (env === "test" ? "Potwierdzone" : "Do sprawdzenia")) throw new Error(`seller status in ${env}: ${status}`);
+      }
+    } finally {
+      config.ksefEnvironment = "test";
+    }
+    await page.click("[data-testid=seller-edit]");
+    await page.fill("#sn", "Sprzedawca E2E");
+    await page.click("button[type=submit]", "Zapisz dane sprzedawcy");
+    await page.waitFor("document.querySelector('[data-testid=seller-status]')?.textContent === 'Do sprawdzenia' && document.querySelector('[data-testid=seller-confirm]')?.disabled");
+  });
+
+  await step("invoice 2×100 @23% → 246,00; download, verify and confirm manual UPO on phone; pay → paid; cash +246", async () => {
     await page.click(".sidebar button", "Faktury");
     await page.click("[data-testid=new-invoice]");
     await page.click("button", "Nowy nabywca");
@@ -542,9 +604,10 @@ try {
     await page.fill("[data-testid=fx-table]", "231/A/NBP/2026");
     await page.fill("[data-testid=fx-date]", "2026-11-27");
     await page.click("[data-testid=fx-issue]");
-    await page.waitFor("document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/') && document.querySelector('[data-testid=invoice-fx]')?.textContent.includes('3.9876')");
+    await page.waitFor("document.querySelector('[data-testid=invoice-number]')?.textContent.includes('TEST-FV/') && document.querySelector('[data-testid=invoice-fx]')?.textContent.includes('3,9876')");
     await page.waitFor("document.querySelector('[data-testid=invoice-gross]')?.textContent.replace(/\\s/g,'') === '1000,00USD'");
 
+    await page.waitFor("!!document.querySelector('[data-testid=income-unconfirmed]') && !document.querySelector('[data-testid=invoice-pit-pln]')");
     await page.click("[data-testid=pay-new]");
     await page.waitFor("!!document.querySelector('[data-testid=pay-settled]')");
     await page.fill("[data-testid=pay-amount]", "1600,00");
@@ -611,6 +674,19 @@ try {
     const id = (await page.eval<string>("location.hash")).split("/")[1];
     const doc = await page.eval<string>(`fetch('/api/v1/invoicing/invoices/${id}/document').then(r => r.text())`);
     if (!doc.includes(`<title>Rachunek E2E ${number}</title>`)) throw new Error("custom document title missing from the issued document");
+    // A local queue fixture only: the E2E app runs neither a gateway nor a worker.
+    const [submission] = await db`insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
+      values (${id}, 'test', 'FA (3) 1-0E', '<synthetic/>', 'local') returning id`;
+    await db`insert into jobs (queue, payload, dedupe_key, seller_blocked_at)
+      values ('ksef', ${{ submissionId: submission.id }}, ${"ksef:" + submission.id}, now())`;
+    await page.reload();
+    await page.waitFor("document.querySelector('[data-testid=next]')?.textContent.includes('KSeF czeka na potwierdzenie danych')");
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await page.eval("window.scrollTo(0, 0)");
+      await layoutCheck(page, w);
+      await page.screenshot(join(ART, `${mobile ? "phone" : "desktop"}-seller-hold.png`));
+    }
     await page.click("[data-testid=delete-invoice]");
     await page.waitFor(`document.body.textContent.includes('Numer ${number} zostanie luką w numeracji')`);
     await page.click("[data-testid=confirm-ok]");
@@ -1055,6 +1131,77 @@ try {
     }
     await page.send("Emulation.setEmulatedMedia", { features: [] });
     await page.viewport(1280, 860, false);
+  });
+
+  await step("USD service: choose methods, issue before period end, retry income FX and reload on phone and desktop", async () => {
+    let published = false;
+    deps.fx = async (_, before) => {
+      if (before === "2025-03-14") return { rate: "4.1000", date: "2025-03-13", tableNo: "050/A/NBP/2025" };
+      if (published && before === "2025-03-31") return { rate: "3.9000", date: "2025-03-28", tableNo: "061/A/NBP/2025" };
+      throw fail("fx_unavailable", "Not published", 503);
+    };
+    const inspect = async (selector: string, name: string) => {
+      for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+        await page.viewport(w, h, mobile);
+        await page.eval(`document.querySelector('[data-testid=${selector}]').scrollIntoView({block:'center', behavior:'instant'})`);
+        await layoutCheck(page, w);
+        await visualCheck(page, `${name} ${w}`);
+        await page.screenshot(join(ART, `${name}-${w}.png`));
+      }
+    };
+    await page.goto(`${ORIGIN}/#invoices`);
+    await page.click("[data-testid=new-invoice]");
+    await page.selectByText("[data-testid=buyer]", "Acme Inc.");
+    await page.fill("[data-testid=invoice-currency]", "USD");
+    await page.fill("[data-testid=invoice-issue-date]", "2025-03-14");
+    await page.click("[data-testid=service-period]");
+    await page.fill("[data-testid=service-period-from]", "2025-03-01");
+    await page.fill("[data-testid=invoice-sale-date]", "2025-03-31");
+    await page.fill("[data-testid=invoice-due-date]", "2025-04-15");
+    await page.fill("[data-testid=income-method]", "cash");
+    await page.waitFor("!!document.querySelector('[data-testid=income-review]')");
+    const methodWarning = (await page.text("[data-testid=income-review]")).includes("KSeF");
+    await inspect("income-review", "period-review");
+    await page.fill("[data-testid=income-method]", "accrual");
+    await page.fill("[data-testid=vat-method]", "nbp");
+    await page.fill("[data-testid=line-name]", "Monthly consulting");
+    await page.fill("[data-testid=line-price]", "1000.00");
+    await page.waitFor("document.querySelector('[data-testid=fx-preview]')?.textContent.includes('050/A/NBP/2025')");
+    await inspect("income-method", "period-editor");
+    await page.click("[data-testid=save-invoice]");
+    await page.waitFor("!!document.querySelector('[data-testid=income-draft]')");
+    await page.click("[data-testid=issue]");
+    await page.waitFor("!!document.querySelector('[data-testid=income-pending]') && !document.querySelector('[data-testid=invoice-pit-pln], [data-testid=income-fx], [data-testid=summary-lump-sum]')");
+    await page.click("[data-testid=income-fx-retry]");
+    await page.waitFor("!!document.querySelector('[data-testid=income-fx-error]')");
+    await inspect("fx-card", "period-pending");
+    published = true;
+    await page.click("[data-testid=income-fx-retry]");
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-pit-pln]')");
+    await page.reload();
+    await page.waitFor("document.querySelector('[data-testid=invoice-pit-pln]')?.textContent.replace(/\\s/g,'') === '3900,00zł' && !document.querySelector('[data-testid=income-fx-retry]')");
+    await page.waitFor("document.querySelector('[data-testid=invoice-fx]')?.textContent.includes('050/A/NBP/2025') && document.querySelector('[data-testid=income-fx]')?.textContent.includes('061/A/NBP/2025')");
+    await inspect("fx-card", "period-ready");
+
+    const original = await page.eval<string>("location.hash");
+    await page.eval(`location.hash = '${original}/correct', true`);
+    await page.waitFor("document.querySelector('[data-testid=line-name]')?.value === 'Monthly consulting'");
+    await page.fill('input[placeholder="np. rabat"]', "Test");
+    await page.fill("[data-testid=line-price]", "800.00");
+    await page.click("[data-testid=save-invoice]");
+    await page.waitFor("!!document.querySelector('[data-testid=issue], [role=alert].error')");
+    const saveError = await page.eval<string>("document.querySelector('[role=alert].error')?.textContent ?? ''");
+    if (saveError) throw new Error(saveError);
+    await page.click("[data-testid=issue]");
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-fx]')");
+    const correctionWarning = await page.eval<boolean>("!!document.querySelector('[data-testid=correction-income-review]')");
+    await inspect("fx-card", "period-correction");
+    await page.eval(`location.hash = '${original}', true`);
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-pit-pln]')");
+    const originalWarning = await page.eval<boolean>("!!document.querySelector('[data-testid=original-income-review]')");
+    await inspect("fx-card", "period-corrected");
+    if (!methodWarning || !correctionWarning || !originalWarning)
+      throw new Error(`Missing PIT limits: method=${methodWarning}, correction=${correctionWarning}, original=${originalWarning}`);
   });
 
   await step("no uncaught browser errors", async () => {

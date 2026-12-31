@@ -15,6 +15,7 @@ export interface AppConfig {
   ksefEnvironment: "test" | "demo" | "prod";
   /** Trusted MF UPO signing certificate fingerprint for ksefEnvironment, not the taxpayer seal. */
   ksefUpoSignerSha256?: string;
+  allowKsefProduction?: boolean;
   /** iCloud share link of the InOut shortcut, shown in Settings. */
   iosShortcutUrl?: string | null;
   /** Where the server-configured AI connects, for display only. The key never leaves config. */

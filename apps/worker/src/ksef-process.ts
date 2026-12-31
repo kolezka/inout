@@ -9,6 +9,7 @@ import { ApiError } from "../../../packages/contracts/src/index.ts";
 import { correctionBase, isKsefNumberConflict } from "../../api/src/modules/ksef/service.ts";
 import type { Db } from "../../api/src/db.ts";
 import { recordEvent } from "../../api/src/modules/invoices/events.ts";
+import { confirmedSnapshot } from "../../api/src/modules/invoices/seller.ts";
 import type { InvoiceStatus, KsefEnvironment } from "../../../integrations/ksef/client.ts";
 import { parseUpo } from "../../../integrations/ksef/upo.ts";
 import { createHash } from "node:crypto";
@@ -19,6 +20,7 @@ export interface GatewaySession {
 
 export interface KsefGateway {
   readonly environment: KsefEnvironment;
+  readonly nip: string;
   openSession(): Promise<GatewaySession>;
   send(session: GatewaySession, xml: string): Promise<{ invoiceRef: string; hashB64: string }>;
   status(sessionRef: string, invoiceRef: string): Promise<InvoiceStatus>;
@@ -36,7 +38,18 @@ interface Classified {
   message: string;
 }
 
-export type StepResult = { next: "done" } | { next: "retry"; delayMs: number; reason: string } | { next: "held"; reason: string };
+export type StepResult = { next: "done" } | { next: "retry" | "wait" | "auth_wait"; delayMs: number; reason: string } | { next: "held"; reason: string };
+
+/** No invoice operation took place. In particular this is never a rejection of the invoice. */
+export class AuthenticationPause extends Error {
+  constructor(readonly until: number, readonly kind?: string, readonly status?: number) {
+    super("KSeF authentication failed");
+  }
+
+  wait(): StepResult {
+    return { next: "auth_wait", delayMs: Math.max(0, this.until - Date.now()), reason: this.message };
+  }
+}
 
 export const STATUS_POLL_LIMIT = 40;
 const RECONCILE_LIMIT = 6;
@@ -116,12 +129,12 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
 }
 
 export async function processSubmission(db: Db, gw: KsefGateway, submissionId: string, attemptNo: number): Promise<StepResult> {
-  const [sub] = await db`select s.*, i.kind as invoice_kind from ksef_submissions s
-    join invoices i on i.id = s.invoice_id where s.id = ${submissionId}`;
-  if (!sub) return { next: "held", reason: "submission missing" };
+  const [sub] = await db`select k.*, i.seller_snapshot, i.kind as invoice_kind from ksef_submissions k join invoices i on i.id = k.invoice_id
+    where k.id = ${submissionId} and k.environment = ${gw.environment} and i.environment = k.environment
+      and i.seller_snapshot->>'nip' = ${gw.nip}`;
+  if (!sub) return { next: "held", reason: "submission missing or outside worker scope" };
 
   if (sub.delivery_method === "manual") return { next: "done" };
-  if (sub.environment !== gw.environment) return { next: "retry", delayMs: 60_000, reason: "worker KSeF environment mismatch" };
 
   switch (sub.state) {
     case "queued": {
@@ -137,6 +150,8 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
           return { next: "held", reason: "Unsettled correction base; cancel the queue and resolve previous corrections first" };
         }
       }
+      if (gw.environment === "prod" && !(await confirmedSnapshot(db, sub.seller_snapshot)))
+        return { next: "wait", delayMs: 300_000, reason: "waiting for matching seller confirmation" };
       let session: GatewaySession;
       try {
         session = await gw.openSession();
@@ -144,16 +159,25 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         const i = errInfo(e);
         await setState(db, sub.id, { last_error: `open session: ${i.message}` });
         await attempt(db, sub.id, "send", "session_failed", { kind: i.kind, status: i.status });
+        if (e instanceof AuthenticationPause) return e.wait();
         // Nothing was sent yet, so any failure here is safe to retry.
         return { next: "retry", delayMs: backoffMs(attemptNo), reason: "session open failed" };
       }
       // Persist the session before sending, so a crash leaves a place to look. The write also claims the row: it waits
       // out an issued-invoice edit or a delete holding the lock and re-checks the committed row; once set, both are refused.
-      const [claimed] = await db`update ksef_submissions set session_reference = ${session.sessionRef}, updated_at = now()
-        where id = ${sub.id} and state = 'queued' and session_reference is null and cancelled_at is null returning xml, xml_sha256_b64`;
+      const claimed = await db.begin(async (tx) => {
+        const [row] = await tx`select xml, xml_sha256_b64 from ksef_submissions
+          where id = ${sub.id} and invoice_id = ${sub.invoice_id} and environment = ${gw.environment}
+            and state = 'queued' and session_reference is null and cancelled_at is null for update`;
+        if (!row) return null;
+        // Profile edits while authenticating must win. The seller lock covers the durable claim, not the network call.
+        if (gw.environment === "prod" && !(await confirmedSnapshot(tx, sub.seller_snapshot))) return null;
+        await tx`update ksef_submissions set session_reference = ${session.sessionRef}, updated_at = now() where id = ${sub.id}`;
+        return row;
+      });
       if (!claimed) {
         await gw.close(session.sessionRef).catch(() => {});
-        return { next: "retry", delayMs: 0, reason: "submission changed before send" };
+        return { next: "wait", delayMs: 0, reason: "submission changed before send" };
       }
       try {
         const sent = await gw.send(session, claimed.xml);
@@ -185,6 +209,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         const i = errInfo(e);
         await attempt(db, sub.id, "status", "error", { kind: i.kind, status: i.status });
         await setState(db, sub.id, { last_error: `status: ${i.message}` });
+        if (e instanceof AuthenticationPause) return e.wait();
         if (attemptNo >= STATUS_POLL_LIMIT) {
           await setState(db, sub.id, { state: "needs_reconciliation" });
           return { next: "held", reason: "status reads keep failing" };
@@ -211,6 +236,7 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
         const i = errInfo(e);
         await attempt(db, sub.id, "upo", "error", { kind: i.kind, status: i.status });
         await setState(db, sub.id, { last_error: `upo: ${i.message}` });
+        if (e instanceof AuthenticationPause) return e.wait();
         // Acceptance stands; only the receipt is pending.
         return attemptNo >= STATUS_POLL_LIMIT ? { next: "held", reason: "UPO unavailable" } : { next: "retry", delayMs: backoffMs(attemptNo), reason: "upo not ready" };
       }
@@ -232,6 +258,7 @@ async function reconcile(db: Db, gw: KsefGateway, sub: any, attemptNo: number): 
   } catch (e) {
     const i = errInfo(e);
     await attempt(db, sub.id, "reconcile", "error", { kind: i.kind, status: i.status });
+    if (e instanceof AuthenticationPause) return e.wait();
   }
   if (attemptNo >= RECONCILE_LIMIT) {
     // Inconclusive: stop. The operator checks KSeF and either reconciles or explicitly allows one resend.
@@ -245,19 +272,20 @@ async function reconcile(db: Db, gw: KsefGateway, sub: any, attemptNo: number): 
 
 export const JOB_LOCK_STALE_SEC = 300;
 
-export async function claimJob(db: Db, queue: string, workerId: string, environment: KsefEnvironment) {
+async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
   // A running job whose lock is stale belonged to a crashed worker; the submission state decides what happens next.
   const [job] = await db`
     update jobs set state = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1, updated_at = now()
     where id = (
-      select id from jobs
-      where queue = ${queue}
-        and not exists (select 1 from ksef_submissions s where s.id::text = jobs.payload->>'submissionId' and s.environment <> ${environment})
-        and (
-        (state = 'pending' and run_at <= now()) or
-        (state = 'running' and locked_at < now() - make_interval(secs => ${JOB_LOCK_STALE_SEC}))
-      )
-      order by run_at for update skip locked limit 1)
+      select j.id from jobs j
+      join ksef_submissions k on k.id::text = j.payload->>'submissionId'
+      join invoices i on i.id = k.invoice_id
+      where j.queue = 'ksef' and k.environment = ${gw.environment} and i.environment = k.environment
+        and i.seller_snapshot->>'nip' = ${gw.nip} and (
+          (j.state = 'pending' and j.run_at <= now()) or
+          (j.state = 'running' and j.locked_at < now() - make_interval(secs => ${JOB_LOCK_STALE_SEC}))
+        )
+      order by j.run_at for update of j skip locked limit 1)
     returning *`;
   return job ?? null;
 }
@@ -265,11 +293,15 @@ export async function claimJob(db: Db, queue: string, workerId: string, environm
 export async function finishJob(db: Db, jobId: number, r: StepResult) {
   if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
   else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
-  else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}), last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
+  // Neither seller review nor authentication consumes the status, reconciliation or receipt budget.
+  else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
+    seller_blocked_at = case when ${r.next === "wait" && r.delayMs > 0} then coalesce(seller_blocked_at, now()) else null end,
+    attempts = greatest(0, attempts - ${r.next === "retry" ? 0 : 1}::int), last_error = ${r.reason}, locked_at = null, updated_at = now()
+    where id = ${jobId}`;
 }
 
 export async function runOnce(db: Db, gw: KsefGateway, workerId = "w"): Promise<boolean> {
-  const job = await claimJob(db, "ksef", workerId, gw.environment);
+  const job = await claimJob(db, gw, workerId);
   if (!job) return false;
   let r: StepResult;
   try {

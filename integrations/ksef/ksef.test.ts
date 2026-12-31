@@ -1,5 +1,6 @@
 // Offline unit tests (no network). Run: bun test integrations/ksef
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as crypto from "node:crypto";
 import { createHash, createPublicKey, createVerify, privateDecrypt, constants, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -31,6 +32,25 @@ describe("NIP", () => {
     expect(isValidNip("5265877636")).toBe(false);
     expect(isValidNip("123")).toBe(false);
   });
+  test("synthetic NIPs satisfy FA(3) TNrNIP as well as the checksum", async () => {
+    const invoice = baseInput();
+    // 9009132044 has a valid checksum but fails TNrNIP; 904913204 gives a remainder of 10.
+    const candidates = ["900913204", "904913204", "901913204", "910913204"];
+    const bytes = spyOn(crypto, "randomBytes").mockImplementation(() => {
+      const digits = candidates.shift();
+      if (!digits) throw new Error("Unexpected extra NIP draw");
+      return Buffer.from(Array.from(digits, Number));
+    });
+    try {
+      invoice.seller.nip = generateSyntheticNip();
+      invoice.buyer.nip = generateSyntheticNip();
+    } finally {
+      bytes.mockRestore();
+    }
+    expect(invoice.seller.nip).toBe("9019132040");
+    expect(invoice.buyer.nip).toBe("9109132049");
+    expect((await validateFa3(buildFa3Xml(invoice))).errors).toEqual([]);
+  });
   test("synthetic NIPs are valid", () => {
     for (let i = 0; i < 200; i++) expect(isValidNip(generateSyntheticNip())).toBe(true);
   });
@@ -56,6 +76,17 @@ describe("FA(3) builder", () => {
   test("rejects inexact decimals", () => {
     expect(() => buildFa3Xml({ ...baseInput(), grossTotal: "246.000" })).toThrow(/invalid amount/);
     expect(() => buildFa3Xml({ ...baseInput(), lines: [{ ...baseInput().lines[0]!, netAmount: "2e2" }] })).toThrow();
+  });
+  test("rejects a conversion rate on PLN and invalid foreign exchange rates", () => {
+    const base = baseInput();
+    expect(() => buildFa3Xml({ ...base, exchangeRate: "3.9876" })).toThrow(/exchangeRate/);
+    const usd: Fa3Input = {
+      ...base, currency: "USD", lines: [{ ...base.lines[0]!, vatRate: "np I" }],
+      totals: [{ vatRate: "np I", net: "200.00" }], grossTotal: "200.00",
+    };
+    for (const exchangeRate of ["0", "-3", "4,1234", "3.1234567", "03.9876"]) {
+      expect(() => buildFa3Xml({ ...usd, exchangeRate })).toThrow(/exchangeRate/);
+    }
   });
   test("multi-rate summary is ordered per schema", () => {
     const xml = buildFa3Xml({
