@@ -433,7 +433,11 @@ export function invoiceRoutes() {
   r.get("/invoices/:id/ksef", async (c) => c.json(await ksefDetail(c.get("deps").db, uuid(c.req.param("id"), "id"))));
 
   r.get("/invoices/:id/ksef/xml", async (c) => {
-    const { number, xml } = await invoiceXml(c.get("deps").db, uuid(c.req.param("id"), "id"));
+    const invoiceId = uuid(c.req.param("id"), "id");
+    const { number, xml } = await c.get("deps").db.begin(async (tx) => {
+      await tx`set transaction isolation level repeatable read, read only`;
+      return invoiceXml(tx, invoiceId);
+    });
     return new Response(xml, {
       headers: {
         "content-type": "application/xml; charset=utf-8",

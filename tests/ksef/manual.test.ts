@@ -184,6 +184,8 @@ test("the same number cannot be bound to two invoices in one environment", async
   const reused = syntheticUpo(seal, second.invoice, { ksefNumber: first.request.ksefNumber });
   const res = await Promise.all([c.post(first.confirm, first.request), c.post(second.confirm, { ...second.request, ...reused })]);
   expect(res.map(r => r.status).sort()).toEqual([200, 409]);
+  const retry = res[0]!.status === 409 ? c.post(first.verify, first.request) : c.post(second.verify, { ...second.request, ...reused });
+  expect((await retry).status).toBe(409);
 });
 
 test("manual confirmation unlocks KOR with the accepted original number, and only the correct next delta", async () => {
@@ -204,4 +206,115 @@ test("manual confirmation unlocks KOR with the accepted original number, and onl
   expect(second.invoice.xml).toContain("<P_13_1>-15.00</P_13_1>");
   expect(second.invoice.xml).toContain(`<NrKSeFFaKorygowanej>${orig.request.ksefNumber}</NrKSeFFaKorygowanej>`);
   expect((await c.post(`${next.url}/ksef`)).status).toBe(202);
+});
+
+test("the UPO schema's optional separator is normalized for review, uniqueness and KOR", async () => {
+  const first = await exported(await issue());
+  const number = first.request.ksefNumber;
+  const grouped = number.slice(0, 26) + "-" + number.slice(26);
+  const { upoXml } = syntheticUpo(seal, first.invoice, { ksefNumber: grouped });
+  const body = { ...first.request, upoXml };
+  expect((await c.post(first.verify, body)).body.ksefNumber).toBe(number);
+  expect((await c.post(first.confirm, body)).status).toBe(200);
+  expect(await detail(`${first.url}/ksef/upo`)).toBe(upoXml);
+  const kor = await exported(await issue(first.url, "85.00"));
+  expect(kor.invoice.xml).toContain(`<NrKSeFFaKorygowanej>${number}</NrKSeFFaKorygowanej>`);
+  const second = await exported(await issue());
+  expect((await c.post(second.confirm, { ...second.request, ...syntheticUpo(seal, second.invoice, { ksefNumber: number }) })).status).toBe(409);
+});
+
+test("an exact confirmation retry after pin removal only reads already accepted evidence", async () => {
+  const { request, confirm } = await exported(await issue());
+  const first = await c.post(confirm, request);
+  expect(first.status).toBe(200);
+  ctx.config.ksefUpoSignerSha256 = undefined;
+  try {
+    expect((await c.post(confirm, request)).body).toEqual(first.body);
+    expect((await c.post(confirm, { ...request, upoXml: request.upoXml + "\n" })).status).toBe(503);
+  } finally { ctx.config.ksefUpoSignerSha256 = seal.sha256Fingerprint; }
+});
+
+for (const state of ["rejected", "needs_reconciliation"]) {
+  test(`only a stopped ${state} job with conclusive failure can be resolved with matching evidence`, async () => {
+    const { id, url, confirm, verify, request } = await exported(await issue());
+    const sent = await c.post(`${url}/ksef`);
+    const sub = sent.body.submissionId;
+    await ctx.db`update ksef_submissions set state = ${state}, session_reference = 'old-session', invoice_reference = 'old-ref' where invoice_id = ${id}`;
+    await ctx.db`update jobs set state = 'running', locked_at = now() where dedupe_key = ${"ksef:" + sub}`;
+    expect((await c.post(confirm, request)).status).toBe(409);
+    await ctx.db`update jobs set state = ${state === "rejected" ? "done" : "held"}, locked_at = null where dedupe_key = ${"ksef:" + sub}`;
+    if (state === "needs_reconciliation") {
+      expect((await c.post(confirm, request)).status).toBe(409);
+      await ctx.db`update ksef_submissions set status_code = 440 where id = ${sub}`;
+    }
+    expect((await c.post(verify, request)).status).toBe(200);
+    expect((await detail(`${url}/ksef`)).state).toBe(state);
+    expect((await c.post(confirm, request)).status).toBe(200);
+    const saved = await detail(`${url}/ksef`);
+    expect(saved).toMatchObject({ state: "accepted", submissionId: sub, deliveryMethod: "manual", job: { state: "done" }, invoiceReference: null });
+    expect(saved.attempts.at(-1).detail.previous).toMatchObject({ state, sessionReference: "old-session", invoiceReference: "old-ref" });
+    expect((await c.post(`${url}/ksef/operator`, { action: "mark_rejected_resend", note: "retry" })).status).toBe(409);
+  });
+}
+
+test("a hidden accepted correction must be restored before issuing a new delta", async () => {
+  const orig = await exported(await issue());
+  expect((await c.post(orig.confirm, orig.request)).status).toBe(200);
+  const first = await exported(await issue(orig.url, "75.00"));
+  expect((await c.post(first.confirm, first.request)).status).toBe(200);
+  expect((await c.del(first.url)).status).toBe(200);
+  const draft = await c.post(`${orig.url}/corrections`, { ...fields("60.00"), correctionReason: "Rabat" });
+  const url = `${invoices}/${draft.body.id}`;
+  expect((await c.post(`${url}/issue`)).status).toBe(409);
+  expect((await c.post(`${first.url}/restore`)).status).toBe(200);
+  expect((await c.post(`${url}/issue`)).status).toBe(200);
+  expect((await c.get(`${url}/ksef/xml`)).body).toContain("<P_13_1>-15.00</P_13_1>");
+  expect((await c.del(first.url)).status).toBe(409);
+});
+
+test("the issue time orders corrections by the locked snapshot, not transaction start", async () => {
+  const orig = await exported(await issue());
+  expect((await c.post(orig.confirm, orig.request)).status).toBe(200);
+  const draft = await c.post(`${orig.url}/corrections`, { ...fields("60.00"), correctionReason: "Rabat" });
+  const url = `${invoices}/${draft.body.id}`;
+  let pending!: ReturnType<Client["post"]>;
+  await ctx.db.begin(async tx => {
+    await tx`select id from invoices where id = ${draft.body.id} for update`;
+    pending = c.post(`${url}/issue`);
+    const until = Date.now() + 3000;
+    while (true) {
+      const [row] = await ctx.db`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`;
+      if (row) break;
+      if (Date.now() > until) throw new Error("issue did not wait for the draft lock");
+      await Bun.sleep(10);
+    }
+    const first = await exported(await issue(orig.url, "75.00"));
+    expect((await c.post(first.confirm, first.request)).status).toBe(200);
+  });
+  expect((await pending).status).toBe(200);
+  expect((await c.get(`${url}/ksef/xml`)).status).toBe(200);
+});
+
+
+test("the signed receiver distinguishes demo and production even with the same test key", async () => {
+  const { invoice } = await exported(await issue());
+  for (const [environment, receiver] of [["demo", "Ministerstwo Finansów - środowisko przedprodukcyjne (TR)"], ["prod", "Ministerstwo Finansów"]] as const) {
+    const proof = syntheticUpo(seal, invoice, { receiver });
+    expect((await verifyUpo(proof.upoXml, environment, seal.sha256Fingerprint))?.ksefNumber).toBe(proof.ksefNumber);
+    expect(await verifyUpo(proof.upoXml, environment === "demo" ? "prod" : "demo", seal.sha256Fingerprint)).toBeNull();
+  }
+});
+
+test("manual confirmation and requeue after rejection cannot both win", async () => {
+  const { id, url, confirm, request } = await exported(await issue());
+  const sub = (await c.post(`${url}/ksef`)).body.submissionId;
+  await ctx.db`update ksef_submissions set state = 'rejected' where invoice_id = ${id}`;
+  await ctx.db`update jobs set state = 'done' where dedupe_key = ${"ksef:" + sub}`;
+  const [manual, resend] = await Promise.all([
+    c.post(confirm, request),
+    c.post(`${url}/ksef/operator`, { action: "mark_rejected_resend", note: "Synthetic retry" }),
+  ]);
+  expect([manual.status, resend.status].sort()).toEqual([200, 409]);
+  const k = await detail(`${url}/ksef`);
+  expect([k.state, k.job.state, k.deliveryMethod]).toEqual(manual.status === 200 ? ["accepted", "done", "manual"] : ["queued", "pending", "automatic"]);
 });

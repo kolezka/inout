@@ -8,4 +8,4 @@ alter table ksef_submissions
   ));
 
 -- Enforce this across invoices and both delivery paths, including concurrent confirmations.
-create unique index ksef_accepted_number on ksef_submissions (environment, ksef_number) where state = 'accepted';
+create unique index ksef_accepted_number on ksef_submissions (environment, replace(ksef_number, '-', '')) where state = 'accepted';

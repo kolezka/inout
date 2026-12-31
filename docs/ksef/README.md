@@ -125,7 +125,7 @@ Manual confirmation works **offline**. No tax credentials, worker, remote reads 
 needed. The API needs `xmllint` (`libxml2-utils`, included in the image) and one independently trusted
 **MF UPO signing leaf certificate** SHA-256 fingerprint, 64 hex digits, for the current `KSEF_ENV`:
 `KSEF_UPO_SIGNER_SHA256_TEST`, `KSEF_UPO_SIGNER_SHA256_DEMO` or `KSEF_UPO_SIGNER_SHA256_PROD`.
-No pin means 503, not a bypass. No test pin or certificate is trusted by default. Production still requires
+No pin means 503 for new verification or acceptance, not a bypass. No test pin or certificate is trusted by default. Production still requires
 `KSEF_ALLOW_PRODUCTION=true`. Do not use the seller's certificate or the MF session encryption key.
 
 Obtain the signing certificate through a separately authenticated MF source or a known genuine UPO
@@ -143,27 +143,36 @@ service: no online revocation checks, trusted timestamp validation, or automatic
   Drafts, imports, deleted invoices and unsupported sellers are not eligible.
 - `POST .../ksef/manual/verify` takes `{version, environment, upoXml}` (UTF-8, max 128 KiB). It writes
   nothing. `POST .../ksef/manual/confirm` takes the same fields plus the reviewed `ksefNumber`.
-  No client verdict is trusted. Both verify the enveloped RSA-SHA256 signature and its document and
+  A replay of already committed, byte-identical evidence only reads the stored result, including after
+  a signer rotation. No client verdict is trusted. New verifications and confirmations both verify the enveloped RSA-SHA256 signature and its document and
   SignedProperties references, including the signing certificate digest and validity at signing time.
   Only authenticated content is read. The supported profile is UPO v4-3, one `Dokument`, FA (3) 1-0E.
   The signed receiver must match the configured environment **and** the invoice environment. The
   published XSD lacks the signature slot and fixes the production receiver name. Only the validation
   copy of the signed payload uses that name after the signed TE/TR/production name was checked.
 - Compare seller NIP, invoice number, issue date and standard Base64 SHA-256 of the **exact** FA(3) UTF-8
-  bytes to the same signed document. No invoice XML canonicalization or whitespace normalization. A
+  bytes to the same signed document. The optional separator between the two six-digit hex groups of a
+  v4-3 number is omitted in the API, uniqueness check and KOR. The signed UPO is never rewritten.
+  No invoice XML canonicalization or whitespace normalization. A
   builder change, edit or external reformat that changes bytes prevents confirmation. If the upload was
   accepted but the evidence does not match, reconcile the original file and UPO outside InOut. Do not resend.
 - Each write locks the invoice, then the original for a correction, before inspecting any submission.
   Confirm rechecks version and XML under these locks. A concurrent edit or enqueue either wins first or
-  observes acceptance. An existing automatic submission, even queued or rejected, cannot be taken over.
-  A repeated identical confirmation returns the existing result. There is one accepted number per
-  environment (migration 027 rejects existing duplicates rather than guessing which invoice owns them).
-  No `ksef_sent` event or job is created. The normal accepted state blocks edits and operator retries.
+  observes acceptance. An active automatic submission, even queued, or an ambiguous failure blocks
+  confirmation. A stopped automatic rejection (`rejected` + `done`) or duplicate (`440` + `held`)
+  can be reconciled with a trusted UPO for the same frozen bytes. This preserves the attempt history,
+  archives the old references in `manual_confirmed`, and closes the existing job in the same transaction.
+  There is one accepted number per environment (migration 027 rolls back on pre-existing duplicates).
+  No new `ksef_sent` event or job is created. Acceptance blocks edits and operator retries.
 - A correction uses the original's accepted number from that environment, regardless of delivery method.
   Its starting amounts must match the latest accepted state. Pending competing corrections block the
-  next delta. Hidden accepted corrections still count in KSeF: restore them before creating a new delta.
-  A worker for another environment defers a job without contacting KSeF; restarting the matching worker
-  allows it to continue. A status for different XML goes to reconciliation, not acceptance.
+  next delta. Hide corrections newest first; restore accepted ones before issuing another correction.
+  Restore of a cancelled queue entry is refused if its delta is now stale: it must not be sent or
+  added to the balance. A legacy queued correction with an unsettled base is held before opening a
+  session. Hide it to cancel the queue; resolve earlier corrections and only restore a compatible delta.
+- Drain jobs before switching environments. A worker skips other environments without consuming attempts.
+  Global health checks still report overdue work until the matching worker resumes. A success status
+  for different XML or a number already assigned elsewhere goes to reconciliation, not acceptance.
 
 References checked 2026-12-31: MF [invoice UPO and XAdES](https://github.com/CIRFMF/ksef-docs/blob/ac7de0f7/faktury/sesje/sesja-sprawdzenie-stanu-i-pobranie-upo.md#L158-L206),
 [environment names](https://github.com/CIRFMF/ksef-docs/blob/ac7de0f7/api-changelog.md#L563-L574),

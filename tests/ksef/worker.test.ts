@@ -127,6 +127,22 @@ describe("KSeF delivery", () => {
     expect(await ksefEvents(id)).toEqual(["ksef_accepted:worker", "ksef_sent:web"]);
   });
 
+  test("a number already linked elsewhere stops automatic acceptance immediately", async () => {
+    const previous = await issuedInvoice();
+    await send(previous);
+    await drain(new FakeKsef());
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    await send(id);
+    await runOnce(ctx.db, gw);
+    gw.received[0]!.ksefNumber = (await detail(previous)).ksefNumber;
+    await ctx.db`update jobs set run_at = now() where state = 'pending'`;
+    await runOnce(ctx.db, gw);
+    const result = await detail(id);
+    expect(result).toMatchObject({ state: "needs_reconciliation", job: { state: "held" } });
+    expect(await ksefEvents(id)).toEqual(["ksef_sent:web"]);
+  });
+
   test("a worker configured for another environment never opens a session", async () => {
     const id = await issuedInvoice();
     const gw = new FakeKsef();
@@ -294,6 +310,33 @@ describe("KSeF delivery", () => {
     const xml = await c.get(download);
     expect(xml.status).toBe(200);
     expect(xml.body).toContain("<P_13_1>-25.00</P_13_1>");
+  });
+
+  test("a legacy queued KOR with an unsettled base never reaches a session", async () => {
+    const gw = new FakeKsef();
+    const id = await issuedInvoice();
+    await send(id);
+    await drain(gw);
+    const previous = gw.sessions;
+    const api = "/api/v1/invoicing/invoices";
+    let last;
+    for (const price of ["75.00", "60.00"]) {
+      const k = await c.post(`${api}/${id}/corrections`, {
+        buyerId, issueDate: "2026-06-02", saleDate: "2026-06-01", dueDate: "2026-06-15", correctionReason: "Rabat",
+        lines: [{ ...service, quantity: "1", unitNetPrice: price }],
+      });
+      last = k.body.id;
+      expect((await c.post(`${api}/${last}/issue`)).status).toBe(200);
+    }
+    const [sub] = await ctx.db`insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
+      values (${last}, 'test', 'FA (3) 1-0E', '<legacy/>', 'old') returning id`;
+    await ctx.db`insert into jobs (queue, payload, dedupe_key) values ('ksef', ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
+    expect(await runOnce(ctx.db, gw)).toBe(true);
+    const opened = gw.sessions - previous;
+    const status = await detail(last);
+    await ctx.db`update jobs set state = 'done' where dedupe_key = ${"ksef:" + sub.id}`;
+    expect(opened).toBe(0);
+    expect(status.job.lastError).toContain("correction");
   });
 
   test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {

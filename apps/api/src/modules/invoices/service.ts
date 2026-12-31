@@ -295,13 +295,19 @@ export function refuseDeleted(inv: { deleted_at?: unknown }) {
  */
 export async function deleteInvoice(db: Db, id: string, source: EventSource): Promise<{ mode: "draft" | "issued" }> {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, status, deleted_at from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, status, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status === "draft") {
       await tx`delete from invoices where id = ${id}`;
       return { mode: "draft" as const };
     }
     if (inv.deleted_at) return { mode: "issued" as const };
+    if (inv.corrected_invoice_id) {
+      await tx`select id from invoices where id = ${inv.corrected_invoice_id} for update`;
+      const [later] = await tx`select 1 from invoices i join invoices p on p.corrected_invoice_id = i.corrected_invoice_id
+        where i.id = ${id} and p.issued_at > i.issued_at and p.deleted_at is null limit 1`;
+      if (later) throw fail("conflict", "Hide later corrections first", 409, { field: "laterCorrection" });
+    }
     const [kor] = await tx`select 1 from invoices where corrected_invoice_id = ${id} and deleted_at is null limit 1`;
     if (kor) throw fail("invoice_has_corrections", "This invoice has corrections; delete them first", 409);
     // Same lock as the issued edit: a worker claim waits for this transaction, and a claimed submission is refused.
@@ -448,6 +454,11 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   const isKor = inv.kind === "correction";
   // Lock the original before reading its state, so a concurrent edit or correction of it cannot leave this one stale.
   const [orig] = isKor ? await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update` : [];
+  if (isKor) {
+    const [hidden] = await tx`select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
+      where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is not null and s.state = 'accepted' limit 1`;
+    if (hidden) throw fail("conflict", "Restore accepted corrections first", 409, { field: "hiddenCorrection" });
+  }
   const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
   checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
 
@@ -506,7 +517,7 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
   await tx`update invoices set status = 'issued', number = ${number}, number_format = ${numbering.format}, number_reset = ${numbering.reset}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
     totals_snapshot = ${p.totalsSnapshot}, amount_due_minor = ${p.amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
     fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
-    issued_at = coalesce(issued_at, now()), version = version + 1, updated_at = now()
+    issued_at = coalesce(issued_at, clock_timestamp()), version = version + 1, updated_at = now()
     where id = ${inv.id}`;
 }
 

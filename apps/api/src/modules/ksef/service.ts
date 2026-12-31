@@ -10,6 +10,7 @@ import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
 export const KSEF_QUEUE = "ksef";
+export const isKsefNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" && e?.constraint === "ksef_accepted_number";
 const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw", "np I": "np I", "np II": "np II" };
 const NO_VAT_AMOUNT = new Set<Fa3VatRate>(["0 KR", "zw", "np I", "np II"]);
 
@@ -77,12 +78,13 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
 
 /** Same lock order as issued edits: correction first, then its original, then submission. */
 export async function lockDeliveryInvoice(tx: Db, invoiceId: string) {
-  const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
+  // Serialize with edits but allow the worker to insert an event (FK KEY SHARE) while we wait for its submission.
+  const [inv] = await tx`select * from invoices where id = ${invoiceId} for no key update`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
   if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
   if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
-  if (inv.corrected_invoice_id) await tx`select id from invoices where id = ${inv.corrected_invoice_id} for update`;
+  if (inv.corrected_invoice_id) await tx`select id from invoices where id = ${inv.corrected_invoice_id} for no key update`;
   return inv;
 }
 
@@ -105,7 +107,7 @@ export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | u
     join ksef_submissions k on k.invoice_id = o.id and k.environment = i.environment and k.state = 'accepted'
     where i.id = ${inv.id}`;
   if (!orig?.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number in this environment", 409);
-  if (orig.wrong_base || orig.competing) throw fail("conflict", "Correction does not start from the last settled KSeF state", 409);
+  if (orig.wrong_base || orig.competing) throw fail("conflict", "Correction does not start from the last settled KSeF state", 409, { field: "correctionBase" });
   return { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
 }
 
@@ -205,7 +207,7 @@ export async function operatorAction(db: Db, invoiceId: string, action: "retry_r
     await tx`update ksef_submissions set state = ${nextState}, operator_note = ${note},
       session_reference = case when ${phase} = 'send' then null else session_reference end,
       invoice_reference = case when ${phase} = 'send' then null else invoice_reference end,
-      last_error = null, updated_at = now() where id = ${k.id}`;
+      status_code = null, status_description = null, last_error = null, updated_at = now() where id = ${k.id}`;
     await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, payload = ${{ submissionId: k.id, phase }}, updated_at = now() where dedupe_key = ${"ksef:" + k.id}`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${k.id}, 'operator', ${action}, ${{ note }})`;
     return { state: nextState };

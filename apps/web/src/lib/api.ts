@@ -10,9 +10,10 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
-export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T = any>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
     method,
+    signal,
     credentials: "same-origin",
     headers: body === undefined ? {} : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -119,6 +120,13 @@ export function dateTime(iso: string): string {
 }
 
 export function errorText(e: unknown): string {
+  if (e instanceof ApiFailure && e.code === "conflict") {
+    switch ((e.details as { field?: string } | undefined)?.field) {
+      case "correctionBase": return "Korekta nie odpowiada ostatniemu stanowi w KSeF. Sprawdź wcześniejsze korekty i ich wysyłki.";
+      case "hiddenCorrection": return "Wśród usuniętych faktur jest korekta przyjęta w KSeF. Przywróć ją przed wystawieniem kolejnej korekty.";
+      case "laterCorrection": return "Najpierw ukryj późniejsze korekty tej faktury.";
+    }
+  }
   if (e instanceof ApiFailure) return MESSAGES[e.code] ?? e.message;
   return "Coś poszło nie tak. Spróbuj ponownie.";
 }

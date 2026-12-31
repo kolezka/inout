@@ -412,7 +412,22 @@ try {
         if ((await db`select id from ksef_submissions`).length) throw new Error("Download or preview created a submission");
       }
     }
+    // A native dialog can close while the response is in transit. Delay only the response after commit.
+    await page.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await original(...args);
+        if (String(args[0]).endsWith('/ksef/manual/confirm')) {
+          window.fetch = original;
+          await new Promise(resolve => window.resumeConfirmation = resolve);
+        }
+        return response;
+      };
+    })()`);
     await page.click("[data-testid=confirm-upo]");
+    await page.waitFor("!!window.resumeConfirmation");
+    await page.eval("document.querySelector('dialog[open]').close()");
+    await page.eval("window.resumeConfirmation()");
     await page.waitFor(`document.querySelector('[data-testid=manual-accepted]')?.textContent.includes('${proof.ksefNumber}')`);
     await page.viewport(1280, 860, false);
     // The detail lives in the URL: refresh keeps it, back returns to the list.

@@ -188,7 +188,9 @@
   function deleteText(): { title: string; body: string; ok: string } {
     if (inv.status === "draft") return { title: "Usunąć szkic?", body: "Tego nie można cofnąć.", ok: "Usuń szkic" };
     const title = `Usunąć fakturę ${inv.number}?`;
-    const undo = "Możesz ją przywrócić z listy Usunięte.";
+    const undo = inv.kind === "correction" && kstate === "queued"
+      ? "Przywrócenie wznowi wysyłkę. Będzie możliwe tylko wtedy, gdy podstawa korekty nadal odpowiada stanowi w KSeF."
+      : "Możesz ją przywrócić z listy Usunięte.";
     if (imported) return { title, body: `Faktura wystawiona poza aplikacją zniknie z listy i należności. Wczytany plik zostaje. ${undo}`, ok: "Usuń fakturę" };
     if (kstate === "accepted")
       return { title, body: `Faktura jest przyjęta w KSeF i tam pozostaje ważna. W aplikacji zostanie tylko ukryta: zniknie z listy, należności i propozycji z banku. Numer zostaje zajęty. ${undo}`, ok: "Ukryj fakturę" };
@@ -287,7 +289,9 @@
   const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
   const overdueDays = $derived(inv && inv.status === "issued" && remaining > 0 && inv.dueDate && inv.dueDate < today ? daysBetween(inv.dueDate, today) : 0);
   const kstate = $derived(ksef?.state ?? inv?.ksef?.state ?? "not_sent");
-  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && ksef?.state === "not_sent");
+  const stoppedSend = $derived((kstate === "rejected" && ksef?.job?.state === "done") ||
+    (kstate === "needs_reconciliation" && ksef?.statusCode === 440 && ksef.job?.state === "held"));
+  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && (ksef?.state === "not_sent" || stoppedSend));
   const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const shortDate = (d: string | null | undefined) => (d ? new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`)) : "");
 
@@ -323,13 +327,17 @@
       return {
         tone: "warn",
         title: "Faktura usunięta",
-        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Wysyłka do KSeF została wstrzymana i wróci do kolejki po przywróceniu." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
+        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Przywrócenie wznowi wysyłkę do KSeF. W przypadku korekty najpierw sprawdzimy jej podstawę." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
       };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
     if (imported) {
       if (remaining > 0) return { tone: overdueDays ? "warn" : "", title: `Czeka na płatność ${money(remaining)}`, body: "Faktura wystawiona poza aplikacją. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach." };
       return { tone: "ok", title: inv.settlement?.status === "paid" ? "Opłacona" : "Gotowe", body: "Nic więcej do zrobienia." };
     }
+    if (stoppedSend) return { tone: "warn", title: kstate === "rejected" ? "KSeF odrzucił wysyłkę z InOut" : "KSeF zgłosił duplikat",
+      body: "Jeśli KSeF przyjął ten sam XML wysłany ręcznie, wczytaj UPO. Nie wysyłaj faktury ponownie." };
+    if (kstate === "queued" && ksef?.job?.state === "held" && inv.kind === "correction") return { tone: "warn", title: "Wysyłka korekty wstrzymana",
+      body: "Sprawdź stan wcześniejszych korekt. Ukrycie tej korekty anuluje kolejkę. Przywrócenie wznowi ją tylko wtedy, gdy kwoty będą zgodne z KSeF." };
     if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
     if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
     if (kstate === "not_sent") {

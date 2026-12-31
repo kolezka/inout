@@ -6,7 +6,7 @@
 
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { ApiFailure, post } from "../../lib/api.ts";
+  import { ApiFailure, api } from "../../lib/api.ts";
 
   let { invoice, formatTime, onCancel, onRefresh }: {
     invoice: { id: string; number: string; environment: string; version: number };
@@ -21,6 +21,7 @@
   let review = $state<HTMLHeadingElement>();
   let closeButton: HTMLButtonElement;
   let busy = $state(false);
+  let saving = $state(false);
   let stale = $state(false);
   let error = $state("");
   let checked = $state<{ body: { version: number; environment: string; upoXml: string }; receipt: Receipt } | null>(null);
@@ -30,6 +31,7 @@
 
   function failure(e: unknown) {
     if (e instanceof ApiFailure) {
+      if (e.status === 409 && (e.details as { field?: string } | undefined)?.field === "ksefNumber") return "Ten numer KSeF jest już przypisany do innej faktury. Sprawdź UPO.";
       if (e.status === 409) stale = true;
       if (e.code === "ksef_original_not_accepted") return ORIGINAL_REQUIRED;
       if (e.code === "ksef_in_flight") return "Wysyłka do KSeF trwa lub wymaga sprawdzenia. Odśwież fakturę i sprawdź status wysyłki.";
@@ -65,7 +67,7 @@
       }
       if (!dialog?.open || input.files?.[0] !== file) return;
       const body = { version: invoice.version, environment: invoice.environment, upoXml };
-      const receipt = await post<Receipt>(`${path}/verify`, body);
+      const receipt = await api<Receipt>("POST", `${path}/verify`, body, AbortSignal.timeout(30_000));
       if (!dialog?.open || input.files?.[0] !== file) return;
       if (!receipt.ksefNumber || receipt.environment !== body.environment || !Number.isFinite(Date.parse(receipt.acceptedAt))) return error = "Nie można potwierdzić danych z UPO. Sprawdź numer KSeF, datę i środowisko.";
       checked = { body, receipt };
@@ -82,12 +84,14 @@
   async function confirm() {
     if (busy || !checked) return;
     const { body, receipt } = checked;
-    busy = true;
+    saving = busy = true;
     try {
-      const result = await post<{ state: string }>(`${path}/confirm`, { ...body, ksefNumber: receipt.ksefNumber });
+      const result = await api<{ state: string }>("POST", `${path}/confirm`, { ...body, ksefNumber: receipt.ksefNumber }, AbortSignal.timeout(30_000));
       if (result.state !== "accepted") throw new Error("Expected KSeF acceptance");
-      if (dialog?.open) onRefresh(receipt);
+      onRefresh(receipt);
     } catch (e) {
+      if (!dialog?.open) return onRefresh();
+      saving = false;
       error = failure(e);
       checked = null;
       busy = false;
@@ -97,7 +101,7 @@
   }
 </script>
 
-<dialog class="modal" bind:this={dialog} aria-labelledby="manual-title" aria-busy={busy} onclose={() => stale ? onRefresh() : onCancel()} oncancel={(e) => { if (busy) e.preventDefault(); }}>
+<dialog class="modal" bind:this={dialog} aria-labelledby="manual-title" aria-busy={busy} onclose={() => { if (!saving) stale ? onRefresh() : onCancel(); }} oncancel={(e) => { if (busy) e.preventDefault(); }}>
   <h2 class="title3" id="manual-title">Potwierdź ręczną wysyłkę do KSeF</h2>
   {#if !checked}
     <p>Wybierz podpisane Urzędowe Poświadczenie Odbioru (UPO) dla jednej faktury, nie XML faktury. InOut nie wyśle nic do KSeF.</p>

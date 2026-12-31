@@ -5,6 +5,8 @@
 // submitted                   -> poll status -> accepted | rejected
 // accepted without UPO        -> fetch UPO with backoff
 // anything inconclusive       -> needs_reconciliation (held for the operator)
+import { ApiError } from "../../../packages/contracts/src/index.ts";
+import { correctionBase, isKsefNumberConflict } from "../../api/src/modules/ksef/service.ts";
 import type { Db } from "../../api/src/db.ts";
 import { recordEvent } from "../../api/src/modules/invoices/events.ts";
 import type { InvoiceStatus, KsefEnvironment } from "../../../integrations/ksef/client.ts";
@@ -50,7 +52,9 @@ async function attempt(db: Db, id: string, kind: string, outcome: string, detail
 async function setState(db: Db, id: string, fields: Record<string, unknown>) {
   const allowed = ["state", "session_reference", "invoice_reference", "ksef_number", "status_code", "status_description", "upo_xml", "upo_sha256", "accepted_at", "last_error"];
   for (const k of Object.keys(fields)) if (!allowed.includes(k)) throw new Error(`bad field ${k}`);
-  await db`update ksef_submissions set ${db(fields)}, updated_at = now() where id = ${id}`;
+  const [row] = await db`update ksef_submissions set ${db(fields)}, updated_at = now()
+    where id = ${id} and delivery_method = 'automatic' returning id`;
+  if (!row) throw new Error("KSeF submission no longer belongs to worker");
 }
 
 /** A terminal KSeF outcome and its invoice event commit together. */
@@ -75,14 +79,22 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
       await attempt(db, sub.id, "status", "mismatch");
       return { next: "held", reason };
     }
-    await setFinalState(db, sub, {
-      state: "accepted",
-      ksef_number: st.ksefNumber,
-      status_code: code,
-      status_description: st.status.description,
-      accepted_at: st.acquisitionDate ? new Date(st.acquisitionDate) : new Date(),
-      invoice_reference: st.referenceNumber ?? sub.invoice_reference,
-    });
+    try {
+      await setFinalState(db, sub, {
+        state: "accepted",
+        ksef_number: st.ksefNumber,
+        status_code: code,
+        status_description: st.status.description,
+        accepted_at: st.acquisitionDate ? new Date(st.acquisitionDate) : new Date(),
+        invoice_reference: st.referenceNumber ?? sub.invoice_reference,
+      });
+    } catch (e) {
+      if (!isKsefNumberConflict(e)) throw e;
+      const reason = "KSeF number already linked to another invoice";
+      await setState(db, sub.id, { state: "needs_reconciliation", last_error: reason });
+      await attempt(db, sub.id, "status", "number_conflict", { ksefNumber: st.ksefNumber });
+      return { next: "held", reason };
+    }
     await attempt(db, sub.id, "status", "accepted", { code, ksefNumber: st.ksefNumber });
     return { next: "retry", delayMs: 0, reason: "fetch upo" };
   }
@@ -104,7 +116,8 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
 }
 
 export async function processSubmission(db: Db, gw: KsefGateway, submissionId: string, attemptNo: number): Promise<StepResult> {
-  const [sub] = await db`select * from ksef_submissions where id = ${submissionId}`;
+  const [sub] = await db`select s.*, i.kind as invoice_kind from ksef_submissions s
+    join invoices i on i.id = s.invoice_id where s.id = ${submissionId}`;
   if (!sub) return { next: "held", reason: "submission missing" };
 
   if (sub.delivery_method === "manual") return { next: "done" };
@@ -115,6 +128,15 @@ export async function processSubmission(db: Db, gw: KsefGateway, submissionId: s
       // Cancelled by deleting the invoice before the worker claimed it; a restore queues the job again.
       if (sub.cancelled_at) return { next: "done" };
       if (sub.session_reference && !sub.invoice_reference) return reconcile(db, gw, sub, attemptNo);
+      if (sub.invoice_kind === "correction") {
+        // Pre-027 queues can contain a delta calculated from a correction KSeF never received.
+        try {
+          await correctionBase(db, { id: sub.invoice_id, kind: sub.invoice_kind });
+        } catch (e) {
+          if (!(e instanceof ApiError) || e.status !== 409) throw e;
+          return { next: "held", reason: "Unsettled correction base; cancel the queue and resolve previous corrections first" };
+        }
+      }
       let session: GatewaySession;
       try {
         session = await gw.openSession();

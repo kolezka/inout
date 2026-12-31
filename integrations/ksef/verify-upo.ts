@@ -80,7 +80,8 @@ function authenticate(xml: string, environment: KsefEnvironment, signerSha256: s
   const doc = only(upo, UPO, "Dokument");
   requireValid(doc.parentNode === upo);
   const sellerNip = value(doc, "NipSprzedawcy");
-  const ksefNumber = value(doc, "NumerKSeFDokumentu");
+  // UPO v4-3 permits one optional separator; FA(3) and the API use a single 12-digit hex group.
+  const ksefNumber = value(doc, "NumerKSeFDokumentu").replace(/^(.{26})-([A-F0-9]{6}-[A-F0-9]{2})$/, "$1$2");
   requireValid(ksefNumber.startsWith(sellerNip + "-") && /^\d{10}-\d{8}-[A-F0-9]{12}-[A-F0-9]{2}$/.test(ksefNumber));
   const submittedAt = instant(value(doc, "DataPrzeslaniaDokumentu"));
   const acceptedAt = instant(value(doc, "DataNadaniaNumeruKSeF"));
