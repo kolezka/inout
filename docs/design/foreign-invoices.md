@@ -85,8 +85,8 @@ Buyer snapshot gains `kind`, `taxId`, `countryCode`, `language`. Old snapshots w
   and `zw` on a foreign service is the wrong qualification. All out of scope.
 - Exchange rate, informational: at issue the app fetches the NBP table A mid rate for USD from the last business day
   before the sale date (or issue date when earlier) and freezes it on the invoice (`fx_rate`, `fx_table_no`,
-  `fx_date`). It is printed on the document only ("Exchange rate NBP 1 USD = 3.9876 PLN, table 231/A/NBP/2026"). It is
-  not sent in FA(3): `KursWalutyZ` is the rate used to compute tax on advance invoices, and `np` lines carry no tax. If NBP is unreachable, issuing fails with a clear error
+  `fx_date`). It is printed on the document and included in each FA(3) `FaWiersz/KursWaluty` for compatibility
+  with the Taxpayer Application. `KursWalutyZ` is for advances and is not used. If NBP is unreachable, issuing fails with a clear error
   and a retry; the owner can also type the rate by hand.
 - Payments: linking a PLN ledger income to a USD invoice asks for two numbers, the PLN amount taken from the
   transaction and the USD amount it settles. `invoice_payments` gains `settled_minor` (in invoice currency).

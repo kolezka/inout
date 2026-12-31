@@ -156,12 +156,32 @@ describe("invoicing a US company in USD, in English", () => {
     expect((await validateFa3(xml)).valid).toBe(true);
   });
 
+  test("USD XML download preserves the issued date and the frozen rate on each line", async () => {
+    const buyer = await c.post(`${API}/buyers`, { name: "Sample LLC", countryCode: "US", taxId: "", addressLine1: "1 Main St" });
+    const item = { name: "Consulting", unit: "h", quantity: "1", unitNetPrice: "50.00", vatRate: "np I" };
+    const inv = await issue(draft(buyer.body.id, { saleDate: "2026-12-01", lines: [item, { ...item, name: "Support" }] }), {
+      fx: { rate: "3.912345", tableNo: "TEST/A", date: "2026-11-30" },
+    });
+    const url = `${API}/invoices/${inv.id}/ksef`;
+    const res = await c.get(`${url}/xml`);
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("<BrakID>1</BrakID>");
+    expect(res.body).toContain("<P_1>2026-12-01</P_1>");
+    expect(res.body).toContain("<P_13_8>100.00</P_13_8><P_15>100.00</P_15>");
+    expect(res.body.split("<P_12>np I</P_12><KursWaluty>3.912345</KursWaluty></FaWiersz>").length - 1).toBe(2);
+    expect(res.body).not.toContain("KursWalutyZ");
+    expect((await c.post(url)).status).toBe(202);
+    const [saved] = await ctx.db`select xml from ksef_submissions where invoice_id = ${inv.id}`;
+    expect(saved.xml).toBe(res.body);
+  });
+
   test("EU buyer with np II goes to FA(3) as KodUE + NrVatUE", async () => {
     const inv = await issue(draft(euBuyer, { currency: "PLN", language: "pl", lines: [{ name: "Usługa IT", unit: "h", quantity: "1", unitNetPrice: "100.00", vatRate: "np II" }] }));
     const [row] = await ctx.db`select * from invoices where id = ${inv.id}`;
     const xml = buildFa3Xml(fa3InputFromInvoice(row));
     expect(xml).toContain("<KodUE>DE</KodUE><NrVatUE>123456789</NrVatUE>");
     expect(xml).toContain("<P_13_9>100.00</P_13_9>");
+    expect(xml).not.toContain("KursWaluty");
     expect((await validateFa3(xml)).valid).toBe(true);
     const html = (await c.get(`${API}/invoices/${inv.id}/document`)).body;
     expect(html).toContain("NIP UE: DE123456789");
@@ -223,6 +243,8 @@ describe("invoicing a US company in USD, in English", () => {
     const xml = buildFa3Xml(fa3InputFromInvoice(row, { number: orig.number, issueDate: "2026-12-01" }));
     expect((await validateFa3(xml)).valid).toBe(true);
     expect(xml).toContain("<KodWaluty>USD</KodWaluty>");
+    expect(xml).toContain("<KursWaluty>3.9876</KursWaluty><StanPrzed>1</StanPrzed>");
+    expect(xml).toContain("<KursWaluty>3.9876</KursWaluty></FaWiersz>");
   });
 
   test("without NBP the owner can type the rate", async () => {

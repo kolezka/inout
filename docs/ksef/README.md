@@ -119,6 +119,13 @@ submission exists, otherwise it uses the same invoice snapshots and builder as d
 drafts, imports, deleted invoices and VAT-exempt sellers. To export a new correction InOut must know
 the original's KSeF number and the last accepted amounts must match the correction's starting point.
 InOut does not receive this information from manual uploads.
+
+The Taxpayer Application checks more than the XSD. Its invoice form checks `P_1` against today's date
+in Poland. InOut always keeps the original issue date, even for later downloads. For USD invoices the
+form expects a rate per line, so new XML includes the invoice's stored rate in `FaWiersz/KursWaluty`.
+Previously saved submissions are not rewritten. See the [MF application manual, pp. 38 and 109](https://ksef.podatki.gov.pl/media/qocjn3ai/podrecznik-uzytkownika-aplikacji-podatnika-ksef-20_06082026.pdf#page=38)
+and [MF handbook II, pp. 18 and 45](https://ksef.podatki.gov.pl/media/rronoxyt/podrecznik-ksef-20-cz-ii-wystawianie-i-otrzymywanie-faktur-w-ksef-06082026.pdf#page=45).
+
 The runtime image includes `xmllint` for offline validation before download. Install `libxml2-utils` on
 Debian for local development. Without `xmllint` the download returns 503, not a structurally checked file.
 

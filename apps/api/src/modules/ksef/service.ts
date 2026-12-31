@@ -5,6 +5,7 @@ import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { FA3_XSD, findXmllint, validateWithXsd } from "../../../../../integrations/ksef/validate.ts";
 import { isoDate } from "../invoices/service.ts";
+import { normaliseRate } from "../invoices/nbp.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
@@ -50,6 +51,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     issuePlace: inv.place_of_issue || undefined,
     saleDate: saleDate !== issueDate ? saleDate : undefined,
     currency: inv.currency as Fa3Currency,
+    exchangeRate: inv.fx_rate == null ? undefined : normaliseRate(String(inv.fx_rate)),
     reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
     splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
