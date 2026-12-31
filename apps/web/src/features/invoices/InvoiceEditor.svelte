@@ -287,7 +287,7 @@
             </select>
           </div>
           {#if period.incomeMethod && period.incomeMethod !== "accrual"}
-            <div class="row footnote sec" role="status" data-testid="income-review">PIT wymaga weryfikacji. Nie wyliczymy przychodu w PLN ani ryczałtu.</div>
+            <div class="row footnote sec" role="status" data-testid="income-review">Rozlicz PIT osobno. Nie wyliczymy przychodu w PLN ani ryczałtu. Po rozpoczęciu wysyłki do KSeF nie zmienisz tu metody.</div>
           {/if}
           <div class="row">
             <label for="vat-method">Kurs dokumentu</label>

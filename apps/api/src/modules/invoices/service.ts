@@ -28,7 +28,7 @@ import { isInvoiceCurrency, type InvoiceCurrency } from "../../../../../packages
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.ts";
 import { normaliseRate, type FxLookup } from "./nbp.ts";
-import { checkPeriod, fxReferenceDate, incomeView, parsePeriod, periodRate, prepareIncomeFx, saveIncomeFx, type ServicePeriod } from "./periodic-fx.ts";
+import { checkPeriod, fxReferenceDate, incomeView, parsePeriod, periodRate, preparePeriodFx, saveIncomeFx, tableDay, type ServicePeriod } from "./periodic-fx.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
 import { resumeCancelled, submissionXml } from "../ksef/service.ts";
@@ -274,6 +274,7 @@ async function draftChange(tx: Db, inv: any, d: DraftInput) {
 }
 
 async function writeDraftChange(tx: Db, id: string, kind: string, d: DraftInput, ch: Awaited<ReturnType<typeof draftChange>>) {
+  if (ch.period) await tx`select set_config('inout.periodic_invoice', ${id}, true)`;
   await tx`update invoices set buyer_id = ${d.buyerId}, currency = ${ch.currency}, language = ${ch.language}, split_payment = ${ch.splitPayment}, sale_kind = ${ch.saleKind}, issue_date = ${d.issueDate}, sale_date = ${d.saleDate}, due_date = ${d.dueDate},
     place_of_issue = ${d.placeOfIssue}, payment_method = ${d.paymentMethod}, notes = ${d.notes},
     correction_reason = ${kind === "correction" ? (d.correctionReason ?? null) : null}, template_id = ${ch.templateId},
@@ -405,6 +406,7 @@ export async function buildPreview(db: Db, id: string) {
     number: null,
     issueDate: isoDate(inv.issue_date),
     saleDate: isoDate(inv.sale_date),
+    serviceFrom: inv.service_from ? isoDate(inv.service_from) : undefined,
     dueDate: isoDate(inv.due_date),
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
@@ -452,8 +454,9 @@ export async function fillIncomeFx(db: Db, id: string, version: number, opts: Pi
     refuseDeleted(inv);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
     if (inv.status !== "issued" || inv.income_method !== "accrual") throw fail("conflict", "No periodic income date to resolve", 409);
-    const [known] = await tx`select 1 from invoice_income_fx where invoice_id = ${id}`;
-    if (!known) await saveIncomeFx(tx, id, isoDate(inv.sale_date), opts.fx);
+    const date = isoDate(inv.sale_date);
+    const [known] = await tx`select 1 from invoice_income_fx where invoice_id = ${id} and income_date = ${date}`;
+    if (!known) await saveIncomeFx(tx, id, date, await periodRate(date, opts.fx));
   });
 }
 
@@ -470,24 +473,16 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
 
   // A correction repeats the rate of the original; a new invoice gets the NBP rate before its dates.
   let fx: FxInfo | null = null;
+  const period = servicePeriodOf(inv);
   if (inv.currency !== "PLN") {
     if (isKor) {
       const [o] = await tx`select fx_rate::text as rate, fx_table_no, fx_date from invoices where id = ${inv.corrected_invoice_id}`;
       fx = o?.rate ? { rate: normaliseRate(o.rate), tableNo: o.fx_table_no, date: isoDate(o.fx_date) } : null;
-    } else if (inv.vat_fx_method === "income") {
-      // This method requires one verified table. A typed document override is not an income lookup.
-      if (opts.manualFx) throw fail("validation_failed", "A common rate requires the NBP lookup", 400, { field: "fx" });
-      const [saved] = await tx`select rate::text, table_no, table_date from invoice_income_fx where invoice_id = ${inv.id} and income_date = ${isoDate(inv.sale_date)}`;
-      fx = saved ? { rate: normaliseRate(saved.rate), tableNo: saved.table_no, date: isoDate(saved.table_date) } : await periodRate(isoDate(inv.sale_date), opts.fx);
-    } else if (inv.service_from) {
-      fx = await periodRate(fxReferenceDate(isoDate(inv.sale_date), issueDate), opts.fx, opts.manualFx);
+    } else if (period) {
+      fx = await preparePeriodFx(tx, inv.id, period, issueDate, opts.fx, opts.manualFx);
     } else if (opts.manualFx) fx = opts.manualFx;
     else if (opts.fx) fx = await opts.fx(inv.currency, fxReferenceDate(isoDate(inv.sale_date), issueDate));
     else throw fail("fx_unavailable", "No exchange-rate source configured; enter the NBP rate by hand", 503);
-  }
-
-  if (inv.service_from || (inv.status === "issued" && inv.currency === "USD" && !isKor)) {
-    await prepareIncomeFx(tx, inv.id, servicePeriodOf(inv), opts.manualFx ? null : fx, opts.fx);
   }
 
   let totalsSnapshot: any = totals;
@@ -512,6 +507,7 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     number,
     issueDate: p.issueDate,
     saleDate: isoDate(inv.sale_date),
+    serviceFrom: inv.service_from ? isoDate(inv.service_from) : undefined,
     dueDate: isoDate(inv.due_date),
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
@@ -548,6 +544,7 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
     if (!seller) throw fail("validation_failed", "Set up the seller profile before issuing", 400);
     if (inv.environment === "prod" && !seller.confirmed_at)
       throw fail("forbidden", "The seller profile must be confirmed by the owner before production issuance", 403);
+    if (inv.service_from) await tx`select set_config('inout.periodic_invoice', ${id}, true)`;
     const prep = await prepareDocument(tx, inv, seller, opts);
 
     // Series and counter are read under the environment lock, so a numbering change or another
@@ -637,11 +634,14 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     const ch = await draftChange(tx, inv, d);
     // Same currency and rate date: keep the frozen NBP rate instead of looking it up again.
     const oldFx = inv.fx_rate ? { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no as string, date: isoDate(inv.fx_date) } : undefined;
+    const before = fxReferenceDate(d.saleDate, d.issueDate);
     const keepFx = oldFx && ch.period?.vatMethod !== "income" && ch.currency === inv.currency
-      && fxReferenceDate(d.saleDate, d.issueDate) === fxReferenceDate(isoDate(inv.sale_date), oldDate, inv.vat_fx_method) ? oldFx : undefined;
+      && before === fxReferenceDate(isoDate(inv.sale_date), oldDate, inv.vat_fx_method)
+      && (!ch.period || oldFx.date === tableDay(before)) ? oldFx : undefined;
 
     await tx`select set_config('inout.invoice_reedit', ${id}, true)`;
     await writeDraftChange(tx, id, inv.kind, d, ch);
+    if (inv.service_from && !ch.period) await tx`delete from invoice_income_fx where invoice_id = ${id}`;
     const [fresh] = await tx`select * from invoices where id = ${id}`;
     const snap = inv.seller_snapshot as PartySnapshot;
     const prep = await prepareDocument(tx, fresh, { vat_status: snap.vatStatus ?? "vat", exemption_basis: snap.exemptionBasis ?? "" }, { fx: opts.fx, manualFx: keepFx });
@@ -770,7 +770,8 @@ export async function invoiceDetail(db: Db, id: string) {
     left join invoice_income_fx f on f.invoice_id = i.id and f.income_date = i.sale_date
     where i.id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
-  const lines = await loadLines(db, id);
+  // An issued edit can commit between queries. Use the same snapshot for rates, revenue and per-line tax.
+  const lines: ComputedLine[] = inv.service_from && inv.status === "issued" ? inv.totals_snapshot.lines : await loadLines(db, id);
   const liveTotals = totalsFromLines(lines);
   const payments = await db`
     select p.id, p.amount_minor, p.settled_minor, p.transaction_id, t.occurred_at, t.amount_minor as transaction_amount_minor

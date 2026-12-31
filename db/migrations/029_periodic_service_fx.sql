@@ -22,3 +22,15 @@ create table invoice_income_fx (
   table_date date not null check (table_date < income_date),
   recorded_at timestamptz not null default now()
 );
+
+-- A rolled-back writer ignores both methods. Refuse its draft/issued edits and issue, not delete/restore.
+create function guard_periodic_writer() returns trigger language plpgsql as $$
+begin
+  if current_setting('inout.periodic_invoice', true) is distinct from old.id::text then
+    raise exception 'Invoice % requires a period-aware writer', old.id;
+  end if;
+  return new;
+end $$;
+create trigger guard_periodic_writer before update of issue_date, sale_date, status, fx_rate on invoices
+  for each row when (old.service_from is not null and new.service_from is not null)
+  execute function guard_periodic_writer();

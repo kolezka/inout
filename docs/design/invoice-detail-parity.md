@@ -55,6 +55,8 @@ Official texts checked 2026-12-31:
   or before issue if earlier. `income` reflects an existing election to use applicable income rules (minimum 12 months,
   also a minimum general-method period after withdrawal), not an election on this invoice. This option requires known
   accrual timing and a verified common table before issue. InOut does not file or track election history.
+  Art. 106i(7-8), p. 129: the exception to the 60-day rule requires the period on the invoice. Templates show
+  both bounds in the date of supply. FA(3) uses `OkresFa` (`P_6_Od`, `P_6_Do`) instead of `P_6` for these services.
 - [NBP API](https://api.nbp.pl/) defines `EffectiveDate` as publication date and `Mid` as the average rate.
   The newest table in a range may be stale. Require the exact preceding business day, excluding weekends and
   [statutory holidays](https://api.sejm.gov.pl/eli/acts/DU/1951/28/text/U/D19510028Lj.pdf) including Christmas Eve
@@ -65,7 +67,10 @@ income on March 31 uses March 28. At synthetic rates 4.1000 and 3.9000, USD 1,00
 PLN 3,900 revenue and PLN 468 estimated at 12%. The server converts each line before estimating its tax.
 
 - `fx` and `pln` stay document-only for detail, HTML/PDF and FA(3) `KursWaluty`. A correction retains the
-  original document rate and has no separate income estimate. A duplicate starts without the old period.
+  original document rate and has no separate income estimate. Original estimates are before corrections;
+  the UI flags them for separate accounting. A duplicate starts without the old period.
+- The agreement and method choices freeze with the document. Resolve unknown methods before KSeF delivery
+  or handle them outside InOut. A missing table for an already known accrual date is different: it can be filled later.
 - Missing separate income table: issue with `income.status=pending`, no PLN income or estimate. `GET` never fills it.
   `POST /invoicing/invoices/{id}/income-fx` with `{version}` locks the invoice and saves the published table once,
   separately in `invoice_income_fx`, also after KSeF acceptance. It cannot change the frozen invoice, XML or queue.
@@ -73,6 +78,10 @@ PLN 3,900 revenue and PLN 468 estimated at 12%. The server converts each line be
 - No migration backfill. Without an explicit period `income` is null, including historical invoices; the existing
   document-rate estimate is labelled unconfirmed for PIT. MCP uses the same detail. Cash reports count actual PLN
   ledger entries; open receivables and settlement stay in the invoice currency. Neither uses the income rate.
+- If rolling the application back, keep migration 029. Do not rely on an older UI for income calculations.
+  The database refuses old writers editing or issuing a periodic document. Resume with a period-aware version.
+  PostgreSQL 18 [UPDATE OF](https://www.postgresql.org/docs/18/sql-createtrigger.html) tests targeted columns,
+  and [set_config(..., true)](https://www.postgresql.org/docs/18/functions-admin.html) is transaction-local.
 
 ## Phase 2: layout and actions
 

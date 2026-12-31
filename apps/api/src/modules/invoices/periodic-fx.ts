@@ -85,26 +85,45 @@ export async function periodRate(before: string, lookup?: FxLookup, manual?: FxI
   return fx;
 }
 
-/** Only called with the invoice locked. Reads and re-issuing an issued invoice never fetch or fill a rate. */
-export async function saveIncomeFx(tx: Db, id: string, date: string, lookup?: FxLookup, sameTable?: FxInfo) {
-  const fx = sameTable ?? await periodRate(date, lookup);
+/** Only called with the invoice locked. Replace a mismatched date, never overwrite a matching table. */
+export async function saveIncomeFx(tx: Db, id: string, date: string, fx: FxInfo) {
   await tx`insert into invoice_income_fx (invoice_id, income_date, rate, table_no, table_date)
-    values (${id}, ${date}, ${fx.rate}, ${fx.tableNo}, ${fx.date})`;
+    values (${id}, ${date}, ${fx.rate}, ${fx.tableNo}, ${fx.date})
+    on conflict (invoice_id) do update set income_date = excluded.income_date, rate = excluded.rate,
+      table_no = excluded.table_no, table_date = excluded.table_date, recorded_at = now()
+    where invoice_income_fx.income_date <> excluded.income_date`;
 }
 
-/** An unrelated edit must not lose a known table, even when NBP is offline. */
-export async function prepareIncomeFx(tx: Db, id: string, period: ServicePeriod | null, documentFx: FxInfo | null, lookup?: FxLookup) {
-  const date = period?.incomeMethod === "accrual" ? period.to : null;
-  const [stored] = await tx`select income_date::text as day from invoice_income_fx where invoice_id = ${id}`;
-  if (stored && stored.day === date) return;
-  if (stored) await tx`delete from invoice_income_fx where invoice_id = ${id}`;
-  if (!date) return;
+/** A missing separate table may delay accounting, never the document. Do not mask other failures. */
+async function optionalRate(date: string, lookup?: FxLookup) {
   try {
-    await saveIncomeFx(tx, id, date, lookup, documentFx?.date === tableDay(date) ? documentFx : undefined);
+    return await periodRate(date, lookup);
   } catch (e) {
-    // Missing income FX is pending, not a reason to block a complete document. Never hide storage errors.
-    if (!(e instanceof ApiError && e.code === "fx_unavailable")) throw e;
+    if (e instanceof ApiError && e.code === "fx_unavailable") return null;
+    throw e;
   }
+}
+
+/** An unrelated edit keeps the saved table, even when NBP is offline. */
+export async function preparePeriodFx(tx: Db, id: string, period: ServicePeriod, issue: string, lookup?: FxLookup, manual?: FxInfo) {
+  const common = period.vatMethod === "income";
+  if (common && manual) throw fail("validation_failed", "A common rate requires the NBP lookup", 400, { field: "fx" });
+  const date = period.incomeMethod === "accrual" ? period.to : null;
+  const [stored] = await tx`select income_date::text as day, rate::text, table_no, table_date::text from invoice_income_fx where invoice_id = ${id}`;
+  const keep = stored && stored.day === date;
+  if (stored && !keep) await tx`delete from invoice_income_fx where invoice_id = ${id}`;
+  if (common && keep) return { rate: normaliseRate(stored.rate), tableNo: stored.table_no, date: stored.table_date };
+
+  const before = fxReferenceDate(period.to, issue, period.vatMethod);
+  // Only a verified table can serve both roles. Run independent NBP lookups within one timeout window.
+  const reuse = date && !manual && tableDay(before) === tableDay(date);
+  const [document, separate] = await Promise.all([
+    periodRate(before, lookup, manual),
+    date && !keep && !reuse ? optionalRate(date, lookup) : null,
+  ]);
+  const income = reuse ? document : separate;
+  if (date && !keep && income) await saveIncomeFx(tx, id, date, income);
+  return document;
 }
 
 export function incomeView(period: ServicePeriod | null, status: string, net: number, stored: FxInfo | null) {

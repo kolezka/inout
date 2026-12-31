@@ -1,3 +1,4 @@
+import { invoiceDetail, issueInvoice } from "../../apps/api/src/modules/invoices/service.ts";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { loggedIn, setup, Client, type TestCtx } from "../helpers.ts";
 import { fail } from "../../packages/contracts/src/index.ts";
@@ -160,6 +161,100 @@ describe("USD service periods", () => {
     expect(r.body.fx).toEqual(incomeFx);
     expect(r.body.income.fx).toEqual(incomeFx);
     expect(calls).toEqual([]);
+  });
+
+  test("adding an agreement to a legacy invoice replaces a stale table instead of treating it as manual input", async () => {
+    const d = await draft({ servicePeriod: undefined });
+    const path = `${invoices}/${d.id}`;
+    const stale = { ...documentFx, date: "2025-03-12", rate: "4.0500" };
+    const inv = (await c.post(`${path}/issue`, { fx: stale })).body.invoice;
+    expect(inv.fx).toEqual(stale);
+    const edited = await c.put(`${path}/issued`, body({ version: inv.version }));
+    expect(edited.status).toBe(200);
+    expect(edited.body.fx).toEqual(documentFx);
+    expect(edited.body.income.fx).toEqual(incomeFx);
+  });
+
+  test("a period is visible in the preview, frozen document and FA(3), even more than 60 days before its end", async () => {
+    for (const language of ["pl", "en"]) {
+      const d = await draft({ language, servicePeriod: { ...period, to: "2025-05-31" }, saleDate: "2025-05-31" });
+      const path = `${invoices}/${d.id}`;
+      expect((await c.get(`${path}/preview`)).body).toContain("2025-03-01");
+      expect((await c.post(`${path}/issue`)).status).toBe(200);
+      const [row] = await ctx.db`select * from invoices where id = ${d.id}`;
+      expect(row.document_html).toContain("2025-03-01");
+      expect(row.document_html).toContain("2025-05-31");
+      const { xml } = await submissionXml(ctx.db, row);
+      expect(xml).toContain("<OkresFa><P_6_Od>2025-03-01</P_6_Od><P_6_Do>2025-05-31</P_6_Do></OkresFa>");
+      expect(xml).not.toContain("<P_6>");
+      expect((await validateFa3(xml)).valid).toBe(true);
+    }
+  });
+
+  test("a read spanning a committed edit uses the lines frozen with its income and totals", async () => {
+    const inv = await issue();
+    let edited = false;
+    const interleave = async (sql: TemplateStringsArray, ...values: any[]) => {
+      const rows = await ctx.db(sql, ...values);
+      if (!edited) {
+        edited = true;
+        const changed = await c.put(`${invoices}/${inv.id}/issued`, body({ version: inv.version, lines: [{ ...body().lines[0], quantity: "2" }] }));
+        expect(changed.body.lumpSumTaxMinor).toBe(93600);
+      }
+      return rows;
+    };
+    const detail = await invoiceDetail(interleave as unknown as typeof ctx.db, inv.id);
+    expect(edited).toBe(true);
+    expect(detail.income?.netPlnMinor).toBe(390000);
+    expect(detail.lumpSumTaxMinor).toBe(46800);
+    expect(detail.lines[0]?.quantity).toBe("1");
+  });
+
+  test("a rolled-back writer cannot issue or change a periodic document; a current writer can resume", async () => {
+    const d = await draft({ servicePeriod: { ...period, vatMethod: "income" } });
+    // Older writers set status and the document rate, without checking the income election.
+    const staleIssue = ctx.db`update invoices set status = 'issued', number = 'SYNTHETIC', number_format = 'FV/{NR}', number_reset = 'yearly',
+      seller_snapshot = '{}'::jsonb, buyer_snapshot = '{}'::jsonb, totals_snapshot = '{}'::jsonb, amount_due_minor = 100000,
+      document_html = '<p>Old writer</p>', document_sha256 = 'fixture', issued_at = now(),
+      fx_rate = 4.1, fx_table_no = '050/A/NBP/2025', fx_date = '2025-03-13' where id = ${d.id}`;
+    expect(await staleIssue.then(() => "issued", e => e.message)).toContain("period-aware");
+    const path = `${invoices}/${d.id}`;
+    const inv = (await c.post(`${path}/issue`)).body.invoice;
+    expect(inv.fx).toEqual(incomeFx);
+    const staleEdit = ctx.db.begin(async tx => {
+      await tx`select set_config('inout.invoice_reedit', ${inv.id}, true)`;
+      await tx`update invoices set sale_date = '2025-03-30' where id = ${inv.id}`;
+    });
+    expect(await staleEdit.then(() => "edited", e => e.message)).toContain("period-aware");
+    expect((await c.get(path)).body.income).toEqual(inv.income);
+    expect((await c.put(`${path}/issued`, body({ version: inv.version }))).body.fx).toEqual(documentFx);
+  });
+
+  test("a stale income row for another date does not turn a retry into a false success", async () => {
+    const inv = await issue();
+    await ctx.db`update invoice_income_fx set income_date = '2025-03-30' where invoice_id = ${inv.id}`;
+    const path = `${invoices}/${inv.id}`;
+    expect((await c.get(path)).body.income.status).toBe("pending");
+    const retried = await c.post(`${path}/income-fx`, { version: inv.version });
+    expect(retried.status).toBe(200);
+    expect(retried.body.income).toEqual(inv.income);
+  });
+
+  test("independent document and income lookups do not stack two request timeouts", async () => {
+    const d = await draft();
+    let started = false;
+    let overlapped = false;
+    await issueInvoice(ctx.db, d.id, { scope: ctx.config, source: "web", fx: async (_, date) => {
+      if (date === period.to) {
+        started = true;
+        throw fail("fx_unavailable", "Timed out", 503);
+      }
+      await Promise.resolve();
+      overlapped = started;
+      return documentFx;
+    } });
+    expect(overlapped).toBe(true);
+    expect((await c.get(`${invoices}/${d.id}`)).body.income.status).toBe("pending");
   });
 
   test("a future table cannot be replaced with today's latest available quote", async () => {

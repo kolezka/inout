@@ -43,7 +43,7 @@ const servicePeriod = {
     from: ref("Date"), to: ref("Date"),
     incomeMethod: { type: "string", enum: ["accrual", "cash", "unknown"] }, vatMethod,
   })),
-  description: "Agreed periodic USD service on an original invoice without advances. Inclusive, at most one year; to equals saleDate. Omit to keep on edit, null to clear. Not inferred from text.",
+  description: "Agreed periodic USD service on an original invoice without advances. Inclusive, at most one year; to equals saleDate. Omit to keep on edit, null to clear. Not inferred from text. Frozen with the document; FA(3) uses OkresFa.",
 };
 
 const draftFields: Record<string, Schema> = {
@@ -265,7 +265,7 @@ export const invoices: ModuleSpec = {
           status: { type: "string", enum: ["draft", "pending", "ready", "review"] },
           date: nullable(ref("Date")), fx: nullable(ref("InvoiceFx")), netPlnMinor: nullable(ref("AmountMinor")),
         })),
-        description: "Only an explicit period has income data. date is the recognition date, fx.date the actual table day. Only ready has a rate and PLN revenue. Retry pending; review cash or unknown methods separately.",
+        description: "Only an explicit period has income data. date is the recognition date, fx.date the actual table day. Only ready has a rate and PLN revenue. Retry pending; review cash or unknown methods separately. Amounts exclude corrections.",
       },
       fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
       pln: {

@@ -1108,6 +1108,8 @@ try {
     await page.fill("[data-testid=invoice-due-date]", "2025-04-15");
     await page.fill("[data-testid=income-method]", "cash");
     await page.waitFor("!!document.querySelector('[data-testid=income-review]')");
+    const methodWarning = (await page.text("[data-testid=income-review]")).includes("KSeF");
+    await inspect("income-review", "period-review");
     await page.fill("[data-testid=income-method]", "accrual");
     await page.fill("[data-testid=vat-method]", "nbp");
     await page.fill("[data-testid=line-name]", "Monthly consulting");
@@ -1128,6 +1130,26 @@ try {
     await page.waitFor("document.querySelector('[data-testid=invoice-pit-pln]')?.textContent.replace(/\\s/g,'') === '3900,00zł' && !document.querySelector('[data-testid=income-fx-retry]')");
     await page.waitFor("document.querySelector('[data-testid=invoice-fx]')?.textContent.includes('050/A/NBP/2025') && document.querySelector('[data-testid=income-fx]')?.textContent.includes('061/A/NBP/2025')");
     await inspect("fx-card", "period-ready");
+
+    const original = await page.eval<string>("location.hash");
+    await page.eval(`location.hash = '${original}/correct', true`);
+    await page.waitFor("document.querySelector('[data-testid=line-name]')?.value === 'Monthly consulting'");
+    await page.fill('input[placeholder="np. rabat"]', "Test");
+    await page.fill("[data-testid=line-price]", "800.00");
+    await page.click("[data-testid=save-invoice]");
+    await page.waitFor("!!document.querySelector('[data-testid=issue], [role=alert].error')");
+    const saveError = await page.eval<string>("document.querySelector('[role=alert].error')?.textContent ?? ''");
+    if (saveError) throw new Error(saveError);
+    await page.click("[data-testid=issue]");
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-fx]')");
+    const correctionWarning = await page.eval<boolean>("!!document.querySelector('[data-testid=correction-income-review]')");
+    await inspect("fx-card", "period-correction");
+    await page.eval(`location.hash = '${original}', true`);
+    await page.waitFor("!!document.querySelector('[data-testid=invoice-pit-pln]')");
+    const originalWarning = await page.eval<boolean>("!!document.querySelector('[data-testid=original-income-review]')");
+    await inspect("fx-card", "period-corrected");
+    if (!methodWarning || !correctionWarning || !originalWarning)
+      throw new Error(`Missing PIT limits: method=${methodWarning}, correction=${correctionWarning}, original=${originalWarning}`);
   });
 
   await step("no uncaught browser errors", async () => {

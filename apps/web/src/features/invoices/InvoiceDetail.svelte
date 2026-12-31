@@ -25,6 +25,7 @@
   const period = $derived(inv?.servicePeriod);
   const income = $derived(inv?.income);
   const legacyUsd = $derived(cur === "USD" && !period && !imported && inv?.kind === "vat");
+  const correctedPeriod = $derived(period && inv.corrections?.some((c: any) => c.status === "issued"));
   const incomeReady = $derived(period?.incomeMethod === "accrual" && income?.status === "ready" && income.fx && income.netPlnMinor != null);
   const incomePending = $derived(period?.incomeMethod === "accrual" && income?.status === "pending" && inv.status === "issued");
   const incomeReview = $derived(period && (period.incomeMethod !== "accrual" || income?.status === "review"));
@@ -550,6 +551,7 @@
               {#if inv.settlement}<div><dt>Pozostało do zapłaty</dt><dd class="num" data-testid="summary-remaining"><b>{money(remaining)}</b></dd></div>{/if}
               {#if inv.lumpSumTaxMinor != null && (!period || incomeReady)}
                 <div><dt>Ryczałt (szacunek)</dt><dd data-testid="summary-lump-sum"><span class="num">{pln(inv.lumpSumTaxMinor)}</span>
+                  {#if correctedPeriod}<div class="footnote sec">Szacunek przed korektami.</div>{/if}
                   {#if legacyUsd}<div class="footnote sec">Według dotychczasowych zasad, po kursie dokumentu. Przychód do PIT niepotwierdzony.</div>{/if}
                 </dd></div>
               {/if}
@@ -576,6 +578,9 @@
                   {:else if income?.status === "draft"}
                     <div><dt>Przychód do PIT</dt><dd data-testid="income-draft">Kurs sprawdzimy przy wystawieniu faktury.</dd></div>
                   {/if}
+                  {#if correctedPeriod}<div><dt>Korekty</dt><dd data-testid="original-income-review">Przychód i ryczałt dotyczą faktury pierwotnej. Rozlicz korekty osobno.</dd></div>{/if}
+                {:else if inv.kind === "correction" && cur === "USD"}
+                  <div><dt>Przychód do PIT</dt><dd data-testid="correction-income-review">Rozlicz korektę osobno. Kwota według kursu dokumentu nie określa zmiany przychodu.</dd></div>
                 {:else if legacyUsd}
                   <div><dt>Przychód do PIT</dt><dd data-testid="income-unconfirmed">Niepotwierdzony. Na fakturze nie określono okresu rozliczeniowego.</dd></div>
                 {/if}

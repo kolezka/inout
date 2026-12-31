@@ -37,6 +37,7 @@ export interface DocumentInput {
   number: string | null; // null for draft preview
   issueDate: string;
   saleDate: string;
+  serviceFrom?: string;
   dueDate: string;
   placeOfIssue: string;
   paymentMethod: string;
@@ -211,7 +212,8 @@ export function documentView(d: DocumentInput) {
     number: d.number ?? "",
     banner: draft ? L.bannerDraft : d.environment !== "prod" && d.testMarking !== false ? L.bannerEnv(d.environment.toUpperCase()) : "",
     issueDate: d.issueDate,
-    saleDate: d.saleDate,
+    // Every approved template already prints the date of supply. For successive settlements show its bounds.
+    saleDate: d.serviceFrom ? (lang === "pl" ? `od ${d.serviceFrom} do ${d.saleDate}` : `from ${d.serviceFrom} to ${d.saleDate}`) : d.saleDate,
     dueDate: d.dueDate,
     placeOfIssue: d.placeOfIssue,
     paymentMethod: L.pay[d.paymentMethod] ?? d.paymentMethod,
