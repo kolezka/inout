@@ -123,6 +123,8 @@ InOut does not receive this information from manual uploads.
 The Taxpayer Application checks more than the XSD. Its invoice form checks `P_1` against today's date
 in Poland. InOut always keeps the original issue date, even for later downloads. For USD invoices the
 form expects a rate per line, so new XML includes the invoice's stored rate in `FaWiersz/KursWaluty`.
+InOut refuses to generate USD XML without a stored rate. If a restored correction has a different rate
+from the accepted original, review and save the correction again before exporting or sending it.
 Previously saved submissions are not rewritten. See the [MF application manual, pp. 38 and 109](https://ksef.podatki.gov.pl/media/qocjn3ai/podrecznik-uzytkownika-aplikacji-podatnika-ksef-20_06082026.pdf#page=38)
 and [MF handbook II, pp. 18 and 45](https://ksef.podatki.gov.pl/media/rronoxyt/podrecznik-ksef-20-cz-ii-wystawianie-i-otrzymywanie-faktur-w-ksef-06082026.pdf#page=45).
 

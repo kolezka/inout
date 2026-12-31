@@ -103,6 +103,7 @@ export interface Fa3Correction {
 }
 
 const AMOUNT = /^-?\d{1,16}(\.\d{1,2})?$/;
+const EXCHANGE_RATE = /^(?:[1-9]\d{0,15}|0)(?:\.\d{1,6})?$/;
 const QTY = /^-?\d{1,16}(\.\d{1,6})?$/;
 const PRICE = /^-?\d{1,16}(\.\d{1,8})?$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -165,7 +166,7 @@ function party(tag: "Podmiot1" | "Podmiot2", p: Omit<Fa3Party, "nip">, id: Fa3Bu
 export function buildFa3Xml(inv: Fa3Input): string {
   check((FA3_CURRENCIES as readonly string[]).includes(inv.currency), `unsupported currency ${inv.currency}`);
   if (inv.exchangeRate !== undefined) {
-    check(inv.currency !== "PLN" && QTY.test(inv.exchangeRate) && Number(inv.exchangeRate) > 0, "invalid exchangeRate");
+    check(inv.currency !== "PLN" && EXCHANGE_RATE.test(inv.exchangeRate) && Number(inv.exchangeRate) > 0, "invalid exchangeRate");
   }
   check(DATE.test(inv.issueDate), "issueDate format");
   check(!inv.saleDate || DATE.test(inv.saleDate), "saleDate format");
