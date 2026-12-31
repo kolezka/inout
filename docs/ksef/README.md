@@ -237,8 +237,9 @@ signer is generated in memory. Do not run `stack-smoke.ts` or `test-roundtrip.ts
 
 `environment` is the invoice's original environment. `ksefEnvironment` on the list and
 `ksef.environment` on the invoice identify the **stored submission**, or are null before
-submission. `ksefCancelled` distinguishes a paused queue from a pending send. The active
-setting (`GET /invoicing/seller`) never changes a receipt's origin. A TEST or DEMO acceptance
+submission. For queued records `ksefCancelled` means cancelled before delivery and `ksefHeld`
+means stopped by the worker. Both appear as paused; a held job is not resumable from the list.
+Both invoice GETs return `activeKsefEnvironment` separately. It never changes a receipt's origin. A TEST or DEMO acceptance
 is not proof of PROD acceptance. Reload after a switch. Check pending and submitted jobs in
 their original environment before switching back: the worker can resume existing work.
 Filtering the list does not change totals. `openReceivables` includes all visible issued VAT
@@ -254,7 +255,9 @@ invoices in the database, net of issued corrections and payments, regardless of 
    Review the seller, buyer, sale/service dates, lines, taxes, currency, rates and terms.
    Never copy the number, XML, UPO, KSeF references, jobs, payments or links. The existing
    duplicate action is intentionally same-environment only. Stop at the draft: it creates
-   no receivable, submission or job. Discarding the draft leaves the original unchanged.
+   no receivable, submission or job. Reopen the saved draft and check **Szkic**, **Faktura: PROD**
+   and **Aktywne: KSeF PROD** together. If the environment changed before save or the labels
+   disagree, stop. Discarding the draft leaves the original unchanged.
 3. In a mixed database **do not issue the draft** while the source can count as a second
    receivable. A future assisted flow should link at most one draft to each source, reuse
    it on retry, and block issue until an explicit, audited handover can atomically exclude

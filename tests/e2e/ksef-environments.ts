@@ -11,6 +11,7 @@ let ctx: TestCtx, server: Bun.Server<undefined>, browser: Browser, page: Page;
 const invoices = "/api/v1/invoicing/invoices";
 const ids = new Map<string, string>();
 const writes: string[] = [];
+let offline = false;
 const switches = ["test", "prod", "demo", "test"] as const;
 
 beforeAll(async () => {
@@ -43,8 +44,24 @@ beforeAll(async () => {
   }
   await ctx.db`insert into jobs (queue, payload, dedupe_key, state)
     select 'ksef', jsonb_build_object('submissionId', id), 'ksef:' || id, 'done' from ksef_submissions where cancelled_at is not null`;
+  ctx.config.ksefEnvironment = "test";
+  const correction = await c.post(`${invoices}/${ids.get("test-accepted")}/corrections`, {
+    buyerId, issueDate: today, saleDate: today, dueDate: today, correctionReason: "Rabat",
+    lines: [{ name: "Projekt", unit: "szt.", quantity: "1", unitNetPrice: "90.00", vatRate: "23" }],
+  });
+  expect(correction.status).toBe(201);
+  const held = correction.body.id;
+  expect((await c.post(`${invoices}/${held}/issue`)).status).toBe(200);
+  ids.set("test-held", held);
+  await ctx.db`with submission as (
+    insert into ksef_submissions (invoice_id, environment, state, schema_code, xml, xml_sha256_b64)
+    values (${held}, 'test', 'queued', 'FA (3)', '<fixture/>', 'fixture') returning id)
+    insert into jobs (queue, payload, dedupe_key, state)
+    select 'ksef', jsonb_build_object('submissionId', id), 'ksef:' || id, 'held' from submission`;
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
     if (req.method !== "GET" && new URL(req.url).pathname.startsWith("/api/v1/invoicing/")) writes.push(req.url);
+    if (offline && ["/api/v1/invoicing/seller", `${invoices}/${ids.get("test-accepted")}/ksef`, `${invoices}/${ids.get("demo-not_sent")}/ksef`].includes(new URL(req.url).pathname))
+      return new Response("Offline fixture", { status: 503 });
     return ctx.app.fetch(req);
   } });
   ctx.config.extraOrigins = [server.url.origin];
@@ -66,11 +83,11 @@ async function open(active: typeof switches[number], key?: string) {
   ctx.config.ksefEnvironment = active;
   await page.goto("about:blank");
   await page.goto(`${server.url}#invoices${key ? `/${ids.get(key)}` : ""}`);
-  await page.waitFor(key ? "!!document.querySelector('[data-testid=ksef]')" : "document.querySelectorAll('[data-testid=invoice-list] .row').length === 5");
+  await page.waitFor(key ? "!!document.querySelector('[data-testid=ksef]:not([aria-busy=true])')" : "document.querySelectorAll('[data-testid=invoice-list] .row').length === 6");
 }
 
 async function render(name: string) {
-  for (const [width, height] of [[1440, 900], [390, 844]] as const) {
+  for (const [width, height] of [[1440, 1080], [390, 844]] as const) {
     await page.viewport(width, height, width === 390);
     for (const value of ["light", "dark"]) {
       await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
@@ -94,10 +111,10 @@ test("mixed list keeps acceptance in its original environment; scope and state f
     await page.fill("[data-testid=invoice-environment]", active);
     await page.fill("[data-testid=invoice-ksef]", "accepted");
     expect(await page.eval("[...document.querySelectorAll('[data-testid=ksef-status]')].map(e => e.textContent)")).toEqual([`KSeF ${active.toUpperCase()} · przyjęta`]);
-    expect((await page.text("[data-testid=receivables-total]")).replace(/\s/g, "")).toBe("615,00zł");
+    expect((await page.text("[data-testid=receivables-total]")).replace(/\s/g, "")).toBe("602,70zł");
   }
   expect(writes).toEqual([]);
-});
+}, 30_000);
 
 test("direct links keep progress, receipt and manual confirmation attached to the recorded environment", async () => {
   for (const active of switches) {
@@ -113,7 +130,7 @@ test("direct links keep progress, receipt and manual confirmation attached to th
     }
   }
   expect(writes).toEqual([]);
-});
+}, 30_000);
 
 test("switching away hides resume, send and manual confirmation; switching back restores them without writing", async () => {
   for (const [env, state, action] of [["test", "queued", "resume-ksef"], ["demo", "not_sent", "send-ksef"]] as const) {
@@ -124,4 +141,50 @@ test("switching away hides resume, send and manual confirmation; switching back 
     }
   }
   expect(writes).toEqual([]);
-});
+}, 30_000);
+
+test("a held correction is paused even in another environment, not on its way or resumable", async () => {
+  await open("prod");
+  expect(await page.eval("[...document.querySelectorAll('[data-testid=invoice-list] .row')].find(row => row.textContent.includes('(korekta)')).textContent")).toContain("wstrzymana");
+  await page.fill("[data-testid=invoice-ksef]", "paused");
+  expect(await page.text("[data-testid=invoice-list]")).toContain("(korekta)");
+  await page.fill("[data-testid=invoice-ksef]", "pending");
+  expect(await page.text("[data-testid=invoice-list]")).not.toContain("(korekta)");
+  for (const active of ["prod", "test"] as const) {
+    await open(active, "test-held");
+    expect(await page.text("[data-testid=ksef]")).toContain("KSeF TEST · Wysyłka wstrzymana");
+    expect(await page.eval("!!document.querySelector('[data-testid=resume-ksef]')")).toBe(false);
+  }
+  expect(writes).toEqual([]);
+}, 30_000);
+
+test("failed secondary reads leave the invoice and stored UPO visible without enabling delivery", async () => {
+  offline = true;
+  try {
+    for (const key of ["test-accepted", "demo-not_sent"]) {
+      ctx.config.ksefEnvironment = key === "test-accepted" ? "prod" : "demo";
+      await page.goto("about:blank");
+      await page.goto(`${server.url}#invoices/${ids.get(key)}`);
+      await page.waitFor("!!document.querySelector('.error[role=alert]')");
+      expect(await page.eval("!!document.querySelector('[data-testid=download-pdf]')")).toBe(true);
+      if (key === "test-accepted") expect(await page.text("[data-testid=ksef] a")).toContain("UPO (TEST)");
+      expect(await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=manual-ksef]')")).toBe(false);
+    }
+  } finally { offline = false; }
+  expect(writes).toEqual([]);
+}, 30_000);
+
+test("PROD acceptance remains searchable past a full page of newer TEST drafts with tied timestamps", async () => {
+  await ctx.db`insert into invoices (kind, environment, series_id, buyer_id, issue_date, sale_date, due_date)
+    select 'vat', environment, series_id, buyer_id, issue_date, sale_date, due_date
+    from invoices cross join generate_series(1,501) where id = ${ids.get("test-accepted")}`;
+  await page.goto("about:blank");
+  await page.goto(`${server.url}#invoices`);
+  await page.waitFor("document.querySelectorAll('[data-testid=invoice-list] .row').length === 10");
+  expect(await page.text("[data-testid=invoice-tabs] .cnt")).toBe("507");
+  await page.fill("[data-testid=invoice-environment]", "prod");
+  await page.fill("[data-testid=invoice-ksef]", "accepted");
+  expect(await page.text("[data-testid=invoice-list]")).toContain("KSeF PROD · przyjęta");
+  expect(await page.text(".active-f")).toContain("1 z 507");
+  expect(writes).toEqual([]);
+}, 30_000);

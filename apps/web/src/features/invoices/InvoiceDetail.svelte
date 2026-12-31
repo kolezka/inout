@@ -16,6 +16,7 @@
   let liveSeller = $state<any>(null);
   let ksef = $state<any>(null);
   let activeEnv = $state<Environment | null>(null);
+  let detailsReady = $state(false);
   let loadId = 0;
   let manual = $state(false);
   let acceptedNotice = $state<HTMLDivElement>();
@@ -46,17 +47,26 @@
     error = "";
     const request = ++loadId;
     activeEnv = null;
+    detailsReady = false;
     try {
       const invoice = await get(`/invoicing/invoices/${id}`);
-      const [seller, delivery] = await Promise.all([
-        invoice.origin === "imported" ? null : get("/invoicing/seller"),
-        invoice.status === "issued" && invoice.origin !== "imported" ? get(`/invoicing/invoices/${id}/ksef`) : null,
-      ]);
       if (request !== loadId) return;
+      // The invoice carries stored evidence. Secondary reads must not hide it, even when they hang.
       inv = invoice;
-      liveSeller = seller?.seller ?? null;
-      activeEnv = environment(seller?.environment);
-      ksef = delivery;
+      activeEnv = environment(invoice.activeKsefEnvironment);
+      liveSeller = null;
+      const issuedHere = invoice.status === "issued" && invoice.origin !== "imported";
+      ksef = issuedHere ? invoice.ksef : null;
+      if (issuedHere) {
+        const delivery = await get(`/invoicing/invoices/${id}/ksef`);
+        if (request !== loadId) return;
+        ksef = delivery;
+      } else if (invoice.status === "draft") {
+        const profile = await get("/invoicing/seller");
+        if (request !== loadId) return;
+        liveSeller = profile.seller ?? null;
+      }
+      detailsReady = true;
     } catch (e) {
       if (request === loadId) error = errorText(e);
     }
@@ -337,18 +347,20 @@
   const invoiceEnv = $derived(environment(inv?.environment));
   const target = $derived(statusEnvironment(kstate, invoiceEnv, ksef?.environment ?? inv?.ksef?.environment));
   const targetLabel = $derived(envLabel(target));
-  const inScope = $derived(!!activeEnv && activeEnv === invoiceEnv && target === invoiceEnv);
+  const matchesEnv = $derived(!!activeEnv && activeEnv === invoiceEnv && target === invoiceEnv);
+  const inScope = $derived(detailsReady && matchesEnv);
   const stoppedSend = $derived((kstate === "rejected" && ksef?.job?.state === "done") ||
     (kstate === "needs_reconciliation" && ksef?.statusCode === 440 && ksef.job?.state === "held"));
   const showBuyerTax = $derived(!!inv && !imported && hasNpI(inv.lines, inv.beforeHasNpI));
   const missingBuyerTax = $derived(showBuyerTax && inv.buyerAccountsForTax == null);
-  const paused = $derived(kstate === "queued" && !!ksef?.cancelledAt);
+  const paused = $derived(kstate === "queued" && !!(ksef?.cancelledAt ?? ksef?.cancelled));
+  const held = $derived(kstate === "queued" && (ksef?.job?.state === "held" || ksef?.held));
   const cancelledBeforeSend = $derived(paused && ksef.job?.state === "done" && !ksef.sessionReference && !ksef.invoiceReference);
   const canConfirm = $derived(inScope && inv?.status === "issued" && inv.origin === "app" && !deleted && ((ksef?.state === "not_sent" && !missingBuyerTax) || stoppedSend || cancelledBeforeSend));
   const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const waitingForSeller = $derived(kstate === "queued" && !paused && !!ksef?.job?.sellerBlockedAt);
   const delayed = $derived(ksef?.job?.state === "pending" && Date.now() - Date.parse(ksef.job.runAt) > 15 * 60_000);
-  const ksefStatus = $derived(paused ? "Wysyłka wstrzymana" : waitingForSeller ? "Sprawdź dane sprzedawcy" : KSEF_TEXT[kstate] ?? kstate);
+  const ksefStatus = $derived(paused || held ? "Wysyłka wstrzymana" : waitingForSeller ? "Sprawdź dane sprzedawcy" : KSEF_TEXT[kstate] ?? kstate);
   const shortDate = (d: string | null | undefined) => (d ? new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`)) : "");
 
   // Steps follow the record: draft, issued, KSeF, paid. Corrections and zero-due invoices have no payment step.
@@ -389,13 +401,16 @@
       return { tone: "warn", title: "Sprawdź środowisko KSeF", body: `Faktura: ${envLabel(invoiceEnv)}. Zgłoszenie: ${targetLabel}. Nie wysyłaj dokumentu ponownie. Zweryfikuj dane zgłoszenia.` };
     if (!imported && !activeEnv)
       return { tone: "warn", title: "Nie potwierdzono aktywnego środowiska KSeF", body: "Odśwież fakturę przed dalszymi działaniami." };
-    if (!imported && !inScope)
+    if (!imported && !matchesEnv)
       return {
         tone: "warn",
         title: `Faktura: ${targetLabel}. Aktywne środowisko: ${envLabel(activeEnv)}.`,
         body: target === "prod" ? "To dokument produkcyjny. Zmiana środowiska nie zmienia jego statusu w PROD."
           : `Status w ${targetLabel} nie potwierdza przyjęcia w PROD. Nie używaj XML ani UPO z ${targetLabel} w PROD.`,
       };
+    if (!imported && !detailsReady) return error
+      ? { tone: "warn", title: "Nie udało się odświeżyć danych", body: "Przed dalszymi działaniami odśwież fakturę." }
+      : null;
     if (missingBuyerTax && inv.status === "draft")
       return { tone: "warn", title: "Uzupełnij rozliczenie podatku dla np I", body: "Przed wystawieniem faktury wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I." };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
@@ -413,7 +428,7 @@
       };
     if (stoppedSend) return { tone: "warn", title: kstate === "rejected" ? "KSeF odrzucił wysyłkę z InOut" : "KSeF zgłosił duplikat",
       body: "Jeśli KSeF przyjął ten sam XML wysłany ręcznie, wczytaj UPO. Nie wysyłaj faktury ponownie." };
-    if (kstate === "queued" && ksef?.job?.state === "held" && inv.kind === "correction") return { tone: "warn", title: "Wysyłka korekty wstrzymana",
+    if (held && inv.kind === "correction") return { tone: "warn", title: "Wysyłka korekty wstrzymana",
       body: "Sprawdź stan wcześniejszych korekt. Ukrycie tej korekty anuluje kolejkę. Przywrócenie wznowi ją tylko wtedy, gdy kwoty będą zgodne z KSeF." };
     if (paused) return { tone: "warn", title: "Wysyłka do KSeF wstrzymana", body: cancelledBeforeSend
       ? "Jeśli KSeF przyjął XML wysłany ręcznie, wczytaj UPO zamiast wznawiać wysyłkę. Przed wznowieniem sprawdź środowisko i dane sprzedawcy."
@@ -708,7 +723,7 @@
           {#if ksef}
             <section class="card mt">
               <h2 class="card-h">KSeF</h2>
-              <dl class="desc" style="border:0;border-radius:0" data-testid="ksef">
+              <dl class="desc" style="border:0;border-radius:0" data-testid="ksef" aria-busy={!detailsReady && !error}>
                 <div><dt>Status</dt><dd>KSeF {targetLabel} · {ksefStatus}</dd></div>
                 {#if waitingForSeller}<div><dt>Oczekuje od</dt><dd class="num">{dateTimeText(ksef.job.sellerBlockedAt)}</dd></div>{/if}
                 {#if confirmedManually}<div><dt>Wysyłka</dt><dd>Ręczna · potwierdzona UPO</dd></div>{/if}

@@ -44,22 +44,37 @@
   });
   const filter = $derived<Filter>((FILTERS.some((x) => x.id === f) ? f : "all") as Filter);
 
+  // Filters run locally. A page of recent TEST drafts must not hide an older PROD receipt.
+  async function allInvoices(deleted = false) {
+    const path = `/invoicing/invoices?deleted=${deleted}`;
+    const first = await get(path);
+    let cursor = first.nextBefore;
+    while (cursor) {
+      const next = await get(`${path}&before=${encodeURIComponent(cursor)}`);
+      if (next.activeKsefEnvironment !== first.activeKsefEnvironment) throw new Error("KSeF environment changed");
+      first.invoices.push(...next.invoices);
+      cursor = next.nextBefore;
+    }
+    return first;
+  }
+
   async function load() {
     const request = ++loadId;
+    error = "";
     try {
-      const [l, s, r, u, dl] = await Promise.all([get("/invoicing/invoices"), get("/invoicing/seller"), get("/invoicing/received"), get("/invoicing/issued-uploads"), get("/invoicing/invoices?deleted=true")]);
+      const [l, r, u, dl] = await Promise.all([allInvoices(), get("/invoicing/received"), get("/invoicing/issued-uploads"), allInvoices(true)]);
       if (request !== loadId) return;
-      error = "";
+      if (l.activeKsefEnvironment !== dl.activeKsefEnvironment) throw new Error("KSeF environment changed");
       list = l.invoices;
       deletedList = dl.invoices;
       received = r.invoices;
       imported = u.invoices;
       receivables = l.openReceivables ?? null;
-      env = environment(s.environment);
+      env = environment(l.activeKsefEnvironment);
     } catch (e) {
       if (request !== loadId) return;
       env = null;
-      error = errorText(e);
+      error = `${errorText(e)} Odśwież listę faktur.`;
     }
   }
   $effect(() => {
@@ -92,7 +107,7 @@
     needs_reconciliation: ["do sprawdzenia", "b-orange"],
   };
   const rowEnv = (i: any) => statusEnvironment(i.ksefState, i.environment, i.ksefEnvironment);
-  const rowState = (i: any) => i.ksefState === "queued" && i.ksefCancelled ? "paused" : i.ksefState;
+  const rowState = (i: any) => i.ksefState === "queued" && (i.ksefCancelled || i.ksefHeld) ? "paused" : i.ksefState;
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
   const isOverdue = (i: any) => isOpen(i) && !!i.dueDate && i.dueDate < today;
@@ -103,7 +118,7 @@
   const rangedCounts = $derived({ open: ranged.filter(isOpen).length, overdue: ranged.filter(isOverdue).length, drafts: ranged.filter((i) => i.status === "draft").length, all: ranged.length, deleted: rangedDeleted.length });
   const countOf = (id: Filter) => rangedCounts[id];
 
-  // Search, filters, sort and paging run on the client: the list endpoint returns every invoice.
+  // Search, filters, sort and display paging run on the client.
   type Sort = "newest" | "oldest" | "due" | "amount";
   const SORTS: { id: Sort; label: string }[] = [
     { id: "newest", label: "Najnowsze" },
@@ -216,6 +231,9 @@
     {:else}
 
     <ImportedUploads list={imported} {go} reload={load} bind:input={importInput} />
+    {#if !receivables}
+      {#if !error}<p role="status">Wczytywanie faktur…</p>{/if}
+    {:else}
     <div class="kpis" style="margin-bottom:16px">
       <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{moneyByCurrency(receivables?.byCurrency ?? [{ currency: "PLN", remainingMinor: receivables?.remainingMinor ?? 0 }])}</div><div class="f">Otwarte: {counts.open} · wszystkie środowiska</div></div>
       <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueAny}>{moneyByCurrency(overdueByCurrency)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
@@ -311,6 +329,7 @@
       Faktura to należność, nie wpływ. Wpływ pojawia się dopiero po dodaniu płatności.
       Przyjęcie w TEST lub DEMO nie potwierdza przyjęcia w PROD.
     </p>
+    {/if}
     {/if}
 
   </div>

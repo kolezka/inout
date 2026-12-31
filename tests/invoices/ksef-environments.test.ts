@@ -70,7 +70,7 @@ test("switching TEST to PROD to DEMO and back preserves delivery evidence, jobs 
       expect(row).toMatchObject({ environment: "test", ksefState: state, ksefEnvironment: environment, ksefCancelled: cancelled, remainingMinor: 12_300 });
       const url = `${invoices}/${id}`;
       const detail = await get(url);
-      expect(detail).toMatchObject({ environment: "test", ksef: { state, environment, cancelled } });
+      expect(detail).toMatchObject({ activeKsefEnvironment: active, environment: "test", ksef: { state, environment, cancelled, held: false } });
       const delivery = await get(`${url}/ksef`);
       if (id === unsent) expect(delivery).toEqual({ state: "not_sent" });
       else expect(delivery).toMatchObject({ state, environment });
@@ -87,6 +87,7 @@ test("switching TEST to PROD to DEMO and back preserves delivery evidence, jobs 
       expect((await c.post(`${invoices}/${accepted}/duplicate`)).status).toBe(403);
       expect((await c.post(`${invoices}/${accepted}/ksef`)).status).toBe(403);
     }
+    expect(list.activeKsefEnvironment).toBe(active);
     expect(await snapshot()).toEqual(before);
   }
 
@@ -96,6 +97,22 @@ test("switching TEST to PROD to DEMO and back preserves delivery evidence, jobs 
   expect(draft.status).toBe(201);
   expect(draft.body).toMatchObject({ status: "draft", environment: "prod", number: null, settlement: null,
     ksef: { state: "not_sent", environment: null, ksefNumber: null, upoAvailable: false } });
+  expect(await get(`${invoices}/${draft.body.id}`)).toMatchObject({ status: "draft", environment: "prod", activeKsefEnvironment: "prod" });
   expect((await get(invoices)).openReceivables).toMatchObject({ count: 4, remainingMinor: 49_200 });
   expect(await snapshot()).toEqual(before);
+});
+
+test("the invoice cursor is exclusive and fails visibly if the draft disappears", async () => {
+  const older = await c.post(invoices, draftInput());
+  const cursor = await c.post(invoices, draftInput());
+  const newer = await c.post(invoices, draftInput());
+  const url = `${invoices}?before=${cursor.body.id}`;
+  const page = await get(url);
+  expect(page.invoices[0].id).toBe(older.body.id);
+  expect(page.invoices.map((i: { id: string }) => i.id)).not.toContain(newer.body.id);
+  expect(page.nextBefore).toBeNull();
+  expect((await c.get(`${invoices}?before=invalid`)).status).toBe(400);
+  expect((await c.del(`${invoices}/${cursor.body.id}`)).status).toBe(200);
+  expect((await c.get(url)).status).toBe(400);
+  for (const draft of [older, newer]) expect((await c.del(`${invoices}/${draft.body.id}`)).status).toBe(200);
 });

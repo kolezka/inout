@@ -6,6 +6,8 @@ const tags = ["Invoicing"];
 const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string", maxLength, ...extra });
 const language = { type: "string", enum: ["pl", "en"] };
 const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
+const activeKsefEnvironment = { ...environment, description: "Current API environment at read time, not evidence of delivery." };
+const held = { type: "boolean", description: "The worker has stopped the delivery job for review." };
 const submissionEnvironment = { ...environment, description: "Environment recorded on the submission, independent of the current deployment." };
 const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
 const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
@@ -210,6 +212,7 @@ export const invoices: ModuleSpec = {
       remainingMinor: nullable({ type: "integer" }),
       ksefState,
       ksefEnvironment: nullable(submissionEnvironment),
+      ksefHeld: held,
       ksefCancelled: { type: "boolean", description: "Delivery paused before a queued send." },
       origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
       sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
@@ -236,6 +239,7 @@ export const invoices: ModuleSpec = {
     }),
     NumberingView: object({ environment, today: ref("Date"), series: arrayOf(ref("NumberingSeries")) }),
     InvoiceDetail: object({
+      activeKsefEnvironment,
       id: ref("Uuid"),
       kind: { type: "string", enum: ["vat", "correction"] },
       status: { type: "string", enum: ["draft", "issued"] },
@@ -310,6 +314,7 @@ export const invoices: ModuleSpec = {
         upoAvailable: { type: "boolean" },
         sentAt: { ...nullable(ref("Instant")), description: "Queue time for automatic delivery, signed submission time for a manual receipt." },
         acceptedAt: nullable(ref("Instant")),
+        held,
         cancelled: { type: "boolean", description: "A queued submission stopped by deleting the invoice before the worker picked it up. Restoring queues it again only when the environment and seller allow delivery." },
       }),
       attachments: arrayOf(ref("InvoiceAttachment")),
@@ -318,7 +323,7 @@ export const invoices: ModuleSpec = {
         description: "The token is never shown again after it is made; only its SHA-256 is stored.",
       },
       events: { ...arrayOf(ref("InvoiceEvent")), description: "Activity, newest first, at most 200." },
-    }),
+    }, ["activeKsefEnvironment"]),
     InvoiceAttachment: object({
       id: ref("Uuid"),
       fileName: { type: "string" },
@@ -530,10 +535,13 @@ export const invoices: ModuleSpec = {
       get: {
         tags,
         summary: "List invoices with open receivables",
-        description: "Newest first, at most 500. Deleted invoices are left out unless `deleted=true`, which lists only them. Receivables never count deleted invoices.",
+        description: "Newest first, at most 500 per page. Follow nextBefore until null, keeping the same deleted filter. Deleted invoices are left out unless `deleted=true`, which lists only them. Receivables never count deleted invoices.",
         operationId: "listInvoices",
-        parameters: [query("deleted", { type: "string", enum: ["true", "false"], default: "false" }, "`true`: only deleted invoices.")],
-        responses: { 200: jsonResponse(object({ invoices: arrayOf(ref("Invoice")), openReceivables: ref("Receivables") })), ...errors(401) },
+        parameters: [
+          query("deleted", { type: "string", enum: ["true", "false"], default: "false" }, "`true`: only deleted invoices."),
+          query("before", ref("Uuid"), "Exclusive cursor from nextBefore. Reload if the cursor invoice was removed."),
+        ],
+        responses: { 200: jsonResponse(object({ invoices: arrayOf(ref("Invoice")), nextBefore: nullable(ref("Uuid")), openReceivables: ref("Receivables"), activeKsefEnvironment })), ...errors(400, 401) },
       },
       post: {
         tags,
