@@ -1,4 +1,4 @@
-import { requireDeliverySeller, requireEnvironment, sellerSnap, type KsefScope } from "./seller.ts";
+import { confirmedSnapshot, environmentEnabled, requireEnvironment, sellerSnap, type KsefScope } from "./seller.ts";
 import { createHash } from "node:crypto";
 import { recordEvent, listEvents, type EventSource } from "./events.ts";
 import type { Db } from "../../db.ts";
@@ -30,7 +30,7 @@ import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.t
 import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { submissionXml } from "../ksef/service.ts";
+import { resumeCancelled, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -325,7 +325,7 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
   });
 }
 
-/** Undoes a delete. A KSeF submission the delete cancelled is queued again with its frozen XML. */
+/** Undoes a delete. A local restore must succeed even when resuming delivery is not allowed. */
 export async function restoreInvoice(db: Db, id: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select id, corrected_invoice_id, deleted_at, environment, seller_snapshot from invoices where id = ${id} for update`;
@@ -336,13 +336,10 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource, sc
       if (orig.deleted_at) throw fail("invoice_deleted", "The corrected invoice is deleted; restore it first", 409);
     }
     await tx`update invoices set deleted_at = null where id = ${id}`;
-    const [sub] = await tx`select id, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
-    if (sub?.cancelled_at) {
-      requireEnvironment(scope, inv.environment);
-      await requireDeliverySeller(tx, inv);
-      await tx`update ksef_submissions set cancelled_at = null, updated_at = now() where id = ${sub.id}`;
-      await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + sub.id}`;
-      await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'requeued')`;
+    const [sub] = await tx`select id, environment, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
+      && (inv.environment !== "prod" || await confirmedSnapshot(tx, inv.seller_snapshot))) {
+      await resumeCancelled(tx, sub.id);
     }
     await recordEvent(tx, id, "restored", source);
   });
@@ -587,7 +584,6 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     if (blocked) throw fail("invoice_frozen", blocked, 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
     requireEnvironment(opts.scope, inv.environment);
-    await requireDeliverySeller(tx, inv);
 
     // The format and reset that made the number, frozen at issue; the series may have changed since.
     const numbering: SeriesFormat = { format: inv.number_format, reset: inv.number_reset };
@@ -813,10 +809,11 @@ export async function invoiceDetail(db: Db, id: string) {
 }
 
 /** "Wystaw podobną": a new draft like an app-issued VAT invoice, dated today, keeping its payment term in days. */
-export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource): Promise<string> {
+export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource, scope: KsefScope): Promise<string> {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   refuseDeleted(inv);
+  requireEnvironment(scope, inv.environment);
   if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "A correction cannot be duplicated; duplicate the original invoice", 409);
   if (inv.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app and cannot be duplicated", 409);
   const lines = await loadLines(db, id);

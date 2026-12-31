@@ -124,6 +124,16 @@ export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: s
   return { number: inv.number, xml };
 }
 
+/** Caller holds invoice and submission locks, and has checked environment and seller. */
+export async function resumeCancelled(tx: Db, id: string) {
+  const rows = await tx`update ksef_submissions set cancelled_at = null, updated_at = now()
+    where id = ${id} and cancelled_at is not null and state = 'queued' and session_reference is null returning id`;
+  if (!rows.length) throw fail("conflict", "Cannot resume an in-flight submission", 409);
+  await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, last_error = null,
+    seller_blocked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + id}`;
+  await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${id}, 'operator', 'requeued')`;
+}
+
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
 export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
@@ -132,7 +142,12 @@ export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource
     if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
     if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     requireEnvironment(scope, inv.environment);
-    const [existing] = await tx`select id, state from ksef_submissions where invoice_id = ${invoiceId}`;
+    const [existing] = await tx`select id, state, cancelled_at, environment from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    if (existing?.cancelled_at) {
+      requireEnvironment(scope, existing.environment);
+      await requireDeliverySeller(tx, inv);
+      await resumeCancelled(tx, existing.id);
+    }
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
     await requireDeliverySeller(tx, inv);
@@ -151,7 +166,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
   const [k] = await db`select * from ksef_submissions where invoice_id = ${invoiceId}`;
   if (!k) return { state: "not_sent" };
   const attempts = await db`select kind, outcome, detail, at from ksef_attempts where submission_id = ${k.id} order by id`;
-  const [job] = await db`select state, attempts, run_at, last_error from jobs where dedupe_key = ${"ksef:" + k.id}`;
+  const [job] = await db`select state, attempts, run_at, last_error, seller_blocked_at from jobs where dedupe_key = ${"ksef:" + k.id}`;
   return {
     submissionId: k.id,
     environment: k.environment,
@@ -169,7 +184,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
     lastError: k.last_error,
     cancelledAt: k.cancelled_at ?? null,
     operatorNote: k.operator_note,
-    job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, lastError: job.last_error } : null,
+    job: job ? { state: job.state, attempts: job.attempts, runAt: job.run_at, sellerBlockedAt: job.seller_blocked_at, lastError: job.last_error } : null,
     attempts: attempts.map((a: any) => ({ kind: a.kind, outcome: a.outcome, detail: a.detail, at: a.at })),
   };
 }

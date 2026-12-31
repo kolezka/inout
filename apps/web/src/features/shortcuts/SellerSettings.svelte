@@ -213,7 +213,11 @@
       <div class="sform-f">
         <div>
           {#if saved}<p class="headline" role="status">Zapisano dane sprzedawcy.</p>{/if}
-          <p>Potwierdzenie dotyczy tylko środowiska {env}. Nie włącza wysyłki do KSeF. Produkcja wymaga osobnej zgody.</p>
+          {#if profile.environment === "prod"}
+            <p>Potwierdzasz dane dla PROD. Jeśli wysyłka jest włączona, faktury już w kolejce z tymi danymi mogą zostać wysłane automatycznie.</p>
+          {:else}
+            <p>Potwierdzenie dotyczy tylko środowiska {env}. Nie włącza wysyłki do KSeF. Produkcja wymaga osobnej zgody.</p>
+          {/if}
           <p class="footnote sec">Zapisanie zmian unieważnia potwierdzenia we wszystkich środowiskach.</p>
           {#if error}<p class="error" role="alert">{error}</p>{/if}
         </div>

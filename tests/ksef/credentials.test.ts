@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGateway } from "../../apps/worker/src/ksef.ts";
 import { prepareCredentials, workerCredentials, type KsefCredentials } from "../../apps/worker/src/ksef-credentials.ts";
-import { createKsefClient } from "../../integrations/ksef/client.ts";
+import { createKsefClient, type KsefClient } from "../../integrations/ksef/client.ts";
 import { generateSyntheticNip, generateTestSealCertificate } from "../../integrations/ksef/selfsigned.ts";
 
 // A fresh synthetic issuer and two usages of one encrypted P-256 key. No network or persistent fixtures.
@@ -67,6 +67,40 @@ describe("type 1 worker preflight", () => {
     expect(() => prepareCredentials({ nip, ...generateTestSealCertificate(subject, -1) }, "test")).toThrow(/validity/);
   });
 
+  test("an explicit fingerprint identity is signed instead of guessing it from the NIP", async () => {
+    let body = "";
+    const client = createKsefClient({ environment: "demo", fetch: (async (_input, init) => {
+      if (!init?.body) return Response.json({ challenge: "synthetic" });
+      body = String(init.body);
+      return new Response(null, { status: 401 });
+    }) as typeof fetch });
+    write("subject-identifier-type", "certificateFingerprint\n");
+    const gw = createGateway(client, workerCredentials(files)!);
+    await expect(gw.openSession()).rejects.toThrow("KSeF authentication failed");
+    expect(body.includes("<SubjectIdentifierType>certificateFingerprint</SubjectIdentifierType>")).toBe(true);
+    write("subject-identifier-type", "unknown");
+    expect(() => createGateway(client, workerCredentials(files)!)).toThrow(/identifier/);
+    rmSync(join(dir, "subject-identifier-type"));
+  });
+
+  test("no reauthentication can intervene after a worker has made its final seller check", async () => {
+    let authCount = 0;
+    let sentWith = "";
+    const mock = {
+      environment: "demo",
+      authenticateXades: async () => { authCount++; }, waitForAuth: async () => {},
+      redeemToken: async () => ({ accessToken: { token: `local-${authCount}`, validUntil: new Date(Date.now() + 59000).toISOString() } }),
+      getPublicKeys: async () => [], openOnlineSession: async () => ({ referenceNumber: "local" }),
+      sendInvoice: async (value: string) => { sentWith = value; return { invoiceReferenceNumber: "local", invoiceHashB64: "local" }; },
+    } as unknown as KsefClient;
+    const gw = createGateway(mock, creds);
+    const session = await gw.openSession();
+    const before = authCount;
+    await gw.send(session, "synthetic");
+    expect(authCount).toBe(before);
+    expect(sentWith).toBe(`local-${before}`);
+  });
+
   test("worker signs only the auth request and suppresses upstream error bodies in job errors", async () => {
     const urls: URL[] = [];
     let signed = "";
@@ -78,7 +112,7 @@ describe("type 1 worker preflight", () => {
       return new Response("synthetic-sensitive-response", { status: 400 });
     }) as typeof fetch });
     const gw = createGateway(client, creds);
-    await expect(gw.openSession()).rejects.toThrow(/^KSeF authentication failed$/);
+    await expect(gw.openSession()).rejects.toMatchObject({ message: "KSeF authentication failed", kind: "rejected", status: 400 });
     expect(urls.map((u) => u.pathname)).toEqual(["/v2/auth/challenge", "/v2/auth/xades-signature"]);
     expect(urls[1]!.searchParams.get("verifyCertificateChain")).toBe("true");
     expect(signed.includes("#ecdsa-sha256")).toBe(true);

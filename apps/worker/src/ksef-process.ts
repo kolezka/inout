@@ -251,6 +251,7 @@ export async function finishJob(db: Db, jobId: number, r: StepResult) {
   else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
   // Waiting for owner review is not an attempt against the remote status/reconciliation budget.
   else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
+    seller_blocked_at = case when ${r.next === "wait" && r.delayMs > 0} then coalesce(seller_blocked_at, now()) else null end,
     attempts = greatest(0, attempts - ${r.next === "wait" ? 1 : 0}::int), last_error = ${r.reason}, locked_at = null, updated_at = now()
     where id = ${jobId}`;
 }

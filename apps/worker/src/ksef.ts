@@ -3,7 +3,7 @@ import { checkValidity, CredentialError, prepareCredentials, workerCredentials, 
 export { credentialsFromEnv, loadCredentials } from "./ksef-credentials.ts";
 import { createDb } from "../../api/src/db.ts";
 import { log } from "../../api/src/log.ts";
-import { createKsefClient, type KsefClient, type OnlineSession, type PublicKeyCertificate } from "../../../integrations/ksef/client.ts";
+import { createKsefClient, KsefError, type KsefClient, type OnlineSession, type PublicKeyCertificate } from "../../../integrations/ksef/client.ts";
 import { runOnce, type KsefGateway } from "./ksef-process.ts";
 import { createEnableBankingClient, enableBankingFromEnv, type EnableBankingConfig } from "../../api/src/modules/bank/enable-banking.ts";
 import { syncDue } from "../../api/src/modules/bank/sync.ts";
@@ -14,23 +14,25 @@ const BANK_CHECK_MS = 10 * 60_000;
 
 /** Adapts the KSeF client to the worker gateway. Session keys live only in this process. */
 export function createGateway(client: KsefClient, creds: KsefCredentials): KsefGateway {
-  const { nip, cert, key } = prepareCredentials(creds, client.environment);
+  const { nip, cert, key, subjectIdentifierType } = prepareCredentials(creds, client.environment);
   let token: { value: string; until: number } | null = null;
   let keys: PublicKeyCertificate[] | null = null;
-  const sessions = new Map<string, OnlineSession>();
+  const sessions = new Map<string, { session: OnlineSession; access: string }>();
 
   async function accessToken(): Promise<string> {
-    if (token && token.until - Date.now() > 60_000) return token.value;
     checkValidity(cert);
+    if (token && token.until - Date.now() > 60_000) return token.value;
     try {
-      const auth = await client.authenticateXades(cert.toString(), key, nip, { verifyCertificateChain: client.environment !== "test" });
+      const auth = await client.authenticateXades(cert.toString(), key, nip, { subjectIdentifierType, verifyCertificateChain: client.environment !== "test" });
       await client.waitForAuth(auth);
       const t = await client.redeemToken(auth);
       token = { value: t.accessToken.token, until: Date.parse(t.accessToken.validUntil) };
       return token.value;
-    } catch {
+    } catch (e) {
       // A server or transport error can include the signed request. Never persist it in job diagnostics.
-      throw new Error("KSeF authentication failed");
+      const error = new Error("KSeF authentication failed");
+      if (e instanceof KsefError) Object.assign(error, { kind: e.kind, status: e.status });
+      throw error;
     }
   }
 
@@ -41,13 +43,15 @@ export function createGateway(client: KsefClient, creds: KsefCredentials): KsefG
       const at = await accessToken();
       keys ??= await client.getPublicKeys();
       const s = await client.openOnlineSession(at, { publicKeys: keys });
-      sessions.set(s.referenceNumber, s);
+      // Finish authentication before the worker takes its final seller lock and commits the send claim.
+      sessions.set(s.referenceNumber, { session: s, access: at });
       return { sessionRef: s.referenceNumber };
     },
     async send(session, xml) {
       const s = sessions.get(session.sessionRef);
       if (!s) throw new Error("session key not in memory");
-      const r = await client.sendInvoice(await accessToken(), s, xml);
+      sessions.delete(session.sessionRef);
+      const r = await client.sendInvoice(s.access, s.session, xml);
       return { invoiceRef: r.invoiceReferenceNumber, hashB64: r.invoiceHashB64 };
     },
     async status(sessionRef, invoiceRef) {
@@ -82,14 +86,6 @@ if (import.meta.main) {
     console.error("DATABASE_URL is required");
     process.exit(2);
   }
-  let gw: KsefGateway | null = null;
-  try {
-    const creds = workerCredentials(process.env);
-    if (creds) gw = createGateway(createKsefClient({ environment: env, allowProduction }), creds);
-  } catch (e) {
-    console.error(`KSeF credentials missing, incomplete or invalid: ${e instanceof CredentialError ? e.message : "configuration error"}`);
-    process.exit(2);
-  }
   let bank: EnableBankingConfig | null = null;
   try {
     bank = enableBankingFromEnv(process.env);
@@ -97,7 +93,15 @@ if (import.meta.main) {
     console.error(`Enable Banking config: ${(e as Error).message}`);
     process.exit(2);
   }
-  if (!gw) log("warn", "KSeF delivery disabled: no credentials configured", { event: "worker_disabled" });
+  let gw: KsefGateway | null = null;
+  try {
+    const creds = workerCredentials(process.env);
+    if (creds) gw = createGateway(createKsefClient({ environment: env, allowProduction }), creds);
+  } catch (e) {
+    console.error(`KSeF credentials missing, incomplete or invalid: ${e instanceof CredentialError ? e.message : "configuration error"}`);
+    if (!bank) process.exit(2);
+  }
+  if (!gw) log("warn", "KSeF delivery disabled: no usable credentials", { event: "worker_disabled" });
   if (!gw && !bank) {
     // Nothing configured at all: stay up and say so, instead of crash-looping under a restart policy.
     // Bun spins at 100% CPU when only signal listeners keep the loop alive.

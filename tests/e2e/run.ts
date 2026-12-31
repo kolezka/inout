@@ -394,6 +394,7 @@ try {
         await page.waitFor("!!document.querySelector('[data-testid=seller-review]')");
         const label = await page.text("[data-testid=seller-environment]");
         if (label !== `KSeF ${env.toUpperCase()}`) throw new Error(`seller environment ${env}: got ${label}`);
+        if (env === "prod" && !(await page.text("#s-firma")).includes("mogą zostać wysłane automatycznie")) throw new Error("missing PROD queue warning");
         const status = await page.text("[data-testid=seller-status]");
         if (status !== (env === "test" ? "Potwierdzone" : "Do sprawdzenia")) throw new Error(`seller status in ${env}: ${status}`);
       }
@@ -618,6 +619,19 @@ try {
     const id = (await page.eval<string>("location.hash")).split("/")[1];
     const doc = await page.eval<string>(`fetch('/api/v1/invoicing/invoices/${id}/document').then(r => r.text())`);
     if (!doc.includes(`<title>Rachunek E2E ${number}</title>`)) throw new Error("custom document title missing from the issued document");
+    // A local queue fixture only: the E2E app runs neither a gateway nor a worker.
+    const [submission] = await db`insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
+      values (${id}, 'test', 'FA (3) 1-0E', '<synthetic/>', 'local') returning id`;
+    await db`insert into jobs (queue, payload, dedupe_key, seller_blocked_at)
+      values ('ksef', ${{ submissionId: submission.id }}, ${"ksef:" + submission.id}, now())`;
+    await page.reload();
+    await page.waitFor("document.querySelector('[data-testid=next]')?.textContent.includes('KSeF czeka na potwierdzenie danych')");
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await page.eval("window.scrollTo(0, 0)");
+      await layoutCheck(page, w);
+      await page.screenshot(join(ART, `${mobile ? "phone" : "desktop"}-seller-hold.png`));
+    }
     await page.click("[data-testid=delete-invoice]");
     await page.waitFor(`document.body.textContent.includes('Numer ${number} zostanie luką w numeracji')`);
     await page.click("[data-testid=confirm-ok]");

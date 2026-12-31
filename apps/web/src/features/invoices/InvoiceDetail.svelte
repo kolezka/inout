@@ -62,7 +62,7 @@
     issued: "Wystawiono",
     edited: "Edytowano wystawioną fakturę",
     duplicated: "Wystawiono podobną",
-    ksef_sent: "Wysłano do KSeF",
+    ksef_sent: "Dodano do kolejki KSeF",
     ksef_accepted: "KSeF przyjął",
     ksef_rejected: "KSeF odrzucił",
     pdf_downloaded: "Pobrano PDF",
@@ -272,6 +272,10 @@
   const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
   const overdueDays = $derived(inv && inv.status === "issued" && remaining > 0 && inv.dueDate && inv.dueDate < today ? daysBetween(inv.dueDate, today) : 0);
   const kstate = $derived(ksef?.state ?? "not_sent");
+  const paused = $derived(kstate === "queued" && !!ksef?.cancelledAt);
+  const waitingForSeller = $derived(kstate === "queued" && !paused && !!ksef?.job?.sellerBlockedAt);
+  const delayed = $derived(ksef?.job?.state === "pending" && Date.now() - Date.parse(ksef.job.runAt) > 15 * 60_000);
+  const ksefStatus = $derived(paused ? "Wysyłka wstrzymana" : waitingForSeller ? "Sprawdź dane sprzedawcy" : KSEF_TEXT[kstate] ?? kstate);
   const shortDate = (d: string | null | undefined) => (d ? new Intl.DateTimeFormat("pl-PL", { day: "2-digit", month: "2-digit", timeZone: "UTC" }).format(new Date(`${d}T12:00:00Z`)) : "");
 
   // Steps follow the record: draft, issued, KSeF, paid. Corrections and zero-due invoices have no payment step.
@@ -289,7 +293,7 @@
     const out = [
       { label: "Szkic", sub: "", state: issued ? "done" : "now" },
       { label: "Wystawiona", sub: issued ? shortDate(inv.issueDate) : "", state: issued ? "done" : "todo" },
-      { label: kstate === "accepted" ? "Przyjęta w KSeF" : "KSeF", sub: issued ? KSEF_TEXT[kstate]?.split(".")[0] ?? "" : "", state: ks },
+      { label: kstate === "accepted" ? "Przyjęta w KSeF" : "KSeF", sub: issued ? ksefStatus.split(".")[0] : "", state: ks },
     ];
     // Drafts have no settlement yet; a VAT draft will still need paying.
     if ((inv.settlement && inv.settlement.status !== "nothing_due") || (inv.status === "draft" && inv.kind === "vat")) {
@@ -306,13 +310,16 @@
       return {
         tone: "warn",
         title: "Faktura usunięta",
-        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Wysyłka do KSeF została wstrzymana i wróci do kolejki po przywróceniu." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
+        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Po przywróceniu wysyłka zostanie wznowiona tylko wtedy, gdy środowisko i dane sprzedawcy na to pozwolą." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
       };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
     if (imported) {
       if (remaining > 0) return { tone: overdueDays ? "warn" : "", title: `Czeka na płatność ${money(remaining)}`, body: "Faktura wystawiona poza aplikacją. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach." };
       return { tone: "ok", title: inv.settlement?.status === "paid" ? "Opłacona" : "Gotowe", body: "Nic więcej do zrobienia." };
     }
+    if (paused) return { tone: "warn", title: "Wysyłka do KSeF wstrzymana", body: "Przywrócono fakturę bez wysyłki. Sprawdź środowisko i potwierdzone dane sprzedawcy przed wznowieniem." };
+    if (waitingForSeller) return { tone: "warn", title: "KSeF czeka na potwierdzenie danych", body: "Porównaj dane sprzedawcy na fakturze z danymi w ustawieniach. Wysyłka ruszy po potwierdzeniu zgodnych danych." };
+    if (delayed) return { tone: "warn", title: "Opóźniona obsługa KSeF", body: "Sprawdź, czy działa usługa KSeF dla środowiska i NIP tej faktury. Nie wysyłaj jej ponownie." };
     if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
     if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
     if (kstate === "not_sent") {
@@ -384,6 +391,7 @@
           {/if}
           {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
+          {#if paused}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
           {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
           {#if inv.editable}<button class="btn secondary" disabled={busy} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
           {#if remaining > 0 && !pay}
@@ -543,8 +551,9 @@
             <section class="card mt">
               <h2 class="card-h">KSeF</h2>
               <dl class="desc" style="border:0;border-radius:0" data-testid="ksef">
-                <div><dt>Status</dt><dd>{KSEF_TEXT[kstate] ?? kstate}</dd></div>
-                {#if inv.ksef?.sentAt}<div><dt>Wysłano do KSeF</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
+                <div><dt>Status</dt><dd>{ksefStatus}</dd></div>
+                {#if waitingForSeller}<div><dt>Oczekuje od</dt><dd class="num">{dateTimeText(ksef.job.sellerBlockedAt)}</dd></div>{/if}
+                {#if inv.ksef?.sentAt}<div><dt>Dodano do kolejki</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
                 {#if ksef.ksefNumber}<div><dt>Numer KSeF</dt><dd class="footnote num">{ksef.ksefNumber}</dd></div>{/if}
                 {#if ksef.statusDescription && kstate === "rejected"}<div><dt>Powód</dt><dd>{ksef.statusDescription}</dd></div>{/if}
                 {#if ksef.upoAvailable}<div><dt>UPO</dt><dd><a class="link" href="/api/v1/invoicing/invoices/{id}/ksef/upo" download>Pobierz UPO</a></dd></div>{/if}

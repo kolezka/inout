@@ -184,7 +184,7 @@ export interface KsefClient {
   readonly environment: KsefEnvironment;
   authChallenge(): Promise<AuthChallenge>;
   /** Builds AuthTokenRequest for the challenge, signs it (XAdES-BES) and submits it. Returns the auth operation. */
-  authenticateXades(certPem: string, keyPem: string | KeyObject, nip: string, opts?: { passphrase?: string; verifyCertificateChain?: boolean }): Promise<AuthInit>;
+  authenticateXades(certPem: string, keyPem: string | KeyObject, nip: string, opts?: { passphrase?: string; verifyCertificateChain?: boolean; subjectIdentifierType?: "certificateSubject" | "certificateFingerprint" }): Promise<AuthInit>;
   submitXadesSignedXml(signedXml: string, opts?: { verifyCertificateChain?: boolean }): Promise<AuthInit>;
   authenticateWithKsefToken(ksefToken: string, nip: string): Promise<AuthInit>;
   getAuthStatus(auth: AuthInit): Promise<AuthStatus>;
@@ -309,7 +309,7 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
     async authenticateXades(certPem, keyPem, nip, opts) {
       const key = prepareSigningKey({ certPem, keyPem, passphrase: opts?.passphrase });
       const ch = await client.authChallenge();
-      const xml = buildAuthTokenRequestXml({ challenge: ch.challenge, context: { type: "Nip", value: nip } });
+      const xml = buildAuthTokenRequestXml({ challenge: ch.challenge, context: { type: "Nip", value: nip }, subjectIdentifierType: opts?.subjectIdentifierType });
       return client.submitXadesSignedXml(signEnveloped(xml, { certPem, keyPem: key }), { verifyCertificateChain: opts?.verifyCertificateChain });
     },
 

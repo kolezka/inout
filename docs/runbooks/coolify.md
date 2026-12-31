@@ -18,7 +18,7 @@ Coolify generates `SERVICE_PASSWORD_POSTGRES` and `SERVICE_URL_APP` itself. Set 
 | `INOUT_OWNER_USERNAME`, `INOUT_OWNER_PASSWORD` | first deploy | Creates the single owner once (password at least 12 characters). Later deploys leave the owner alone; clear both after the first login. |
 | `INOUT_PUBLIC_ORIGIN` | browser address differs from the Coolify domain | The exact address the browser uses (http or https). Empty uses the Coolify domain. |
 | `KSEF_ENV` | always | `test` (default). `prod` also needs `KSEF_ALLOW_PRODUCTION=true` and separate approval. |
-| `KSEF_CREDENTIALS_ENV`, `KSEF_NIP`, `KSEF_SEAL_CERT_PEM`, `KSEF_SEAL_KEY_PASSPHRASE`, `KSEF_SEAL_KEY_PEM` | worker only | Inject the [type 1 bundle](../ksef/README.md#worker-secrets) as runtime secrets only, never build variables. Keep all empty to disable delivery. Do not mix with file secrets. |
+| `KSEF_CREDENTIALS_ENV`, optional `KSEF_SUBJECT_IDENTIFIER_TYPE`, `KSEF_NIP`, `KSEF_SEAL_CERT_PEM`, `KSEF_SEAL_KEY_PASSPHRASE`, `KSEF_SEAL_KEY_PEM` | worker only | Inject the [type 1 bundle](../ksef/README.md#worker-secrets) as runtime secrets only, never build variables. Keep all empty to disable delivery. Do not mix with file secrets. |
 | `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | optional | Empty keeps AI explanations off. |
 
 ## Verify

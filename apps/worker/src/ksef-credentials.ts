@@ -15,6 +15,7 @@ export interface KsefCredentials {
   keyPem: string;
   passphrase?: string;
   environment?: string;
+  subjectIdentifierType?: string;
 }
 
 /** A worker-only secret injection. The environment label belongs to the bundle, not the target URL. */
@@ -24,9 +25,10 @@ export function credentialsFromEnv(env: Record<string, string | undefined>): Kse
   const keyPem = env.KSEF_SEAL_KEY_PEM?.trim();
   const passphrase = env.KSEF_SEAL_KEY_PASSPHRASE || undefined;
   const environment = env.KSEF_CREDENTIALS_ENV || undefined;
-  if (!nip && !certPem && !keyPem && !passphrase && !environment) return null;
+  const subjectIdentifierType = env.KSEF_SUBJECT_IDENTIFIER_TYPE || undefined;
+  if (!nip && !certPem && !keyPem && !passphrase && !environment && !subjectIdentifierType) return null;
   if (!nip || !certPem || !keyPem) throw new CredentialError("Set KSEF_NIP, KSEF_SEAL_CERT_PEM and KSEF_SEAL_KEY_PEM together");
-  return { nip, certPem, keyPem, passphrase, environment };
+  return { nip, certPem, keyPem, passphrase, environment, subjectIdentifierType };
 }
 
 export function loadCredentials(dir: string): KsefCredentials {
@@ -45,6 +47,7 @@ export function loadCredentials(dir: string): KsefCredentials {
     // Strip the secret file's one terminal newline, never meaningful whitespace.
     passphrase: read("seal-key.passphrase", true)?.replace(/\r?\n$/, ""),
     environment: read("environment", true)?.trim(),
+    subjectIdentifierType: read("subject-identifier-type", true)?.trim(),
   };
 }
 
@@ -65,6 +68,9 @@ export function checkValidity(cert: X509Certificate) {
 export function prepareCredentials(creds: KsefCredentials, target: KsefEnvironment) {
   if (!/^\d{10}$/.test(creds.nip) || !isValidNip(creds.nip)) throw new CredentialError("Invalid KSeF context NIP");
   if (creds.environment !== undefined && creds.environment !== target) throw new CredentialError("Wrong KSeF credential environment");
+  const subjectIdentifierType = creds.subjectIdentifierType ?? "certificateSubject";
+  if (subjectIdentifierType !== "certificateSubject" && subjectIdentifierType !== "certificateFingerprint")
+    throw new CredentialError("Invalid KSeF subject identifier type");
   try {
     const cert = new X509Certificate(creds.certPem);
     checkValidity(cert);
@@ -81,7 +87,7 @@ export function prepareCredentials(creds: KsefCredentials, target: KsefEnvironme
     if (flags !== KeyUsageFlags.digitalSignature && !(legacyTest && flags === (KeyUsageFlags.digitalSignature | KeyUsageFlags.nonRepudiation)))
       throw new CredentialError("Expected KSeF type 1 (Digital Signature), not Offline");
     const key = prepareSigningKey(creds);
-    return { nip: creds.nip, cert, key };
+    return { nip: creds.nip, cert, key, subjectIdentifierType } as const;
   } catch (e) {
     if (e instanceof CredentialError) throw e;
     throw new CredentialError("Invalid KSeF certificate, private key or passphrase");

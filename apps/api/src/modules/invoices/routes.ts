@@ -284,8 +284,8 @@ export function invoiceRoutes() {
   });
 
   r.post("/invoices/:id/duplicate", async (c) => {
-    const db = c.get("deps").db;
-    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()), sourceOf(c));
+    const { db, config } = c.get("deps");
+    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()), sourceOf(c), config);
     return c.json(await invoiceDetail(db, id), 201);
   });
 
