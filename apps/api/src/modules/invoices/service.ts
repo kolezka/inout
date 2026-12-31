@@ -825,7 +825,7 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
     select i.*, f.rate::text as income_rate, f.table_no as income_table, f.table_date as income_table_date,
-      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.delivery_method, k.reviewed_buyer_tax, k.ksef_number, (k.upo_xml is not null) as upo_available, coalesce(k.manual_submitted_at, k.created_at) as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
+      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.environment as ksef_environment, k.delivery_method, k.reviewed_buyer_tax, k.ksef_number, (k.upo_xml is not null) as upo_available, coalesce(k.manual_submitted_at, k.created_at) as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     left join invoice_income_fx f on f.invoice_id = i.id and f.income_date = i.sale_date
@@ -906,7 +906,7 @@ export async function invoiceDetail(db: Db, id: string) {
     settlement: settle,
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
-    ksef: { state: inv.ksef_state ?? "not_sent", deliveryMethod: inv.delivery_method ?? null, ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
+    ksef: { state: inv.ksef_state ?? "not_sent", environment: inv.ksef_environment ?? null, deliveryMethod: inv.delivery_method ?? null, ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
     attachments: (await db`select id, file_name, file_mime, file_size, created_at from invoice_attachments where invoice_id = ${id} order by created_at, id`).map((a: any) => ({
       id: a.id,
       fileName: a.file_name,
@@ -963,7 +963,7 @@ export async function listInvoices(db: Db, opts: { deleted?: boolean } = {}) {
       (select u.id from received_invoices u where u.invoice_id = i.id) as source_upload_id,
       coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
       i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued' and c.deleted_at is null), 0) as due,
-      k.state as ksef_state, i.deleted_at
+      k.state as ksef_state, k.environment as ksef_environment, (k.cancelled_at is not null) as ksef_cancelled, i.deleted_at
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     where (i.deleted_at is not null) = ${deleted}
     order by i.created_at desc limit 500`;
@@ -987,6 +987,8 @@ export async function listInvoices(db: Db, opts: { deleted?: boolean } = {}) {
       settlementStatus: s?.status ?? null,
       remainingMinor: s?.remainingMinor ?? null,
       ksefState: r.ksef_state ?? "not_sent",
+      ksefEnvironment: r.ksef_environment ?? null,
+      ksefCancelled: r.ksef_cancelled,
       deletedAt: r.deleted_at ? new Date(r.deleted_at).toISOString() : null,
     };
   });

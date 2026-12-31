@@ -6,6 +6,7 @@ const tags = ["Invoicing"];
 const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string", maxLength, ...extra });
 const language = { type: "string", enum: ["pl", "en"] };
 const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
+const submissionEnvironment = { ...environment, description: "Environment recorded on the submission, independent of the current deployment." };
 const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
 const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
 const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
@@ -208,6 +209,8 @@ export const invoices: ModuleSpec = {
       settlementStatus: { ...nullable(ref("SettlementStatus")), description: "Null for drafts and corrections." },
       remainingMinor: nullable({ type: "integer" }),
       ksefState,
+      ksefEnvironment: nullable(submissionEnvironment),
+      ksefCancelled: { type: "boolean", description: "Delivery paused before a queued send." },
       origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
       sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
       deletedAt: { ...nullable(ref("Instant")), description: "Set on a deleted issued invoice. Only `?deleted=true` lists those." },
@@ -301,6 +304,7 @@ export const invoices: ModuleSpec = {
       ),
       ksef: object({
         state: ksefState,
+        environment: nullable(submissionEnvironment),
         ksefNumber: nullable({ type: "string" }),
         deliveryMethod: nullable({ type: "string", enum: ["automatic", "manual"] }),
         upoAvailable: { type: "boolean" },
@@ -346,7 +350,7 @@ export const invoices: ModuleSpec = {
       {
         state: ksefState,
         submissionId: ref("Uuid"),
-        environment,
+        environment: submissionEnvironment,
         deliveryMethod: { type: "string", enum: ["automatic", "manual"] },
         schema: { type: "string", example: "FA (3) 1-0E" },
         xmlSha256: { type: "string", description: "Base64 SHA-256 of the FA(3) XML." },
