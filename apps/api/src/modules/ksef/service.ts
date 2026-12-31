@@ -5,6 +5,7 @@ import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { FA3_XSD, findXmllint, validateWithXsd } from "../../../../../integrations/ksef/validate.ts";
 import { isoDate } from "../invoices/service.ts";
+import { normaliseRate } from "../invoices/nbp.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
@@ -36,6 +37,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
   const snap = inv.totals_snapshot;
   const isKor = inv.kind === "correction";
   if (isKor && !corrected) throw new Error("correction needs the corrected invoice reference");
+  if (inv.currency === "USD" && inv.fx_rate == null) throw new Error("Missing exchange rate for USD invoice");
   const t = (isKor ? snap.after : snap) as InvoiceTotals;
   const sums = (isKor ? snap.delta : snap) as { byRate: InvoiceTotals["byRate"]; grossMinor: number };
   const s = inv.seller_snapshot;
@@ -50,6 +52,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     issuePlace: inv.place_of_issue || undefined,
     saleDate: saleDate !== issueDate ? saleDate : undefined,
     currency: inv.currency as Fa3Currency,
+    exchangeRate: inv.fx_rate == null ? undefined : normaliseRate(String(inv.fx_rate)),
     reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
     splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
@@ -81,9 +84,11 @@ export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; ha
   if (inv.kind === "correction") {
     // A KOR must reference the original's KSeF number, so the original has to be accepted first.
     const [orig] = await tx`
-      select i.number, i.issue_date, k.state, k.ksef_number from invoices i
+      select i.number, i.issue_date, i.fx_rate, k.state, k.ksef_number from invoices i
       left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
     if (orig.state !== "accepted" || !orig.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number before correction", 409);
+    // A hidden correction can be restored after the original's rate has changed without changing its totals.
+    if (orig.fx_rate !== inv.fx_rate) throw fail("conflict", "Correction exchange rate differs from the accepted original", 409);
     corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
   }
   if (inv.seller_snapshot.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);

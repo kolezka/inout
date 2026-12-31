@@ -57,6 +57,17 @@ describe("FA(3) builder", () => {
     expect(() => buildFa3Xml({ ...baseInput(), grossTotal: "246.000" })).toThrow(/invalid amount/);
     expect(() => buildFa3Xml({ ...baseInput(), lines: [{ ...baseInput().lines[0]!, netAmount: "2e2" }] })).toThrow();
   });
+  test("rejects a conversion rate on PLN and invalid foreign exchange rates", () => {
+    const base = baseInput();
+    expect(() => buildFa3Xml({ ...base, exchangeRate: "3.9876" })).toThrow(/exchangeRate/);
+    const usd: Fa3Input = {
+      ...base, currency: "USD", lines: [{ ...base.lines[0]!, vatRate: "np I" }],
+      totals: [{ vatRate: "np I", net: "200.00" }], grossTotal: "200.00",
+    };
+    for (const exchangeRate of ["0", "-3", "4,1234", "3.1234567", "03.9876"]) {
+      expect(() => buildFa3Xml({ ...usd, exchangeRate })).toThrow(/exchangeRate/);
+    }
+  });
   test("multi-rate summary is ordered per schema", () => {
     const xml = buildFa3Xml({
       ...baseInput(),

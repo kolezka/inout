@@ -69,7 +69,7 @@ describe("invoicing a US company in USD, in English", () => {
   let usBuyer: string;
   let euBuyer: string;
   let plBuyer: string;
-  let sellerNip: string;
+  const sellerNip = "9256116092"; // The FA(3) NIP pattern also excludes x00 prefixes, unlike a checksum alone.
   const draft = (buyerId: string, over: Record<string, unknown> = {}) => ({
     buyerId,
     currency: "USD",
@@ -92,7 +92,6 @@ describe("invoicing a US company in USD, in English", () => {
   beforeAll(async () => {
     ctx = await setup();
     c = await loggedIn(ctx);
-    sellerNip = generateSyntheticNip();
     expect((await c.put(`${API}/seller`, { name: "Sprzedawca Testowy", nip: sellerNip, addressLine1: "ul. Testowa 1, 00-001 Warszawa", vatStatus: "vat", bankAccount: "PL61109010140000071219812874" })).status).toBe(200);
     const us = await c.post(`${API}/buyers`, { name: "Acme Inc.", countryCode: "US", taxId: "12-3456789", addressLine1: "100 Market Street", addressLine2: "San Francisco, CA 94105" });
     expect(us.status).toBe(201);
@@ -156,12 +155,38 @@ describe("invoicing a US company in USD, in English", () => {
     expect((await validateFa3(xml)).valid).toBe(true);
   });
 
+  test("a USD invoice with no saved exchange rate cannot silently omit it from a new export", async () => {
+    const inv = await issue(draft(usBuyer));
+    const [row] = await ctx.db`select * from invoices where id = ${inv.id}`;
+    expect(() => fa3InputFromInvoice({ ...row, fx_rate: null })).toThrow(/exchange rate/);
+  });
+
+  test("USD XML download preserves the issued date and the frozen rate on each line", async () => {
+    const buyer = await c.post(`${API}/buyers`, { name: "Sample LLC", countryCode: "US", taxId: "", addressLine1: "1 Main St" });
+    const item = { name: "Consulting", unit: "h", quantity: "1", unitNetPrice: "50.00", vatRate: "np I" };
+    const inv = await issue(draft(buyer.body.id, { saleDate: "2026-12-01", lines: [item, { ...item, name: "Support" }] }), {
+      fx: { rate: "3.912345", tableNo: "TEST/A", date: "2026-11-30" },
+    });
+    const url = `${API}/invoices/${inv.id}/ksef`;
+    const res = await c.get(`${url}/xml`);
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("<BrakID>1</BrakID>");
+    expect(res.body).toContain("<P_1>2026-12-01</P_1>");
+    expect(res.body).toContain("<P_13_8>100.00</P_13_8><P_15>100.00</P_15>");
+    expect(res.body.split("<P_12>np I</P_12><KursWaluty>3.912345</KursWaluty></FaWiersz>").length - 1).toBe(2);
+    expect(res.body).not.toContain("KursWalutyZ");
+    expect((await c.post(url)).status).toBe(202);
+    const [saved] = await ctx.db`select xml from ksef_submissions where invoice_id = ${inv.id}`;
+    expect(saved.xml).toBe(res.body);
+  });
+
   test("EU buyer with np II goes to FA(3) as KodUE + NrVatUE", async () => {
     const inv = await issue(draft(euBuyer, { currency: "PLN", language: "pl", lines: [{ name: "Usługa IT", unit: "h", quantity: "1", unitNetPrice: "100.00", vatRate: "np II" }] }));
     const [row] = await ctx.db`select * from invoices where id = ${inv.id}`;
     const xml = buildFa3Xml(fa3InputFromInvoice(row));
     expect(xml).toContain("<KodUE>DE</KodUE><NrVatUE>123456789</NrVatUE>");
     expect(xml).toContain("<P_13_9>100.00</P_13_9>");
+    expect(xml).not.toContain("KursWaluty");
     expect((await validateFa3(xml)).valid).toBe(true);
     const html = (await c.get(`${API}/invoices/${inv.id}/document`)).body;
     expect(html).toContain("NIP UE: DE123456789");
@@ -223,6 +248,34 @@ describe("invoicing a US company in USD, in English", () => {
     const xml = buildFa3Xml(fa3InputFromInvoice(row, { number: orig.number, issueDate: "2026-12-01" }));
     expect((await validateFa3(xml)).valid).toBe(true);
     expect(xml).toContain("<KodWaluty>USD</KodWaluty>");
+    expect(xml).toContain("<KursWaluty>3.9876</KursWaluty><StanPrzed>1</StanPrzed>");
+    expect(xml).toContain("<KursWaluty>3.9876</KursWaluty></FaWiersz>");
+  });
+
+  test("a restored correction cannot export a stale exchange rate after the original changed", async () => {
+    const orig = await issue(draft(usBuyer), { fx: { rate: "4.0123", tableNo: "TEST/A", date: "2026-11-27" } });
+    const url = `${API}/invoices/${orig.id}`;
+    const change = draft(usBuyer, { correctionReason: "Discount", lines: [{ name: "Service", unit: "h", quantity: "1", unitNetPrice: "50.00", vatRate: "np I" }] });
+    const kor = await c.post(`${url}/corrections`, change);
+    expect(kor.status).toBe(201);
+    const correction = `${API}/invoices/${kor.body.id}`;
+    expect((await c.post(`${correction}/issue`)).body.invoice.fx.rate).toBe("4.0123");
+    expect((await c.del(correction)).status).toBe(200);
+    const edit = await c.put(`${url}/issued`, { ...draft(usBuyer, { saleDate: "2026-12-01" }), version: orig.version });
+    expect(edit.body.fx.rate).toBe("3.9876");
+    expect((await c.post(`${url}/ksef`)).status).toBe(202);
+    await ctx.db`update ksef_submissions set state = 'accepted', ksef_number = '9134338650-20261201-7D28BC400001-AE', accepted_at = now() where invoice_id = ${orig.id}`;
+    expect((await c.post(`${correction}/restore`)).status).toBe(200);
+    const download = await c.get(`${correction}/ksef/xml`);
+    const send = await c.post(`${correction}/ksef`);
+    expect([download.status, send.status]).toEqual([409, 409]);
+    expect(await ctx.db`select id from ksef_submissions where invoice_id = ${kor.body.id}`).toHaveLength(0);
+
+    const restored = await c.get(correction);
+    expect((await c.put(`${correction}/issued`, { ...change, version: restored.body.version })).status).toBe(200);
+    const updated = await c.get(`${correction}/ksef/xml`);
+    expect(updated.status).toBe(200);
+    expect(updated.body).toContain("<KursWaluty>3.9876</KursWaluty><StanPrzed>1</StanPrzed>");
   });
 
   test("without NBP the owner can type the rate", async () => {
