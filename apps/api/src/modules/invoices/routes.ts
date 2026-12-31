@@ -8,7 +8,7 @@ import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import { manualReceipt } from "../ksef/manual.ts";
 import { fxReferenceDate, periodRate } from "./periodic-fx.ts";
-import { addPayment, buildPreview, fillIncomeFx, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, fillIncomeFx, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, repairCorrectionFx, restoreInvoice, updateDraft } from "./service.ts";
 import { enqueueKsef, invoiceXml, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -276,6 +276,19 @@ export function invoiceRoutes() {
     const deps = c.get("deps");
     const id = uuid(c.req.param("id"), "id");
     await restoreInvoice(deps.db, id, sourceOf(c), deps.config);
+    return c.json(await invoiceDetail(deps.db, id));
+  });
+
+  r.post("/invoices/:id/repair-fx", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    const o = obj(await c.req.json().catch(() => null));
+    if (o.notSent !== true || (o.buyerAccountsForTax !== undefined && typeof o.buyerAccountsForTax !== "boolean"))
+      throw fail("validation_failed", "Explicit review of this unsent correction is required", 400);
+    await repairCorrectionFx(deps.db, id, {
+      version: ver(o), xmlSha256: str(o, "xmlSha256", { min: 44, max: 44 })!, originalRate: str(o, "originalRate", { min: 1, max: 20 })!,
+      notSent: true, buyerAccountsForTax: o.buyerAccountsForTax,
+    }, { scope: deps.config, pdf: deps.pdf, source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id));
   });
 

@@ -106,6 +106,11 @@ export async function lockDeliveryInvoice(tx: Db, invoiceId: string) {
 
 /** A KOR carries a delta. Hidden acceptances and visible paused sends count; a hidden cancelled send does not. */
 export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | undefined> {
+  return checkedBase(tx, inv);
+}
+
+// Only a read-only receipt preview may project closure of one locked later submission.
+async function checkedBase(tx: Db, inv: any, previewClosure?: string): Promise<CorrectedRef | undefined> {
   if (inv.kind !== "correction") return;
   const [orig] = await tx`
     select o.number, o.issue_date, k.ksef_number, o.fx_rate is distinct from i.fx_rate as wrong_rate,
@@ -116,7 +121,7 @@ export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | u
         order by p.issued_at desc limit 1
       ), o.totals_snapshot) as wrong_base,
       exists (select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
-        where p.corrected_invoice_id = o.id and p.id <> i.id and (s.cancelled_at is null or p.deleted_at is null) and
+        where p.corrected_invoice_id = o.id and p.id <> i.id and s.id is distinct from ${previewClosure ?? null}::uuid and (s.cancelled_at is null or p.deleted_at is null) and
           (s.state in ('queued','submitted','needs_reconciliation') or
             (s.state = 'accepted' and (p.issued_at >= i.issued_at or s.environment <> i.environment)))) as competing
     from invoices i join invoices o on o.id = i.corrected_invoice_id and o.environment = i.environment
@@ -130,11 +135,15 @@ export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | u
 
 /** The FA(3) XML of an issued invoice row and its Base64 SHA-256, as frozen in its submission. */
 export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; hash: string }> {
-  const corrected = await correctionBase(tx, inv);
+  return renderSubmission(inv, await correctionBase(tx, inv));
+}
+
+function renderSubmission(inv: any, corrected?: CorrectedRef, format: "current" | "usd-before-kurs-waluty" = "current") {
   if (inv.seller_snapshot.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
   let xml: string;
   try {
-    xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
+    const input = fa3InputFromInvoice(inv, corrected);
+    xml = buildFa3Xml(format === "current" ? input : { ...input, exchangeRate: undefined });
   } catch (e: any) {
     if (e instanceof ApiError) throw e;
     throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
@@ -150,12 +159,33 @@ export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: s
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
   if (inv.origin === "imported" || inv.status !== "issued") throw fail("validation_failed", "XML is available only for invoices issued in this app", 400);
+  if (inv.submission_state === "closed_unaccepted") throw fail("conflict", "This delivery was closed without acceptance", 409);
   if (inv.submitted_xml && inv.submission_state !== "accepted") await correctionBase(db, inv);
 
   const xml = inv.submitted_xml ?? (await submissionXml(db, inv)).xml;
+  await validateInvoiceXml(xml);
+  return { number: inv.number, xml };
+}
+
+async function validateInvoiceXml(xml: string) {
   if (!findXmllint()) throw fail("internal", "XML schema validation is unavailable on this server", 503);
   if (!(await validateWithXsd(xml, FA3_XSD)).valid) throw fail("validation_failed", "Invoice XML does not match the FA(3) schema", 422);
-  return { number: inv.number, xml };
+}
+
+/** Evidence only, never export or enqueue this fallback. The caller has locked the issued invoice and submission. */
+export async function receiptXml(tx: Db, inv: any, frozen: string | undefined, xmlSha256: string, previewClosure?: string) {
+  const corrected = await checkedBase(tx, inv, previewClosure);
+  let xml = frozen ?? renderSubmission(inv, corrected).xml;
+  const legacyUsd = frozen == null && inv.kind === "correction" && inv.currency === "USD" && sha256Base64(xml) !== xmlSha256;
+  if (legacyUsd) {
+    // 028 was the first migration shipped after per-line USD rates. Never project this format onto new edits.
+    const [old] = await tx`select 1 from invoices i join schema_migrations m on m.version = '028_seller_review.sql'
+      where i.id = ${inv.id} and greatest(i.issued_at, i.updated_at) < m.applied_at`;
+    if (old) xml = renderSubmission(inv, corrected, "usd-before-kurs-waluty").xml;
+  }
+  if (sha256Base64(xml) !== xmlSha256) throw fail("validation_failed", "UPO does not match the exact FA(3) bytes", 422, { field: "xmlSha256" });
+  await validateInvoiceXml(xml);
+  return { xml, legacyUsd };
 }
 
 /** Caller holds invoice and submission locks, and has checked environment and seller. */
@@ -174,13 +204,16 @@ export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource
     const inv = await lockDeliveryInvoice(tx, invoiceId);
     requireEnvironment(scope, inv.environment);
     const [existing] = await tx`select id, state, delivery_method, cancelled_at, environment, session_reference, reviewed_buyer_tax from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    if (existing?.state === "closed_unaccepted") throw fail("conflict", "This delivery was closed without acceptance", 409);
     if (existing?.delivery_method === "manual") throw fail("conflict", "Manual KSeF acceptance already confirmed", 409);
     if (existing?.state === "queued" && !existing.session_reference) requireReverseChargeDecision(inv, existing.reviewed_buyer_tax);
     if (existing?.cancelled_at) {
       requireEnvironment(scope, existing.environment);
       await requireDeliverySeller(tx, inv);
       await correctionBase(tx, inv);
+      await tx`select set_config('inout.explicit_resume', ${existing.id}, true)`;
       await resumeCancelled(tx, existing.id);
+      await tx`select set_config('inout.explicit_resume', '', true)`;
     }
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
     await requireDeliverySeller(tx, inv);

@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { fail, obj, oneOf, str } from "../../../../../packages/contracts/src/index.ts";
-import { sha256Base64 } from "../../../../../integrations/ksef/crypto.ts";
+import { closeLaterCorrection, reviewableLaterCorrection } from "./later-correction.ts";
 import { findXmllint } from "../../../../../integrations/ksef/validate.ts";
 import { verifyUpo } from "../../../../../integrations/ksef/verify-upo.ts";
 import type { Deps } from "../../context.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isoDate } from "../invoices/service.ts";
-import { invoiceXml, isKsefNumberConflict, lockDeliveryInvoice } from "./service.ts";
+import { isKsefNumberConflict, lockDeliveryInvoice, receiptXml } from "./service.ts";
 
 /** Preview is advisory. Confirm repeats every check, including the invoice version and correction base. */
 export async function manualReceipt({ db, config }: Deps, invoiceId: string, input: unknown, action: "verify" | "confirm", source: EventSource) {
@@ -59,15 +59,18 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
     if (proof.sellerNip !== inv.seller_snapshot.nip || proof.invoiceNumber !== inv.number || proof.issueDate !== isoDate(inv.issue_date)) {
       throw fail("validation_failed", "UPO identifies a different invoice", 422, { field: "upoXml" });
     }
-    const { xml } = await invoiceXml(tx, invoiceId);
-    if (sha256Base64(xml) !== xmlSha256) throw fail("validation_failed", "UPO does not match the current FA(3) bytes", 422, { field: "xmlSha256" });
+    const later = await reviewableLaterCorrection(tx, inv, upoSha256);
+    if (action === "confirm") await closeLaterCorrection(tx, later, body.laterReview, invoiceId, upoSha256);
+    // Confirm uses the full base check. Any failure rolls the sibling closure back with the receipt.
+    const { xml, legacyUsd } = await receiptXml(tx, inv, existing?.xml, xmlSha256, action === "verify" ? later?.id : undefined);
     if (action === "verify") {
       const [duplicate] = await tx`select 1 from ksef_submissions where state = 'accepted' and environment = ${environment}
         and replace(ksef_number, '-', '') = ${ksefNumber.replaceAll("-", "")}`;
       if (duplicate) throw fail("conflict", "This KSeF number is already linked", 409, { field: "ksefNumber" });
-      return summary;
+      return { ...summary, ...(legacyUsd && { legacyUsd }), laterCorrection: later?.preview };
     }
 
+    if (legacyUsd !== (body.legacyUsd === true)) throw fail("conflict", "Review the historical USD format again", 409, { field: "legacyUsd" });
     const previous = existing ? { state: existing.state, cancelledAt: existing.cancelled_at, sessionReference: existing.session_reference,
       invoiceReference: existing.invoice_reference, statusCode: existing.status_code, statusDescription: existing.status_description,
       lastError: existing.last_error } : undefined;
@@ -85,7 +88,7 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
     if (existing) await tx`update jobs set state = 'done', locked_at = null, locked_by = null, last_error = null, updated_at = now()
       where dedupe_key = ${"ksef:" + sub.id}`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome, detail)
-      values (${sub.id}, 'operator', 'manual_confirmed', ${{ version, signerSha256: signer, upoSha256, xmlSha256, previous }})`;
+      values (${sub.id}, 'operator', 'manual_confirmed', ${{ version, signerSha256: signer, upoSha256, xmlSha256, previous, ...(legacyUsd && { legacyUsd }), closedSubmissionId: later?.id }})`;
     await recordEvent(tx, invoiceId, "ksef_accepted", source);
     return { ...summary, state: "accepted", submissionId: sub.id };
   }).catch((e) => {

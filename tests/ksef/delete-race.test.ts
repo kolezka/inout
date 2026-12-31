@@ -91,8 +91,8 @@ describe("deleting a queued invoice against the KSeF worker", () => {
     expect(deleted!.status).toBe(200);
     expect(gw.sent).toEqual([]);
     expect((await subOf(inv.id)).session_reference).toBeNull();
-    // The next pass ends the job without opening another session.
-    expect(await runOnce(ctx.db, gw, "w-race")).toBe(true);
+    // A late worker result cannot re-arm a cancelled job.
+    expect(await runOnce(ctx.db, gw, "w-race")).toBe(false);
     expect(gw.opened).toBe(1);
     expect(gw.sent).toEqual([]);
     expect(await jobOf(inv.subId)).toBe("done");
