@@ -322,9 +322,10 @@
   const kstate = $derived(ksef?.state ?? inv?.ksef?.state ?? "not_sent");
   const stoppedSend = $derived((kstate === "rejected" && ksef?.job?.state === "done") ||
     (kstate === "needs_reconciliation" && ksef?.statusCode === 440 && ksef.job?.state === "held"));
-  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && (ksef?.state === "not_sent" || stoppedSend));
-  const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const paused = $derived(kstate === "queued" && !!ksef?.cancelledAt);
+  const cancelledBeforeSend = $derived(paused && ksef.job?.state === "done" && !ksef.sessionReference && !ksef.invoiceReference);
+  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && (ksef?.state === "not_sent" || stoppedSend || cancelledBeforeSend));
+  const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const waitingForSeller = $derived(kstate === "queued" && !paused && !!ksef?.job?.sellerBlockedAt);
   const delayed = $derived(ksef?.job?.state === "pending" && Date.now() - Date.parse(ksef.job.runAt) > 15 * 60_000);
   const ksefStatus = $derived(paused ? "Wysyłka wstrzymana" : waitingForSeller ? "Sprawdź dane sprzedawcy" : KSEF_TEXT[kstate] ?? kstate);
@@ -373,7 +374,9 @@
       body: "Jeśli KSeF przyjął ten sam XML wysłany ręcznie, wczytaj UPO. Nie wysyłaj faktury ponownie." };
     if (kstate === "queued" && ksef?.job?.state === "held" && inv.kind === "correction") return { tone: "warn", title: "Wysyłka korekty wstrzymana",
       body: "Sprawdź stan wcześniejszych korekt. Ukrycie tej korekty anuluje kolejkę. Przywrócenie wznowi ją tylko wtedy, gdy kwoty będą zgodne z KSeF." };
-    if (paused) return { tone: "warn", title: "Wysyłka do KSeF wstrzymana", body: "Przywrócono fakturę bez wysyłki. Sprawdź środowisko i potwierdzone dane sprzedawcy przed wznowieniem." };
+    if (paused) return { tone: "warn", title: "Wysyłka do KSeF wstrzymana", body: cancelledBeforeSend
+      ? "Jeśli KSeF przyjął XML wysłany ręcznie, wczytaj UPO zamiast wznawiać wysyłkę. Przed wznowieniem sprawdź środowisko i dane sprzedawcy."
+      : "Przywrócono fakturę bez wysyłki. Sprawdź środowisko i potwierdzone dane sprzedawcy przed wznowieniem." };
     if (waitingForSeller) return { tone: "warn", title: "KSeF czeka na potwierdzenie danych", body: "Porównaj dane sprzedawcy na fakturze z danymi w ustawieniach. Wysyłka ruszy po potwierdzeniu zgodnych danych." };
     if (delayed) return { tone: "warn", title: "Opóźniona obsługa KSeF", body: "Sprawdź, czy działa usługa KSeF dla środowiska i NIP tej faktury. Nie wysyłaj jej ponownie." };
     if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
@@ -458,7 +461,7 @@
           {/if}
           {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
-          {#if paused}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
+          {#if paused}<button class="btn" disabled={busy || manual} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
           {#if kstate === "not_sent"}<button class="btn" disabled={busy || manual} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
           <button class="btn secondary" disabled={busy} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
           {#if canConfirm}

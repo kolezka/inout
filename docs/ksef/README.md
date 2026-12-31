@@ -209,13 +209,14 @@ service: no online revocation checks, trusted timestamp validation, or automatic
 - Each write locks the invoice, then the original for a correction, before inspecting any submission.
   Confirm rechecks version and XML under these locks. A concurrent edit or enqueue either wins first or
   observes acceptance. An active automatic submission, even queued, or an ambiguous failure blocks
-  confirmation. A stopped automatic rejection (`rejected` + `done`) or duplicate (`440` + `held`)
+  confirmation. A stopped automatic rejection (`rejected` + `done`), duplicate (`440` + `held`),
+  or restored pre-send cancellation (`queued` + `cancelled_at` + `done`, neither remote reference)
   can be reconciled with a trusted UPO for the same frozen bytes. This preserves the attempt history,
   archives the old references in `manual_confirmed`, and closes the existing job in the same transaction.
   There is one accepted number per environment (migration 027 rolls back on pre-existing duplicates).
   No new `ksef_sent` event or job is created. Acceptance blocks edits and operator retries.
 - A correction uses the original's accepted number from that environment, regardless of delivery method.
-  Its starting amounts must match the latest accepted state. Pending competing corrections block the
+  Its starting amounts must match the latest accepted state. Pending competing corrections, even those restored but still paused, block the
   next delta. Hide corrections newest first; restore accepted ones before issuing another correction.
   Restore of a cancelled queue entry is refused if its delta is now stale: it must not be sent or
   added to the balance. A legacy queued correction with an unsettled base is held before opening a

@@ -687,6 +687,22 @@ try {
       await layoutCheck(page, w);
       await page.screenshot(join(ART, `${mobile ? "phone" : "desktop"}-seller-hold.png`));
     }
+    if (await page.eval("!!document.querySelector('[data-testid=manual-ksef]')")) throw new Error("Active queue offers manual confirmation");
+    // The local record can return before the seller is cleared for automatic delivery.
+    await db`update ksef_submissions set cancelled_at = now() where id = ${submission.id}`;
+    await db`update jobs set state = 'done' where dedupe_key = ${"ksef:" + submission.id}`;
+    await page.reload();
+    await page.waitFor("!!document.querySelector('[data-testid=resume-ksef]')");
+    if (!await page.eval("!!document.querySelector('[data-testid=manual-ksef]')")) throw new Error("Paused invoice cannot confirm a manual upload");
+    for (const [w, h, mobile] of [[390, 844, true], [1280, 860, false]] as const) {
+      await page.viewport(w, h, mobile);
+      await layoutCheck(page, w);
+      await page.screenshot(join(ART, `ksef-paused-${w}.png`));
+    }
+    await page.click("[data-testid=manual-ksef]");
+    await page.waitFor("!!document.querySelector('dialog[open] [data-testid=upo-file]') && !!document.querySelector('[data-testid=resume-ksef]:disabled')");
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.waitFor("!!document.querySelector('[data-testid=resume-ksef]:enabled')");
     await page.click("[data-testid=delete-invoice]");
     await page.waitFor(`document.body.textContent.includes('Numer ${number} zostanie luką w numeracji')`);
     await page.click("[data-testid=confirm-ok]");

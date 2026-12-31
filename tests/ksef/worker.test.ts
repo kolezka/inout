@@ -421,13 +421,14 @@ describe("KSeF delivery", () => {
     }
     const [sub] = await ctx.db`insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64)
       values (${last}, 'test', 'FA (3) 1-0E', '<legacy/>', 'old') returning id`;
-    await ctx.db`insert into jobs (queue, payload, dedupe_key) values ('ksef', ${{ submissionId: sub.id }}, ${"ksef:" + sub.id})`;
+    await ctx.db`insert into jobs (queue, payload, dedupe_key, seller_blocked_at) values ('ksef', ${{ submissionId: sub.id }}, ${"ksef:" + sub.id}, now())`;
     expect(await runOnce(ctx.db, gw)).toBe(true);
     const opened = gw.sessions - previous;
     const status = await detail(last);
     await ctx.db`update jobs set state = 'done' where dedupe_key = ${"ksef:" + sub.id}`;
     expect(opened).toBe(0);
     expect(status.job.lastError).toContain("correction");
+    expect(status.job.sellerBlockedAt).toBeNull();
   });
 
   test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {

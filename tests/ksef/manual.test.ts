@@ -178,6 +178,48 @@ test("concurrent enqueue and confirmation have one winner; a queued submission n
   expect((await detail(`${queued.url}/ksef`)).state).toBe("queued");
 });
 
+async function restorePaused(url: string) {
+  // Restoring in another environment only brings back the local invoice. No active send remains.
+  ctx.config.ksefEnvironment = "demo";
+  try {
+    const restored = await c.post(`${url}/restore`);
+    expect(restored.status).toBe(200);
+    expect(restored.body.ksef.cancelled).toBe(true);
+  } finally { ctx.config.ksefEnvironment = "test"; }
+}
+
+test("a restored pre-send cancellation can use the matching UPO without reactivating its job", async () => {
+  const { url, invoice, verify, confirm, request } = await exported(await issue());
+  const sub = (await c.post(`${url}/ksef`)).body.submissionId;
+  expect((await c.del(url)).status).toBe(200);
+  expect((await c.post(confirm, request)).status).toBe(409);
+  await restorePaused(url);
+  expect((await c.post(verify, request)).status).toBe(200);
+  expect((await detail(`${url}/ksef`)).cancelledAt).toBeString();
+  expect((await c.post(confirm, { ...request, ...syntheticUpo(seal, { ...invoice, xml: invoice.xml + " " }) })).status).toBe(422);
+  await ctx.db`update jobs set state = 'running' where dedupe_key = ${"ksef:" + sub}`;
+  expect((await c.post(confirm, request)).status).toBe(409);
+  await ctx.db`update jobs set state = 'done' where dedupe_key = ${"ksef:" + sub}`;
+  expect((await c.post(confirm, request)).status).toBe(200);
+  expect(await detail(`${url}/ksef`)).toMatchObject({ submissionId: sub, state: "accepted", deliveryMethod: "manual", cancelledAt: null, job: { state: "done" } });
+  expect((await c.post(`${url}/ksef`)).status).toBe(409);
+  expect((await detail(url)).editable).toBe(false);
+});
+
+test("a visible paused correction blocks a competing delta, unlike a hidden cancellation", async () => {
+  const orig = await exported(await issue());
+  expect((await c.post(orig.confirm, orig.request)).status).toBe(200);
+  const first = await issue(orig.url, "75.00");
+  expect((await c.post(`${first.url}/ksef`)).status).toBe(202);
+  expect((await c.del(first.url)).status).toBe(200);
+  const next = await exported(await issue(orig.url, "60.00"));
+  await restorePaused(first.url);
+  expect((await c.post(next.confirm, next.request)).status).toBe(409);
+  expect((await c.post(`${next.url}/ksef`)).status).toBe(409);
+  expect((await c.del(next.url)).status).toBe(200);
+  expect((await c.post(`${first.url}/ksef`)).status).toBe(200);
+});
+
 test("the same number cannot be bound to two invoices in one environment", async () => {
   const first = await exported(await issue());
   const second = await exported(await issue());

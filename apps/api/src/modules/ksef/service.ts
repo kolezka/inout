@@ -93,7 +93,7 @@ export async function lockDeliveryInvoice(tx: Db, invoiceId: string) {
   return inv;
 }
 
-/** A KOR carries a delta. Hidden accepted corrections count, and another pending delta can still change its base. */
+/** A KOR carries a delta. Hidden acceptances and visible paused sends count; a hidden cancelled send does not. */
 export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | undefined> {
   if (inv.kind !== "correction") return;
   const [orig] = await tx`
@@ -105,7 +105,7 @@ export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | u
         order by p.issued_at desc limit 1
       ), o.totals_snapshot) as wrong_base,
       exists (select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
-        where p.corrected_invoice_id = o.id and p.id <> i.id and s.cancelled_at is null and
+        where p.corrected_invoice_id = o.id and p.id <> i.id and (s.cancelled_at is null or p.deleted_at is null) and
           (s.state in ('queued','submitted','needs_reconciliation') or
             (s.state = 'accepted' and (p.issued_at >= i.issued_at or s.environment <> i.environment)))) as competing
     from invoices i join invoices o on o.id = i.corrected_invoice_id and o.environment = i.environment

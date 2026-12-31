@@ -45,11 +45,13 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
           existing.upo_sha256 === upoSha256 && existing.xml_sha256_b64 === xmlSha256) {
         return { ...summary, state: "accepted", submissionId: existing.id };
       }
-      // Never take over queued, running or ambiguous sends. Only a stopped rejection or 440 is conclusive.
+      // A restored invoice may still have its pre-send cancellation. Never take over a live or ambiguous job.
       const [job] = await tx`select state from jobs where dedupe_key = ${"ksef:" + existing.id} for update`;
-      const stopped = (existing.state === "rejected" && job?.state === "done") ||
-        (existing.state === "needs_reconciliation" && existing.status_code === 440 && job?.state === "held");
-      if (!stopped || existing.environment !== environment || existing.ksef_number || existing.upo_xml || existing.cancelled_at) {
+      const stopped = existing.cancelled_at
+        ? existing.state === "queued" && job?.state === "done" && !existing.session_reference && !existing.invoice_reference
+        : (existing.state === "rejected" && job?.state === "done") ||
+          (existing.state === "needs_reconciliation" && existing.status_code === 440 && job?.state === "held");
+      if (!stopped || existing.environment !== environment || existing.ksef_number || existing.upo_xml) {
         throw fail("ksef_in_flight", "A different KSeF submission already exists", 409);
       }
       if (existing.xml_sha256_b64 !== xmlSha256) throw fail("validation_failed", "UPO differs from the frozen XML", 422, { field: "xmlSha256" });
@@ -66,7 +68,7 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
       return summary;
     }
 
-    const previous = existing ? { state: existing.state, sessionReference: existing.session_reference,
+    const previous = existing ? { state: existing.state, cancelledAt: existing.cancelled_at, sessionReference: existing.session_reference,
       invoiceReference: existing.invoice_reference, statusCode: existing.status_code, statusDescription: existing.status_description,
       lastError: existing.last_error } : undefined;
     const [sub] = await tx`
@@ -74,7 +76,7 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
         session_reference, ksef_number, upo_xml, upo_sha256, manual_submitted_at, accepted_at)
       values (${invoiceId}, ${environment}, 'manual', 'accepted', 'FA (3) 1-0E', ${xml}, ${xmlSha256},
         ${proof.sessionReference}, ${ksefNumber}, ${upoXml}, ${upoSha256}, ${proof.submittedAt}, ${acceptedAt})
-      on conflict (invoice_id) do update set delivery_method = 'manual', state = 'accepted',
+      on conflict (invoice_id) do update set delivery_method = 'manual', state = 'accepted', cancelled_at = null,
         ksef_number = excluded.ksef_number, session_reference = excluded.session_reference, invoice_reference = null,
         upo_xml = excluded.upo_xml, upo_sha256 = excluded.upo_sha256, manual_submitted_at = excluded.manual_submitted_at,
         accepted_at = excluded.accepted_at, status_code = null, status_description = null, last_error = null, updated_at = now()

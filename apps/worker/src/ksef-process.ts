@@ -292,7 +292,7 @@ async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
 
 export async function finishJob(db: Db, jobId: number, r: StepResult) {
   if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
-  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
+  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, seller_blocked_at = null, updated_at = now() where id = ${jobId}`;
   // Neither seller review nor authentication consumes the status, reconciliation or receipt budget.
   else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
     seller_blocked_at = case when ${r.next === "wait" && r.delayMs > 0} then coalesce(seller_blocked_at, now()) else null end,

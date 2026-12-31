@@ -852,7 +852,7 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Record a verified manual KSeF acceptance and freeze the invoice",
-        description: "Rechecks the receipt, reviewed number and version. Idempotent for the same evidence. A stopped rejection or 440 duplicate may be resolved for identical frozen bytes. Active or ambiguous submissions, stale corrections and reused numbers return 409. Never queues a send.",
+        description: "Rechecks the receipt, reviewed number and version. Idempotent for the same evidence. A stopped rejection, 440 duplicate or restored pre-send cancellation with a finished job may be resolved for identical frozen bytes. Active or ambiguous submissions, stale corrections and reused numbers return 409. Never queues a send.",
         operationId: "confirmManualKsefReceipt",
         parameters: [pathId()],
         requestBody: jsonBody(object({ ...receiptInput, ksefNumber: str(35, { minLength: 35 }) })),
