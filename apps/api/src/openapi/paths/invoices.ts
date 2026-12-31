@@ -37,10 +37,20 @@ const lineInput = object(
   ["unit", "lumpSumRate"],
 );
 
+const vatMethod = { type: "string", enum: ["nbp", "income"], description: "Existing VAT conversion method, not a per-invoice election. income requires accrual and uses the income date (art. 31a(2a))." };
+const servicePeriod = {
+  ...nullable(object({
+    from: ref("Date"), to: ref("Date"),
+    incomeMethod: { type: "string", enum: ["accrual", "cash", "unknown"] }, vatMethod,
+  })),
+  description: "Agreed periodic USD service on an original invoice without advances. Inclusive, at most one year; to equals saleDate. Omit to keep on edit, null to clear. Not inferred from text. Frozen with the document; FA(3) uses OkresFa.",
+};
+
 const draftFields: Record<string, Schema> = {
   buyerId: ref("Uuid"),
   issueDate: ref("Date"),
   saleDate: ref("Date"),
+  servicePeriod,
   dueDate: { ...ref("Date"), description: "YYYY-MM-DD, not before issueDate." },
   placeOfIssue: str(100, { description: "Truncated to 100 characters." }),
   paymentMethod: { type: "string", enum: ["transfer", "cash", "card"], default: "transfer" },
@@ -60,7 +70,7 @@ const draftFields: Record<string, Schema> = {
     description: "Transfer title printed by templates that show one, instead of the invoice number. Trimmed; empty, null or omitted means the number. No control characters. Not sent to KSeF.",
   },
 };
-const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "saleKind", "documentTitle", "transferTitle"];
+const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "saleKind", "servicePeriod", "documentTitle", "transferTitle"];
 const correctionReason = str(500, { minLength: 1 });
 
 const buyerInput = object(
@@ -249,14 +259,22 @@ export const invoices: ModuleSpec = {
       saleKind: { type: "string", enum: ["service", "goods"] },
       documentTitle: { ...nullable({ type: "string" }), description: "Owner's document title; null prints the default." },
       transferTitle: { ...nullable({ type: "string" }), description: "Owner's transfer title; null uses the invoice number." },
+      servicePeriod,
+      income: {
+        ...nullable(object({
+          status: { type: "string", enum: ["draft", "pending", "ready", "review"] },
+          date: nullable(ref("Date")), fx: nullable(ref("InvoiceFx")), netPlnMinor: nullable(ref("AmountMinor")),
+        })),
+        description: "Only an explicit period has income data. date is the recognition date, fx.date the actual table day. Only ready has a rate and PLN revenue. Retry pending; review cash or unknown methods separately. Amounts exclude corrections.",
+      },
       fx: { ...nullable(ref("InvoiceFx")), description: "NBP rate printed on non-PLN invoices; set at issue." },
       pln: {
         ...nullable(object({ netMinor: { type: "integer" }, vatMinor: { type: "integer" }, grossMinor: { type: "integer" } })),
-        description: "Totals in grosze at the frozen `fx` rate, rounded half up. Null when `fx` is null. Used for both the VAT and the PIT rate.",
+        description: "Totals in grosze at the frozen `fx` rate, rounded half up. Null when `fx` is null. Document amounts only, not PIT revenue.",
       },
       lumpSumTaxMinor: {
         ...nullable({ type: "integer" }),
-        description: "Estimated ryczałt in PLN grosze: each line's net (in PLN at `fx` for a foreign invoice) times its rate, rounded half away from zero per line. Null when no line has a rate, for corrections, and for a foreign invoice without `fx`.",
+        description: "Estimated ryczałt in PLN grosze: each line's net (at `income.fx` for periodic services, otherwise the historical `fx` estimate for foreign invoices) times its rate, rounded half away from zero per line. Null when no line has a rate, for corrections, or while the relevant rate is unknown.",
       },
       amountInWords: { type: "string", description: "Amount due in words in the invoice language, e.g. `dziewięć tysięcy sto sześćdziesiąt sześć USD 66/100`. Corrections use their amount due; a negative amount starts with `minus`.", example: "nine thousand one hundred sixty-six USD 66/100" },
       lines: arrayOf(ref("InvoiceLine")),
@@ -455,12 +473,13 @@ export const invoices: ModuleSpec = {
       get: {
         tags,
         summary: "Preview the NBP rate for invoice dates",
-        description: "The NBP table A mid rate the issue step would use: the last table before the earlier of sale and issue date. 503 `fx_unavailable` when NBP cannot answer.",
+        description: "The NBP table A mid rate the issue step would use: the last business day before the earlier of sale and issue date, or before saleDate for an income election. 503 `fx_unavailable` when NBP cannot answer.",
         operationId: "previewFx",
         parameters: [
           { ...query("currency", { type: "string", enum: INVOICE_CURRENCIES.filter((c) => c !== "PLN") }), required: true },
           { ...query("saleDate", ref("Date")), required: true },
           { ...query("issueDate", ref("Date")), required: true },
+          query("vatMethod", vatMethod, "For periodic services only; saleDate is the period end."),
         ],
         responses: { 200: jsonResponse(ref("InvoiceFx")), ...errors(400, 401, 503) },
       },
@@ -694,12 +713,23 @@ export const invoices: ModuleSpec = {
         responses: { 200: pdf(), ...errors(404, 503) },
       },
     },
+    "/invoicing/invoices/{id}/income-fx": {
+      post: {
+        tags,
+        summary: "Fill the missing NBP table for periodic income",
+        description: "Issued accrual periods only. Idempotent. Does not edit the document, submission or ledger. 503 if the required table is unavailable. No client-supplied rate.",
+        operationId: "fillIncomeFx",
+        parameters: [pathId()],
+        requestBody: jsonBody(object({ version })),
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409, 503) },
+      },
+    },
     "/invoicing/invoices/{id}/issue": {
       post: {
         tags,
         summary: "Issue a draft invoice",
         description:
-          "Assigns the number, freezes seller, buyer and totals snapshots and stores the hashed HTML document. Idempotent: an issued invoice returns `alreadyIssued: true`. Non-PLN invoices need an NBP rate; `fx` overrides the lookup (503 `fx_unavailable` when none is available). Production issuance needs a confirmed seller profile (403).",
+          "Assigns the number, freezes seller, buyer and totals snapshots and stores the hashed HTML document. Idempotent: an issued invoice returns `alreadyIssued: true`. Non-PLN invoices need an NBP rate; `fx` overrides the lookup (503 `fx_unavailable` when none is available). Missing separate income FX does not block issue; an elected common rate requires an NBP table and cannot be overridden manually. Production issuance needs a confirmed seller profile (403).",
         operationId: "issueInvoice",
         parameters: [pathId()],
         requestBody: {

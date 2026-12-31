@@ -3,7 +3,7 @@
   import { get, post, put, del, money, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { parseTaxId } from "../../../../../packages/domain/src/parties.ts";
-  import { formFromInvoice } from "./editor-form.ts";
+  import { bodyFromForm, formFromInvoice, isUsdService } from "./editor-form.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
 
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
@@ -26,6 +26,9 @@
   let templates = $state<any[]>([]);
   let newBuyer = $state<{ name: string; taxId: string; countryCode: string; language: string; addressLine1: string } | null>(null);
   let isCorrection = $state(false);
+  let appOriginal = $state(false);
+  const canSetPeriod = $derived((id ? appOriginal : !correctionOf) && isUsdService(d));
+  const period = $derived(canSetPeriod ? d.servicePeriod : null);
   // Editing an issued invoice that has not gone to KSeF yet: same form, it keeps its number.
   let issuedNumber = $state<string | null>(null);
 
@@ -62,13 +65,15 @@
   let fxPreviewFailed = $state(false);
   $effect(() => {
     const { currency, saleDate, issueDate } = d;
+    const vatMethod = period?.vatMethod;
     fxPreview = null;
     fxPreviewFailed = false;
-    if (isCorrection || currency === "PLN" || !saleDate || !issueDate) return;
+    if (isCorrection || currency === "PLN" || !saleDate || !issueDate || (period && !vatMethod)) return;
+    const methodQuery = vatMethod ? `&vatMethod=${vatMethod}` : "";
     let stale = false;
     const t = setTimeout(async () => {
       try {
-        const r = await get(`/invoicing/fx-preview?currency=${encodeURIComponent(currency)}&saleDate=${saleDate}&issueDate=${issueDate}`);
+        const r = await get(`/invoicing/fx-preview?currency=${encodeURIComponent(currency)}&saleDate=${saleDate}&issueDate=${issueDate}${methodQuery}`);
         if (!stale) fxPreview = r;
       } catch {
         if (!stale) fxPreviewFailed = true;
@@ -92,6 +97,7 @@
         const inv = await get(`/invoicing/invoices/${id}`);
         version = inv.version;
         isCorrection = inv.kind === "correction";
+        appOriginal = inv.kind === "vat" && inv.origin === "app";
         if (inv.status === "issued") {
           issuedNumber = inv.number;
           if (!inv.editable) error = "Tej faktury nie można już edytować, bo trafiła do KSeF albo ma korektę. Wystaw korektę.";
@@ -138,9 +144,7 @@
     e.preventDefault();
     busy = true;
     error = "";
-    // Corrections inherit currency, language, split payment and sale kind; an empty language means the buyer's default.
-    const { currency, language, splitPayment, saleKind, ...rest } = d;
-    const body = isCorrection ? rest : { ...rest, currency, splitPayment, saleKind, ...(language ? { language } : {}) };
+    const body = bodyFromForm(d, isCorrection);
     try {
       if (id && issuedNumber) {
         if (!(await ask({ title: `Zapisać zmiany w fakturze ${issuedNumber}?`, body: "Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.", ok: "Zapisz zmiany" }))) return;
@@ -157,10 +161,11 @@
         onDone(r.id);
       }
     } catch (err) {
-      error =
-        issuedNumber && err instanceof ApiFailure && (err.details as any)?.field === "issueDate"
-          ? `Data wystawienia musi zostać w okresie numeracji faktury ${issuedNumber}. Aby ją zmienić, wystaw korektę.`
-          : errorText(err);
+      const field = err instanceof ApiFailure ? (err.details as any)?.field : null;
+      if (issuedNumber && field === "issueDate") error = `Data wystawienia musi zostać w okresie numeracji faktury ${issuedNumber}. Aby ją zmienić, wystaw korektę.`;
+      else if (field === "servicePeriod") error = "Sprawdź daty okresu rozliczeniowego. Usługę trzeba rozliczać co najmniej raz w roku.";
+      else if (err instanceof ApiFailure && err.code === "fx_unavailable") error = "Nie udało się pobrać kursu NBP do dokumentu. Spróbuj ponownie później.";
+      else error = errorText(err);
     } finally {
       busy = false;
     }
@@ -234,18 +239,28 @@
             </select>
           </div>
         </div>
-        {#if d.currency !== "PLN"}<p class="group-f">Faktura w {d.currency} może mieć tylko stawki np I (usługa poza UE) lub np II (nabywca z UE, odwrotne obciążenie). Kurs NBP zostanie zamrożony przy wystawieniu.</p>
-          {#if fxPreview}<p class="group-f" data-testid="fx-preview">Kurs NBP {d.currency}: {fxRateText(fxPreview.rate)} PLN (tabela {fxPreview.tableNo}, z {plDate(fxPreview.date)})</p>
-          {:else if fxPreviewFailed}<p class="group-f" data-testid="fx-preview-failed">Nie udało się teraz pobrać kursu NBP. Spróbujemy ponownie przy wystawieniu.</p>{/if}
-        {/if}
+        {#if d.currency !== "PLN"}<p class="group-f">Na fakturze w {d.currency} możesz użyć tylko oznaczeń np I lub np II.</p>{/if}
       </section>
     {/if}
     <section>
       <div class="group-h">Daty</div>
       <div class="group">
-        <div class="row"><label for="id">Wystawienia</label><input id="id" type="date" bind:value={d.issueDate} /></div>
-        <div class="row"><label for="sd">Sprzedaży</label><input id="sd" type="date" bind:value={d.saleDate} /></div>
-        <div class="row"><label for="dd">Termin płatności</label><input id="dd" type="date" bind:value={d.dueDate} /></div>
+        <div class="row"><label for="id">Wystawienia</label><input id="id" type="date" bind:value={d.issueDate} data-testid="invoice-issue-date" /></div>
+        {#if canSetPeriod}
+          <div class="row">
+            <label for="period">Usługa okresowa</label>
+            <input id="period" type="checkbox" checked={!!period} aria-describedby="period-help" data-testid="service-period"
+              onchange={(e) => (d.servicePeriod = e.currentTarget.checked ? { from: "", incomeMethod: "", vatMethod: "" } : null)} />
+          </div>
+          <div class="row footnote sec" id="period-help">Zaznacz, jeśli umowa określa okresy rozliczeniowe i kolejne terminy płatności lub rozliczeń, a nabywca nie wpłacił zaliczki.</div>
+        {:else if d.servicePeriod}
+          <div class="row footnote sec" role="status">Zmiana waluty lub rodzaju sprzedaży usunie okres rozliczeniowy przy zapisie.</div>
+        {/if}
+        {#if period}
+          <div class="row"><label for="period-from">Początek okresu</label><input id="period-from" type="date" bind:value={period.from} required data-testid="service-period-from" /></div>
+        {/if}
+        <div class="row"><label for="sd">{period ? "Koniec okresu (data sprzedaży)" : "Sprzedaży"}</label><input id="sd" type="date" bind:value={d.saleDate} min={period?.from} required={!!period} data-testid="invoice-sale-date" /></div>
+        <div class="row"><label for="dd">Termin płatności</label><input id="dd" type="date" bind:value={d.dueDate} data-testid="invoice-due-date" /></div>
         {#if templates.length}
           <div class="row">
             <label for="tpl">Szablon</label>
@@ -257,6 +272,38 @@
         {/if}
       </div>
     </section>
+    {#if period}
+      <section>
+        <div class="group-h">Rozliczenie usługi</div>
+        <div class="group">
+          <div class="row">
+            <label for="income-method">Metoda PIT</label>
+            <select id="income-method" bind:value={period.incomeMethod} required data-testid="income-method"
+              onchange={(e) => { if (e.currentTarget.value !== "accrual" && period.vatMethod === "income") period.vatMethod = ""; }}>
+              <option value="">Wybierz…</option>
+              <option value="accrual">Memoriałowa</option>
+              <option value="cash">Kasowa</option>
+              <option value="unknown">Nie wiem</option>
+            </select>
+          </div>
+          {#if period.incomeMethod && period.incomeMethod !== "accrual"}
+            <div class="row footnote sec" role="status" data-testid="income-review">Rozlicz PIT osobno. Nie wyliczymy przychodu w PLN ani ryczałtu. Po rozpoczęciu wysyłki do KSeF nie zmienisz tu metody.</div>
+          {/if}
+          <div class="row">
+            <label for="vat-method">Kurs dokumentu</label>
+            <select id="vat-method" bind:value={period.vatMethod} required aria-describedby="vat-method-help" data-testid="vat-method">
+              <option value="">Wybierz…</option>
+              <option value="nbp">NBP (zasady ogólne)</option>
+              <option value="income" disabled={period.incomeMethod !== "accrual"}>Według PIT</option>
+            </select>
+          </div>
+        </div>
+        <p class="group-f" id="vat-method-help">NBP: zasady ogólne (art. 31a ust. 1 i 2 ustawy o VAT). „Według PIT” oznacza, że stosujesz już tę metodę (art. 31a ust. 2a). Wybór obowiązuje przez co najmniej 12 miesięcy, nie tylko dla jednej faktury.</p>
+        {#if period.vatMethod === "income"}<p class="group-f">Do wystawienia faktury potrzebna jest już opublikowana tabela NBP dla przychodu.</p>{/if}
+      </section>
+    {/if}
+    {#if fxPreview}<p class="group-f" data-testid="fx-preview">Kurs NBP do dokumentu: 1 {d.currency} = {fxRateText(fxPreview.rate)} PLN (tabela {fxPreview.tableNo} z {plDate(fxPreview.date)})</p>
+    {:else if fxPreviewFailed}<p class="group-f" data-testid="fx-preview-failed">Nie udało się pobrać kursu NBP do dokumentu. Spróbujemy ponownie przy {issuedNumber ? "zapisie zmian" : "wystawieniu"}.</p>{/if}
     {#if !isCorrection}
       <section>
         <div class="group-h">Inne</div>
@@ -312,7 +359,7 @@
       <div class="group" data-testid="preview">
         {#if preview}
           <div class="row"><span class="grow">Netto</span><span class="num">{money(preview.totals.netMinor, d.currency)}</span></div>
-          <div class="row"><span class="grow">VAT</span><span class="num">{money(preview.totals.vatMinor, d.currency)}</span></div>
+          <div class="row"><span class="grow">VAT</span><span class="num">{d.lines.every((l: any) => l.vatRate.startsWith("np")) ? "Nie podlega" : money(preview.totals.vatMinor, d.currency)}</span></div>
           <div class="row headline"><span class="grow">Brutto</span><span class="num" data-testid="gross">{money(preview.totals.grossMinor, d.currency)}</span></div>
         {:else}
           <div class="row sec">Uzupełnij pozycje, aby zobaczyć sumy.</div>

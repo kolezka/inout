@@ -87,7 +87,8 @@ Buyer snapshot gains `kind`, `taxId`, `countryCode`, `language`. Old snapshots w
   before the sale date (or issue date when earlier) and freezes it on the invoice (`fx_rate`, `fx_table_no`,
   `fx_date`). It is printed on the document and included in each FA(3) `FaWiersz/KursWaluty` for compatibility
   with the Taxpayer Application. `KursWalutyZ` is for advances and is not used. If NBP is unreachable, issuing fails with a clear error
-  and a retry; the owner can also type the rate by hand.
+  and a retry; the owner can also type the document rate by hand under the general method. For periodic services see
+  [the separate income rate and VAT election](invoice-detail-parity.md#periodic-usd-services).
 - Payments: linking a PLN ledger income to a USD invoice asks for two numbers, the PLN amount taken from the
   transaction and the USD amount it settles. `invoice_payments` gains `settled_minor` (in invoice currency).
   Settlement status uses `settled_minor`. For PLN invoices both are equal, so nothing changes for them.
