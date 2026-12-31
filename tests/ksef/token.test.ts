@@ -104,4 +104,42 @@ describe("KSeF token worker", () => {
     await expect(gateway.openSession()).rejects.toMatchObject({ message: "KSeF authentication failed", kind: "unauthorized", status: 401 });
     expect(paths).toEqual(["/v2/security/public-key-certificates", "/v2/auth/challenge", "/v2/security/public-key-certificates", "/v2/auth/ksef-token"]);
   });
+
+  test("a new login recovers from malformed and replaced MF keys without a process restart", async () => {
+    let reads = 0;
+    const ids: string[] = [];
+    const client = createKsefClient({ environment: "test", fetch: (async (input, init) => {
+      switch (new URL(String(input)).pathname) {
+        case "/v2/auth/challenge": return Response.json({ challenge: "new", timestampMs: Date.now() });
+        case "/v2/security/public-key-certificates": {
+          const cert = key("KsefTokenEncryption", `key-${++reads}`);
+          return Response.json([reads === 1 ? { ...cert, usage: null } : cert]);
+        }
+        case "/v2/auth/ksef-token":
+          ids.push(JSON.parse(String(init?.body)).publicKeyId);
+          return new Response("synthetic rejection", { status: 400 });
+        default: throw new Error("Unexpected request");
+      }
+    }) as typeof fetch });
+    for (let i = 0; i < 3; i++) await expect(client.authenticateWithKsefToken(token, nip)).rejects.toThrow();
+    expect(ids).toEqual(["key-2", "key-3"]);
+  });
+
+  test("an expired session key is refreshed mid-login unless a caller supplied a fixed key list", async () => {
+    let reads = 0;
+    const client = createKsefClient({ environment: "test", fetch: (async (input, init) => {
+      switch (new URL(String(input)).pathname) {
+        case "/v2/security/public-key-certificates": {
+          const cert = key("SymmetricKeyEncryption", `key-${++reads}`);
+          return Response.json([reads === 1 ? { ...cert, validTo: new Date(0).toISOString() } : cert]);
+        }
+        case "/v2/sessions/online": return Response.json({ referenceNumber: JSON.parse(String(init?.body)).encryption.publicKeyId });
+        default: throw new Error("Unexpected request");
+      }
+    }) as typeof fetch });
+    const expired = await client.getPublicKeys();
+    expect((await client.openOnlineSession("local")).referenceNumber).toBe("key-2");
+    await expect(client.openOnlineSession("local", { publicKeys: expired })).rejects.toThrow("no valid public key");
+    expect(reads).toBe(2);
+  });
 });

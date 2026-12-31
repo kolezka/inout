@@ -4,7 +4,7 @@ export { credentialsFromEnv, loadCredentials } from "./ksef-credentials.ts";
 import { createDb } from "../../api/src/db.ts";
 import { log } from "../../api/src/log.ts";
 import { createKsefClient, KsefError, type KsefClient, type OnlineSession } from "../../../integrations/ksef/client.ts";
-import { runOnce, type KsefGateway } from "./ksef-process.ts";
+import { AuthenticationPause, runOnce, type KsefGateway } from "./ksef-process.ts";
 import { createEnableBankingClient, enableBankingFromEnv, type EnableBankingConfig } from "../../api/src/modules/bank/enable-banking.ts";
 import { syncDue } from "../../api/src/modules/bank/sync.ts";
 import { nbpLookup } from "../../api/src/modules/invoices/nbp.ts";
@@ -17,12 +17,14 @@ export function createGateway(client: KsefClient, creds: KsefCredentials): KsefG
   const credential = prepareCredentials(creds, client.environment);
   const { nip } = credential;
   let token: { value: string; until: number } | null = null;
+  let pause: AuthenticationPause | undefined;
   const sessions = new Map<string, { session: OnlineSession; access: string }>();
 
   async function accessToken(): Promise<string> {
-    if (credential.method === "certificate") checkValidity(credential.cert);
-    if (token && token.until - Date.now() > 60_000) return token.value;
+    if (pause && Date.now() < pause.until) throw pause;
     try {
+      if (credential.method === "certificate") checkValidity(credential.cert);
+      if (token && token.until - Date.now() > 60_000) return token.value;
       const auth = credential.method === "token"
         ? await client.authenticateWithKsefToken(credential.ksefToken, nip)
         : await client.authenticateXades(credential.cert.toString(), credential.key, nip, {
@@ -34,9 +36,13 @@ export function createGateway(client: KsefClient, creds: KsefCredentials): KsefG
       return token.value;
     } catch (e) {
       // A server or transport error can include authentication material. Never persist it in job diagnostics.
-      const error = new Error("KSeF authentication failed");
-      if (e instanceof KsefError) Object.assign(error, { kind: e.kind, status: e.status });
-      throw error;
+      const error = e instanceof KsefError ? e : undefined;
+      const retryAfter = error?.retryAfterSec ?? 0;
+      const delayMs = Math.max(300_000, Number.isSafeInteger(retryAfter * 1000) ? retryAfter * 1000 : 0);
+      // One login serves every job on this worker, so the cooldown must be shared too.
+      pause = new AuthenticationPause(Date.now() + delayMs, error?.kind, error?.status);
+      log("warn", pause.message, { event: "ksef_auth_wait", status: pause.status, kind: pause.kind, delayMs });
+      throw pause;
     }
   }
 

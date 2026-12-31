@@ -265,6 +265,53 @@ describe("KSeF delivery", () => {
     expect((await detail(id)).state).toBe("accepted");
   });
 
+  for (const phase of ["queued", "reconcile", "submitted", "accepted"] as const) {
+    test(`a failed token login while ${phase} preserves the delivery budget and resumes without resending`, async () => {
+      const id = await issuedInvoice();
+      const remote = new FakeKsef();
+      if (phase === "reconcile") remote.opts.sendMode = "timeout_after_accept";
+      await send(id);
+      if (phase !== "queued") await drain(remote, phase === "accepted" ? 2 : 1);
+      const before = await detail(id);
+      const attempts = phase === "queued" ? 0 : phase === "reconcile" ? 5 : 39;
+      await ctx.db`update jobs set attempts = ${attempts} where dedupe_key = ${"ksef:" + before.submissionId}`;
+      const broken = createGateway({
+        environment: "test",
+        authenticateWithKsefToken: async () => { throw ke("unauthorized", "do-not-store", 401); },
+      } as unknown as KsefClient, { nip: remote.nip, environment: "test", ksefToken: "synthetic" });
+      await drain(broken, 1);
+      const paused = await detail(id);
+      await drain(remote);
+      expect(paused.job).toMatchObject({ state: "pending", attempts, sellerBlockedAt: null, lastError: "KSeF authentication failed" });
+      expect(paused.state).toBe(before.state);
+      expect(JSON.stringify(paused)).not.toContain("do-not-store");
+      expect(await detail(id)).toMatchObject({ state: "accepted", upoAvailable: true, job: { state: "done" } });
+      expect(remote.received).toHaveLength(1);
+    });
+  }
+
+  test("a token login rate limit delays all jobs on this gateway, not just the first one", async () => {
+    const remote = new FakeKsef();
+    const ids = [await issuedInvoice(), await issuedInvoice()];
+    for (const id of ids) await send(id);
+    let logins = 0;
+    const limited = createGateway({
+      environment: "test",
+      authenticateWithKsefToken: async () => {
+        logins++;
+        throw new KsefError({ kind: "rate_limited", status: 429, retryAfterSec: 600, operation: "auth", message: "synthetic" });
+      },
+    } as unknown as KsefClient, { nip: remote.nip, environment: "test", ksefToken: "synthetic" });
+    const start = Date.now();
+    await runOnce(ctx.db, limited);
+    await runOnce(ctx.db, limited);
+    const jobs = await Promise.all(ids.map(detail));
+    await drain(remote);
+    expect(logins).toBe(1);
+    for (const { job } of jobs) expect(Date.parse(job.runAt) - start).toBeGreaterThanOrEqual(599_000);
+    expect(remote.received).toHaveLength(2);
+  });
+
   test("slow processing and late UPO are waited for", async () => {
     const id = await issuedInvoice();
     const gw = new FakeKsef();

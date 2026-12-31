@@ -304,7 +304,11 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
   const client: KsefClient = {
     baseUrl,
     environment,
-    authChallenge: () => call("authChallenge", "POST", "/auth/challenge"),
+    authChallenge() {
+      // Reuse key material within a login, but pick up replacements even before validTo on the next one.
+      cachedKeys = undefined;
+      return call<AuthChallenge>("authChallenge", "POST", "/auth/challenge");
+    },
 
     async authenticateXades(certPem, keyPem, nip, opts) {
       const key = prepareSigningKey({ certPem, keyPem, passphrase: opts?.passphrase });
@@ -354,6 +358,8 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
 
     async getPublicKeys() {
       const keys = await call<PublicKeyCertificate[]>("getPublicKeys", "GET", "/security/public-key-certificates");
+      if (!Array.isArray(keys) || keys.some((k) => !Array.isArray(k?.usage) || typeof k.certificate !== "string" || !k.certificate))
+        throw new KsefError({ kind: "protocol", operation: "getPublicKeys", message: "invalid public key list" });
       cachedKeys = keys;
       return keys;
     },
