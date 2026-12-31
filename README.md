@@ -28,6 +28,8 @@ tests/          acceptance tests per area, e2e in a real browser
 
 ## Local development
 
+Install `xmllint` (`libxml2-utils` on Debian) for offline FA(3) invoice downloads and their tests.
+
 ```sh
 bun install --frozen-lockfile
 DEV_PG_PASSWORD=... bun run db:dev           # embedded PostgreSQL in .data/pg

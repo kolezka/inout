@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, post, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
+  import { invoiceFileName } from "../../../../../packages/domain/src/invoices.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
@@ -143,6 +144,30 @@
     }
   }
   const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`));
+
+  // Fetch first so a rejected export is shown on the invoice, not saved as a JSON file.
+  async function downloadXml() {
+    const invoice = inv;
+    busy = true;
+    error = "";
+    try {
+      const xml = await get<string>(`/invoicing/invoices/${invoice.id}/ksef/xml`);
+      const link = document.createElement("a");
+      link.download = invoiceFileName(invoice.number, "xml");
+      link.href = URL.createObjectURL(new Blob([xml], { type: "application/xml;charset=utf-8" }));
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch (e) {
+      if (e instanceof ApiFailure && e.code === "ksef_original_not_accepted") error = "Do korekty potrzebny jest numer KSeF faktury pierwotnej. InOut nie zna numerów nadanych po ręcznym wgraniu XML.";
+      else if (e instanceof ApiFailure && e.code === "conflict") error = "Korekta nie uwzględnia stanu potwierdzonego w KSeF. Sprawdź przyjęcie wcześniejszych korekt.";
+      else if (e instanceof ApiFailure && e.status === 503) error = "Serwer nie może sprawdzić zgodności XML ze schematem FA(3). Plik nie został pobrany.";
+      else if (e instanceof ApiFailure && e.code === "invoice_type_unsupported") error = "Eksport XML do KSeF nie obsługuje jeszcze sprzedawców zwolnionych z VAT.";
+      else if (e instanceof ApiFailure && e.status === 422) error = "Dane faktury nie spełniają wymagań KSeF (FA(3)). Sprawdź dane stron i pozycje faktury.";
+      else error = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
 
   // What deleting means differs: a draft is gone, an issued invoice is only hidden and keeps its number.
   function deleteText(): { title: string; body: string; ok: string } {
@@ -290,7 +315,10 @@
     }
     if (kstate === "rejected") return { tone: "bad", title: "KSeF odrzucił fakturę", body: ksef?.statusDescription ?? "Sprawdź przyczynę i wystaw korektę albo nową fakturę." };
     if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
-    if (kstate === "not_sent") return { tone: "", title: "Wyślij fakturę do KSeF", body: inv.environment === "test" ? "Środowisko testowe KSeF." : "Wysyłka do produkcyjnego KSeF." };
+    if (kstate === "not_sent") {
+      const target = inv.environment === "prod" ? "Produkcyjny KSeF." : inv.environment === "demo" ? "Środowisko demonstracyjne KSeF." : "Środowisko testowe KSeF.";
+      return { tone: "", title: "Wyślij fakturę do KSeF", body: `${target} InOut nie śledzi ręcznej wysyłki XML. Po przyjęciu pliku przez KSeF nie edytuj faktury ani nie wysyłaj jej ponownie.` };
+    }
     if (remaining > 0)
       return overdueDays
         ? { tone: "warn", title: `Czeka na płatność ${money(remaining)}`, body: `Termin minął ${overdueDays === 1 ? "wczoraj" : `${overdueDays} dni temu`}. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach.` }
@@ -365,6 +393,7 @@
           {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
+          <button class="btn secondary" disabled={busy} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
           {#if inv.kind === "vat" && remaining > 0 && !pay}<button class="btn secondary" disabled={busy} onclick={markPaid} data-testid="mark-paid">Oznacz jako zapłaconą</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" disabled={busy} onclick={duplicate} data-testid="duplicate">Wystaw podobną</button>{/if}

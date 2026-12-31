@@ -2,7 +2,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { loggedIn, setup, type Client, type TestCtx } from "../helpers.ts";
-import { generateSyntheticNip } from "../../integrations/ksef/selfsigned.ts";
 import type { InvoiceStatus } from "../../integrations/ksef/client.ts";
 import { KsefError } from "../../integrations/ksef/client.ts";
 import { runOnce, type KsefGateway } from "../../apps/worker/src/ksef-process.ts";
@@ -21,18 +20,20 @@ let buyerId: string;
 beforeAll(async () => {
   ctx = await setup();
   c = await loggedIn(ctx);
-  await c.put("/api/v1/invoicing/seller", { name: "Sprzedawca Testowy", nip: generateSyntheticNip(), addressLine1: "ul. Testowa 1, 00-001 Warszawa", vatStatus: "vat" });
-  buyerId = (await c.post("/api/v1/invoicing/buyers", { name: "Nabywca Testowy", nip: generateSyntheticNip(), addressLine1: "ul. Przykładowa 2" })).body.id;
+  await c.put("/api/v1/invoicing/seller", { name: "Sprzedawca Testowy", nip: "9256116092", addressLine1: "ul. Testowa 1, 00-001 Warszawa", vatStatus: "vat" });
+  buyerId = (await c.post("/api/v1/invoicing/buyers", { name: "Nabywca Testowy", nip: "5265877635", addressLine1: "ul. Przykładowa 2" })).body.id;
 });
 afterAll(() => ctx.close());
 
-async function issuedInvoice() {
+const service = { name: "Usługa", unit: "szt.", quantity: "2", unitNetPrice: "100.00", vatRate: "23" };
+
+async function issuedInvoice(lines = [service]) {
   const d = await c.post("/api/v1/invoicing/invoices", {
     buyerId,
     issueDate: "2026-06-01",
     saleDate: "2026-06-01",
     dueDate: "2026-06-15",
-    lines: [{ name: "Usługa", unit: "szt.", quantity: "2", unitNetPrice: "100.00", vatRate: "23" }],
+    lines,
   });
   await c.post(`/api/v1/invoicing/invoices/${d.body.id}/issue`, {});
   return d.body.id as string;
@@ -242,17 +243,46 @@ describe("KSeF delivery", () => {
     expect((await detail(id)).state).toBe("needs_reconciliation");
   });
 
-  test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {
+  test("a later correction cannot export a delta based on an unaccepted correction", async () => {
     const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    await send(id);
+    await drain(gw);
+    const invoices = "/api/v1/invoicing/invoices";
+    async function correct(price: string) {
+      const k = await c.post(`${invoices}/${id}/corrections`, {
+        buyerId, issueDate: "2026-06-02", saleDate: "2026-06-01", dueDate: "2026-06-15", correctionReason: "Rabat",
+        lines: [{ ...service, quantity: "1", unitNetPrice: price }],
+      });
+      expect((await c.post(`${invoices}/${k.body.id}/issue`, {})).status).toBe(200);
+      return k.body.id;
+    }
+    const first = await correct("100.00");
+    const second = await correct("75.00");
+    const download = `${invoices}/${second}/ksef/xml`;
+    expect((await c.get(download)).status).toBe(409);
+    await send(first);
+    expect((await c.get(download)).status).toBe(409);
+    await drain(gw);
+    const xml = await c.get(download);
+    expect(xml.status).toBe(200);
+    expect(xml.body).toContain("<P_13_1>-25.00</P_13_1>");
+  });
+
+  test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {
+    const unchanged = { ...service, name: "Druga usługa", vatRate: "8" };
+    const id = await issuedInvoice([service, unchanged]);
     const k = await c.post(`/api/v1/invoicing/invoices/${id}/corrections`, {
       buyerId,
       issueDate: "2026-06-02",
       saleDate: "2026-06-01",
       dueDate: "2026-06-15",
       correctionReason: "Rabat",
-      lines: [{ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }],
+      lines: [{ ...service, quantity: "1" }, unchanged],
     });
     await c.post(`/api/v1/invoicing/invoices/${k.body.id}/issue`, {});
+    const download = `/api/v1/invoicing/invoices/${k.body.id}/ksef/xml`;
+    expect((await c.get(download)).body.error.code).toBe("ksef_original_not_accepted");
     const early = await send(k.body.id);
     expect(early.status).toBe(409);
     expect(early.body.error.code).toBe("ksef_original_not_accepted");
@@ -263,13 +293,16 @@ describe("KSeF delivery", () => {
     const orig = await detail(id);
     expect(orig.state).toBe("accepted");
 
+    const exported = await c.get(download);
+    expect(exported.status).toBe(200);
     expect((await send(k.body.id)).status).toBe(202);
     await drain(gw);
     expect((await detail(k.body.id)).state).toBe("accepted");
     const xml = gw.received.at(-1)!.xml;
+    expect(exported.body).toBe(xml);
     expect(xml).toContain("<RodzajFaktury>KOR</RodzajFaktury><PrzyczynaKorekty>Rabat</PrzyczynaKorekty>");
     expect(xml).toContain(`<NrKSeFFaKorygowanej>${orig.ksefNumber}</NrKSeFFaKorygowanej>`);
-    expect(xml).toContain("<P_13_1>-100.00</P_13_1><P_14_1>-23.00</P_14_1><P_15>-123.00</P_15>");
+    expect(xml).toContain("<P_13_1>-100.00</P_13_1><P_14_1>-23.00</P_14_1><P_13_2>0.00</P_13_2><P_14_2>0.00</P_14_2><P_15>-123.00</P_15>");
     const { validateFa3 } = await import("../../integrations/ksef/validate.ts");
     const v = await validateFa3(xml);
     expect(v.errors).toEqual([]);

@@ -21,10 +21,11 @@ RUN apt-get update \
      && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
      && apt-get update && apt-get install -y --no-install-recommends postgresql-client-18) \
  && rm -rf /var/lib/apt/lists/*
-# Invoice PDFs: headless Chromium plus fonts covering Polish diacritics. poppler-utils reads text from received PDFs.
+# Invoice PDFs: headless Chromium plus fonts covering Polish diacritics. poppler-utils reads received PDFs.
+# xmllint from libxml2-utils checks invoice downloads against the bundled FA(3) schema offline.
 # Inter, JetBrains Mono and EB Garamond serve the gallery templates; Geist is not packaged in Debian, so it is vendored.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation2 fonts-inter fonts-jetbrains-mono fonts-ebgaramond fontconfig poppler-utils \
+ && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation2 fonts-inter fonts-jetbrains-mono fonts-ebgaramond fontconfig poppler-utils libxml2-utils \
  && rm -rf /var/lib/apt/lists/*
 COPY assets/fonts/geist /usr/local/share/fonts/geist
 RUN fc-cache -f

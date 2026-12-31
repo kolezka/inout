@@ -261,6 +261,11 @@ export function formatInvoiceNumber(s: SeriesFormat, issueDate: string, seq: num
     .join("");
 }
 
+/** Use the same safe name for HTTP attachments and downloads saved by the web app. */
+export function invoiceFileName(number: string, format: "pdf" | "html" | "xml"): string {
+  return `faktura-${number.replace(/[^A-Za-z0-9-]+/g, "_")}.${format}`;
+}
+
 export function isIsoDate(s: unknown): s is string {
   if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(s + "T00:00:00Z");

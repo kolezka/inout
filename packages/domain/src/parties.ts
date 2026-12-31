@@ -11,7 +11,8 @@ export const EU_VAT_PREFIXES = ["AT", "BE", "BG", "CY", "CZ", "DK", "EE", "FI", 
 export const EU_COUNTRIES = ["AT", "BE", "BG", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"] as const;
 
 export const vatPrefixToCountry = (p: string) => (p === "EL" ? "GR" : p === "XI" ? "GB" : p);
-export const countryToVatPrefix = (c: string) => (c === "GR" ? "EL" : c);
+/** For EU VAT buyers only: the sole EU VAT prefix with a GB address is XI. */
+export const countryToVatPrefix = (c: string) => (c === "GR" ? "EL" : c === "GB" ? "XI" : c);
 export const isEuCountry = (c: string) => (EU_COUNTRIES as readonly string[]).includes(c);
 
 export interface TaxId {

@@ -107,6 +107,21 @@ After an ambiguous failure:
    440 "Duplikat faktury" with the original KSeF number in `extensions`, so a resend cannot create a second invoice.
    Resend the same XML bytes only; a rebuilt XML with a new `DataWytworzeniaFa` has a different hash.
 
+## Manual upload
+
+On an invoice issued in InOut, **Pobierz XML do KSeF** downloads the FA(3) document without sending
+it. Use either manual upload or delivery from InOut, not both. Manual upload does not update the
+submission status in InOut or lock the invoice for editing. Do not edit or resend a manually accepted
+invoice. The XML is an invoice, not a UPO receipt.
+
+`GET /api/v1/invoicing/invoices/{id}/ksef/xml` requires an owner session. It reads the saved XML if a
+submission exists, otherwise it uses the same invoice snapshots and builder as delivery. It excludes
+drafts, imports, deleted invoices and VAT-exempt sellers. To export a new correction InOut must know
+the original's KSeF number and the last accepted amounts must match the correction's starting point.
+InOut does not receive this information from manual uploads.
+The runtime image includes `xmllint` for offline validation before download. Install `libxml2-utils` on
+Debian for local development. Without `xmllint` the download returns 503, not a structurally checked file.
+
 ## Validation
 
 `validate.ts` runs `xmllint --nonet --schema` against `schema/schemat_FA(3)_v1-0E.xsd` with
@@ -132,7 +147,7 @@ fallback is not XSD validation.
 - `auth_v2-0.xsd` does not compile in libxml2 (regex with `\b`); use `auth_v2-1.xsd` for checks.
 - Session AES key lives only in memory (`OnlineSession.sessionKey`); a crashed process cannot send more
   invoices to that session, but can still read status/UPO with a fresh access token.
-- Batch sessions, KSeF certificate enrollment, permissions, and invoice download are not implemented.
+- Batch sessions, KSeF certificate enrollment, permissions, and fetching invoices from KSeF are not implemented.
 - The repo `bunfig.toml` preloads `./tests/setup.ts`, which did not exist when this was written, so
   `bun test integrations/ksef` fails until that file exists. Workaround: `bun --config=<file without preload> test integrations/ksef`.
 

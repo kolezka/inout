@@ -168,6 +168,16 @@ describe("invoicing a US company in USD, in English", () => {
     expect(html).toContain("Odwrotne obciążenie");
   });
 
+  test("a Northern Ireland EU buyer keeps XI in the download and document, GB in the address", async () => {
+    const buyer = await c.post(`${API}/buyers`, { name: "NI Ltd", countryCode: "GB", taxId: "XI123456789", addressLine1: "1 Belfast Road" });
+    const inv = await issue(draft(buyer.body.id, { currency: "PLN", language: "pl", lines: [{ name: "Towar", unit: "szt.", quantity: "1", unitNetPrice: "100.00", vatRate: "23" }] }));
+    const xml = await c.get(`${API}/invoices/${inv.id}/ksef/xml`);
+    expect(xml.status).toBe(200);
+    expect(xml.body).toContain("<KodUE>XI</KodUE><NrVatUE>123456789</NrVatUE>");
+    expect(xml.body).toContain("<KodKraju>GB</KodKraju>");
+    expect((await c.get(`${API}/invoices/${inv.id}/document`)).body).toContain("NIP UE: XI123456789");
+  });
+
   test("a foreign buyer without a tax id is sent as BrakID", async () => {
     const b = await c.post(`${API}/buyers`, { name: "John Smith LLC", countryCode: "US", taxId: "", addressLine1: "1 Main St" });
     const inv = await issue(draft(b.body.id));
