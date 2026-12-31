@@ -158,7 +158,9 @@
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (e) {
-      if (e instanceof ApiFailure && e.code === "ksef_original_not_accepted") error = "Do pobrania XML korekty potrzebne jest potwierdzenie przyjęcia faktury pierwotnej przez KSeF.";
+      if (e instanceof ApiFailure && e.code === "ksef_original_not_accepted") error = "Do korekty potrzebny jest numer KSeF faktury pierwotnej. InOut nie zna numerów nadanych po ręcznym wgraniu XML.";
+      else if (e instanceof ApiFailure && e.code === "conflict") error = "Korekta nie uwzględnia stanu potwierdzonego w KSeF. Sprawdź przyjęcie wcześniejszych korekt.";
+      else if (e instanceof ApiFailure && e.status === 503) error = "Serwer nie może sprawdzić zgodności XML ze schematem FA(3). Plik nie został pobrany.";
       else if (e instanceof ApiFailure && e.code === "invoice_type_unsupported") error = "Eksport XML do KSeF nie obsługuje jeszcze sprzedawców zwolnionych z VAT.";
       else if (e instanceof ApiFailure && e.status === 422) error = "Dane faktury nie spełniają wymagań KSeF (FA(3)). Sprawdź dane stron i pozycje faktury.";
       else error = errorText(e);
@@ -315,7 +317,7 @@
     if (kstate === "needs_reconciliation") return { tone: "warn", title: "KSeF wymaga sprawdzenia", body: KSEF_TEXT.needs_reconciliation! };
     if (kstate === "not_sent") {
       const target = inv.environment === "prod" ? "Produkcyjny KSeF." : inv.environment === "demo" ? "Środowisko demonstracyjne KSeF." : "Środowisko testowe KSeF.";
-      return { tone: "", title: "Wyślij fakturę do KSeF", body: `${target} Wyślij z aplikacji albo wgraj XML ręcznie. InOut nie śledzi ręcznej wysyłki.` };
+      return { tone: "", title: "Wyślij fakturę do KSeF", body: `${target} InOut nie śledzi ręcznej wysyłki XML. Po przyjęciu pliku przez KSeF nie edytuj faktury ani nie wysyłaj jej ponownie.` };
     }
     if (remaining > 0)
       return overdueDays

@@ -3,7 +3,7 @@ import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
 import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
-import { validateFa3 } from "../../../../../integrations/ksef/validate.ts";
+import { FA3_XSD, findXmllint, validateWithXsd } from "../../../../../integrations/ksef/validate.ts";
 import { isoDate } from "../invoices/service.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { isReverseCharge } from "../invoices/document.ts";
@@ -83,7 +83,7 @@ export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; ha
     const [orig] = await tx`
       select i.number, i.issue_date, k.state, k.ksef_number from invoices i
       left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
-    if (orig.state !== "accepted") throw fail("ksef_original_not_accepted", "Send the original invoice to KSeF and wait for acceptance before sending its correction", 409);
+    if (orig.state !== "accepted" || !orig.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number before correction", 409);
     corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
   }
   if (inv.seller_snapshot.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
@@ -98,15 +98,28 @@ export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; ha
 
 /** Read the invoice and its frozen payload together, even if a queued invoice is being edited. */
 export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: string; xml: string }> {
+  // Each KOR carries only its delta. A hidden accepted correction still counts in KSeF, an unsent one does not.
   const [inv] = await db`
-    select i.*, k.xml as submitted_xml from invoices i
+    select i.*, k.xml as submitted_xml,
+      case when i.kind = 'correction' and k.state is distinct from 'accepted' then
+        i.totals_snapshot->'before' is distinct from coalesce((
+          select p.totals_snapshot->'after' from invoices p
+          join ksef_submissions s on s.invoice_id = p.id and s.state = 'accepted'
+          where p.corrected_invoice_id = i.corrected_invoice_id and p.issued_at < i.issued_at
+          order by p.issued_at desc limit 1
+        ), orig.totals_snapshot)
+      end as wrong_base
+    from invoices i
+    left join invoices orig on orig.id = i.corrected_invoice_id
     left join ksef_submissions k on k.invoice_id = i.id where i.id = ${invoiceId}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
   if (inv.origin === "imported" || inv.status !== "issued") throw fail("validation_failed", "XML is available only for invoices issued in this app", 400);
+  if (inv.wrong_base) throw fail("conflict", "Correction does not start from the last state accepted by KSeF", 409);
 
   const xml = inv.submitted_xml ?? (await submissionXml(db, inv)).xml;
-  if (!(await validateFa3(xml)).valid) throw fail("validation_failed", "Invoice XML does not match the FA(3) schema", 422);
+  if (!findXmllint()) throw fail("internal", "XML schema validation is unavailable on this server", 503);
+  if (!(await validateWithXsd(xml, FA3_XSD)).valid) throw fail("validation_failed", "Invoice XML does not match the FA(3) schema", 422);
   return { number: inv.number, xml };
 }
 

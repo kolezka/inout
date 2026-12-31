@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { Client, loggedIn, ORIGIN, setup, type TestCtx } from "../helpers.ts";
 import { createImportedInvoice } from "../../apps/api/src/modules/invoices/service.ts";
 import { sha256Base64 } from "../../integrations/ksef/fa3.ts";
@@ -110,7 +110,20 @@ describe("GET /invoices/:id/ksef/xml", () => {
     expect((await c.get(download(id))).status).toBe(422);
   });
 
-  test.skipIf(!findXmllint())("rejects data outside the FA(3) schema instead of downloading an invalid file", async () => {
+  test("refuses the download without an XSD validator, even if the structural check passes", async () => {
+    const { id } = await issued();
+    const which = spyOn(Bun, "which").mockReturnValue(null);
+    try {
+      expect(findXmllint()).toBeNull();
+      const res = await c.get(download(id));
+      expect(res.status).toBe(503);
+      expect(res.headers.has("content-disposition")).toBe(false);
+    } finally {
+      which.mockRestore();
+    }
+  });
+
+  test("rejects data outside the FA(3) schema instead of downloading an invalid file", async () => {
     const id = await draft();
     await ctx.db`update seller_profile set email = 'invalid' where id = 1`;
     expect((await c.post(`${invoices}/${id}/issue`)).status).toBe(200);

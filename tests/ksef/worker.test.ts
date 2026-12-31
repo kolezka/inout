@@ -243,6 +243,32 @@ describe("KSeF delivery", () => {
     expect((await detail(id)).state).toBe("needs_reconciliation");
   });
 
+  test("a later correction cannot export a delta based on an unaccepted correction", async () => {
+    const id = await issuedInvoice();
+    const gw = new FakeKsef();
+    await send(id);
+    await drain(gw);
+    const invoices = "/api/v1/invoicing/invoices";
+    async function correct(price: string) {
+      const k = await c.post(`${invoices}/${id}/corrections`, {
+        buyerId, issueDate: "2026-06-02", saleDate: "2026-06-01", dueDate: "2026-06-15", correctionReason: "Rabat",
+        lines: [{ ...service, quantity: "1", unitNetPrice: price }],
+      });
+      expect((await c.post(`${invoices}/${k.body.id}/issue`, {})).status).toBe(200);
+      return k.body.id;
+    }
+    const first = await correct("100.00");
+    const second = await correct("75.00");
+    const download = `${invoices}/${second}/ksef/xml`;
+    expect((await c.get(download)).status).toBe(409);
+    await send(first);
+    expect((await c.get(download)).status).toBe(409);
+    await drain(gw);
+    const xml = await c.get(download);
+    expect(xml.status).toBe(200);
+    expect(xml.body).toContain("<P_13_1>-25.00</P_13_1>");
+  });
+
   test("correction waits for the original, then goes out as KOR referencing its KSeF number", async () => {
     const unchanged = { ...service, name: "Druga usługa", vatRate: "8" };
     const id = await issuedInvoice([service, unchanged]);

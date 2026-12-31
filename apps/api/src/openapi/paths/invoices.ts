@@ -786,10 +786,10 @@ export const invoices: ModuleSpec = {
       get: {
         tags,
         summary: "Download the FA(3) invoice XML for manual KSeF upload",
-        description: "Returns the saved submission XML or builds it from the issued invoice snapshots. Does not queue, send or change delivery status. Drafts and imports are refused (400), as are deleted invoices and corrections awaiting acceptance of the original (409), and unsupported or invalid FA(3) data (422).",
+        description: "Returns the saved submission XML or builds it from the issued invoice snapshots. Does not queue, send or change delivery status. Refuses drafts and imports (400), deleted invoices or corrections missing the accepted base in InOut (409), and unsupported or invalid FA(3) data (422). Requires the offline XSD validator (503 if unavailable).",
         operationId: "downloadInvoiceKsefXml",
         parameters: [pathId()],
-        responses: { 200: { description: "FA(3) XML as a UTF-8 attachment", content: { "application/xml": { schema: { type: "string" } } } }, ...errors(400, 401, 404, 409, 422) },
+        responses: { 200: { description: "FA(3) XML as a UTF-8 attachment", content: { "application/xml": { schema: { type: "string" } } } }, ...errors(400, 401, 404, 409, 422, 503) },
       },
     },
     "/invoicing/invoices/{id}/ksef/upo": {
