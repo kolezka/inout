@@ -1,5 +1,6 @@
 // Offline unit tests (no network). Run: bun test integrations/ksef
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as crypto from "node:crypto";
 import { createHash, createPublicKey, createVerify, privateDecrypt, constants, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,6 +31,25 @@ describe("NIP", () => {
     expect(isValidNip("5265877635")).toBe(true);
     expect(isValidNip("5265877636")).toBe(false);
     expect(isValidNip("123")).toBe(false);
+  });
+  test("synthetic NIPs satisfy FA(3) TNrNIP as well as the checksum", async () => {
+    const invoice = baseInput();
+    // 9009132044 has a valid checksum but fails TNrNIP; 904913204 gives a remainder of 10.
+    const candidates = ["900913204", "904913204", "901913204", "910913204"];
+    const bytes = spyOn(crypto, "randomBytes").mockImplementation(() => {
+      const digits = candidates.shift();
+      if (!digits) throw new Error("Unexpected extra NIP draw");
+      return Buffer.from(Array.from(digits, Number));
+    });
+    try {
+      invoice.seller.nip = generateSyntheticNip();
+      invoice.buyer.nip = generateSyntheticNip();
+    } finally {
+      bytes.mockRestore();
+    }
+    expect(invoice.seller.nip).toBe("9019132040");
+    expect(invoice.buyer.nip).toBe("9109132049");
+    expect((await validateFa3(buildFa3Xml(invoice))).errors).toEqual([]);
   });
   test("synthetic NIPs are valid", () => {
     for (let i = 0; i < 200; i++) expect(isValidNip(generateSyntheticNip())).toBe(true);
