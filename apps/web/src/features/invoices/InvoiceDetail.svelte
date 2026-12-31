@@ -22,6 +22,13 @@
   // Deleted issued invoices stay readable until restored; nothing on them can change.
   const deleted = $derived(!!inv?.deletedAt);
   const foreign = $derived(cur !== "PLN");
+  const period = $derived(inv?.servicePeriod);
+  const income = $derived(inv?.income);
+  const legacyUsd = $derived(cur === "USD" && !period && !imported && inv?.kind === "vat");
+  const incomeReady = $derived(period?.incomeMethod === "accrual" && income?.status === "ready" && income.fx && income.netPlnMinor != null);
+  const incomePending = $derived(period?.incomeMethod === "accrual" && income?.status === "pending" && inv.status === "issued");
+  const incomeReview = $derived(period && (period.incomeMethod !== "accrual" || income?.status === "review"));
+  let incomeFxError = $state("");
   // Invoice amounts in the invoice currency; ledger amounts (transactions) stay in PLN via pln().
   const money = (m: number | null | undefined) => pln(m, cur);
 
@@ -37,20 +44,31 @@
   }
   $effect(() => {
     id;
+    incomeFxError = "";
     load();
   });
 
-  async function act(f: () => Promise<unknown>) {
+  async function act(f: () => Promise<unknown>, onError?: (e: unknown) => void) {
     busy = true;
     error = "";
     try {
       await f();
       await load();
     } catch (e) {
-      error = errorText(e);
+      if (onError) onError(e);
+      else error = errorText(e);
     } finally {
       busy = false;
     }
+  }
+
+  function retryIncomeFx() {
+    incomeFxError = "";
+    return act(() => post(`/invoicing/invoices/${id}/income-fx`, { version: inv.version }), (e) => {
+      if (e instanceof ApiFailure && e.status === 503) incomeFxError = "Kurs NBP dla przychodu nie jest jeszcze dostępny. Spróbuj ponownie później.";
+      else if (e instanceof ApiFailure && e.status === 409) incomeFxError = "Dane faktury się zmieniły. Odśwież stronę i spróbuj ponownie.";
+      else incomeFxError = errorText(e);
+    });
   }
 
   // The public URL is returned only when the link is made; it is not kept anywhere after this page.
@@ -111,8 +129,15 @@
       fxForm = null;
       await load();
     } catch (e) {
-      if (e instanceof ApiFailure && e.code === "fx_unavailable") fxForm = { message: e.message, rate: "", tableNo: "", date: "" };
-      else error = errorText(e);
+      if (e instanceof ApiFailure && e.code === "fx_unavailable") {
+        const expected = (e.details as any)?.expected;
+        if (period?.vatMethod === "income" || expected > today) {
+          error = "Nie udało się pobrać kursu do dokumentu. Spróbuj ponownie po publikacji właściwej tabeli NBP.";
+        } else {
+          const message = expected ? `Podaj dane z tabeli NBP z ${plDate(expected)}.` : "Nie udało się pobrać kursu do dokumentu. Wpisz dane z właściwej tabeli NBP.";
+          fxForm = { message, rate: "", tableNo: "", date: "" };
+        }
+      } else error = errorText(e);
     } finally {
       busy = false;
     }
@@ -124,6 +149,10 @@
     act(async () => {
       await post(`/invoicing/invoices/${id}/issue`, { fx });
       fxForm = null;
+    }, (err) => {
+      const expected = err instanceof ApiFailure && (err.details as any)?.expected;
+      if (expected && fxForm) fxForm.message = `Sprawdź dane z tabeli NBP z ${plDate(expected)}.`;
+      else error = errorText(err);
     });
   }
   async function markPaid() {
@@ -266,6 +295,7 @@
   const sellerInfo = $derived(inv?.sellerSnapshot ?? liveSeller);
   // An issued correction holds the delta as its totals; the lines table sums the state after correction.
   const hasLumpSum = $derived(!!inv?.lines?.some((l: any) => l.lumpSumRate));
+  const outsideVat = $derived(inv?.lines?.length && inv.lines.every((l: any) => l.vatRate.startsWith("np")));
   const linesTotal = $derived(inv?.totals?.after ?? inv?.totals ?? { netMinor: 0, vatMinor: 0, grossMinor: 0 });
   const SETTLE: Record<string, string> = { unpaid: "Nieopłacona", partially_paid: "Opłacona częściowo", paid: "Opłacona", nothing_due: "Brak należności" };
   const today = warsawDay(new Date());
@@ -331,6 +361,8 @@
         ? { tone: "warn", title: `Czeka na płatność ${money(remaining)}`, body: `Termin minął ${overdueDays === 1 ? "wczoraj" : `${overdueDays} dni temu`}. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach.` }
         : { tone: "", title: `Czeka na płatność ${money(remaining)}`, body: `Termin ${shortDate(inv.dueDate)}. Faktura to należność, nie wpływ. Wpływ pojawi się po dodaniu płatności.` };
     if (kstate === "queued" || kstate === "submitted") return { tone: "", title: KSEF_TEXT[kstate]!, body: "Status odświeży się sam po ponownym otwarciu. Możesz też odświeżyć teraz." };
+    if (incomePending) return { tone: "warn", title: "Brak kursu przychodu", body: "W sekcji przeliczenia na PLN możesz ponownie pobrać kurs NBP." };
+    if (incomeReview) return { tone: "warn", title: "PIT wymaga weryfikacji", body: "Sprawdź datę i kurs przychodu z księgowością." };
     return { tone: "ok", title: inv.settlement?.status === "paid" ? "Opłacona" : "Gotowe", body: "Nic więcej do zrobienia." };
   });
 </script>
@@ -411,13 +443,12 @@
 
       {#if fxForm}
         <form class="card" onsubmit={issueManualFx} style="margin-bottom:16px" data-testid="fx-form">
-          <h2 class="card-h">Kurs NBP</h2>
+          <h2 class="card-h">Kurs NBP do dokumentu</h2>
           <div class="card-b">
             <p class="error" role="alert">{fxForm.message}</p>
             <div class="field"><label for="fxr">Kurs {cur}/PLN</label><input id="fxr" inputmode="decimal" placeholder="3,9876" bind:value={fxForm.rate} required data-testid="fx-rate" /></div>
             <div class="field"><label for="fxt">Numer tabeli</label><input id="fxt" placeholder="231/A/NBP/2026" bind:value={fxForm.tableNo} required data-testid="fx-table" /></div>
             <div class="field"><label for="fxd">Data tabeli</label><input id="fxd" type="date" bind:value={fxForm.date} required data-testid="fx-date" /></div>
-            <p class="footnote sec">Kurs średni NBP z ostatniego dnia roboczego przed datą sprzedaży.</p>
             <div class="actions">
               <button class="btn" type="submit" disabled={busy} data-testid="fx-issue">Wystaw z tym kursem</button>
               <button class="btn secondary" type="button" onclick={() => (fxForm = null)}>Anuluj</button>
@@ -474,6 +505,7 @@
               <div><dt>Termin zapłaty</dt><dd class="num">{plDate(inv.dueDate)}</dd></div>
               <div><dt>Data wystawienia</dt><dd class="num">{plDate(inv.issueDate)}</dd></div>
               <div><dt>Data sprzedaży</dt><dd class="num">{plDate(inv.saleDate)}</dd></div>
+              {#if period}<div><dt>Okres rozliczeniowy</dt><dd class="num" data-testid="invoice-service-period">od {plDate(period.from)} do {plDate(period.to)}</dd></div>{/if}
             </dl>
           </section>
 
@@ -492,21 +524,17 @@
                       <td class="num">{money(l.netMinor)}</td>
                       <td class="num">{rateText(l.vatRate)}</td>
                       {#if hasLumpSum}<td class="num" data-testid="line-lump-sum-rate">{l.lumpSumRate ? `${l.lumpSumRate.replace(".", ",")}%` : ""}</td>{/if}
-                      <td class="num">{money(l.vatMinor)}</td>
+                      <td class="num">{l.vatRate.startsWith("np") ? "Nie podlega" : money(l.vatMinor)}</td>
                       <td class="num">{money(l.grossMinor)}</td>
                     </tr>
                   {/each}
                 </tbody>
                 <tfoot>
-                  <tr data-testid="lines-total"><td colspan="4"><b>Razem</b></td><td class="num">{money(linesTotal.netMinor)}</td><td></td>{#if hasLumpSum}<td></td>{/if}<td class="num">{money(linesTotal.vatMinor)}</td><td class="num">{money(linesTotal.grossMinor)}</td></tr>
+                  <tr data-testid="lines-total"><td colspan="4"><b>Razem</b></td><td class="num">{money(linesTotal.netMinor)}</td><td></td>{#if hasLumpSum}<td></td>{/if}<td class="num">{outsideVat ? "Nie podlega" : money(linesTotal.vatMinor)}</td><td class="num">{money(linesTotal.grossMinor)}</td></tr>
                 </tfoot>
               </table>
             </div>
             <dl class="desc" style="border:0;border-radius:0">
-              {#if inv.pln}
-                <div><dt>VAT w PLN</dt><dd class="num" data-testid="invoice-vat-pln">{pln(inv.pln.netMinor)}</dd></div>
-                <div><dt>PIT w PLN</dt><dd class="num" data-testid="invoice-pit-pln">{pln(inv.pln.netMinor)}</dd></div>
-              {/if}
               <div><dt>{inv.kind === "correction" ? "Suma brutto (różnica)" : "Suma brutto"}</dt><dd class="num headline" data-testid="invoice-gross">{money(inv.totals?.grossMinor)}</dd></div>
             </dl>
           </section>
@@ -520,9 +548,46 @@
               {#if inv.settlement}<div><dt>Zapłacono</dt><dd class="num" data-testid="summary-paid">{money(inv.settlement.paidMinor)}</dd></div>{/if}
               {#if inv.amountInWords}<div><dt>Słownie</dt><dd data-testid="invoice-amount-words">{inv.amountInWords}</dd></div>{/if}
               {#if inv.settlement}<div><dt>Pozostało do zapłaty</dt><dd class="num" data-testid="summary-remaining"><b>{money(remaining)}</b></dd></div>{/if}
-              {#if inv.lumpSumTaxMinor != null}<div><dt>Ryczałt do zapłaty (PLN, szacunek)</dt><dd class="num" data-testid="summary-lump-sum">{pln(inv.lumpSumTaxMinor)}</dd></div>{/if}
+              {#if inv.lumpSumTaxMinor != null && (!period || incomeReady)}
+                <div><dt>Ryczałt (szacunek)</dt><dd data-testid="summary-lump-sum"><span class="num">{pln(inv.lumpSumTaxMinor)}</span>
+                  {#if legacyUsd}<div class="footnote sec">Według dotychczasowych zasad, po kursie dokumentu. Przychód do PIT niepotwierdzony.</div>{/if}
+                </dd></div>
+              {/if}
             </dl>
           </section>
+
+          {#if inv.fx || period}
+            <section class="card mt" data-testid="fx-card">
+              <h2 class="card-h">Przeliczenie {cur} na PLN</h2>
+              <dl class="desc" style="border:0;border-radius:0">
+                {#if period}<div><dt>Metoda dla dokumentu</dt><dd data-testid="invoice-vat-method">{period.vatMethod === "income" ? "Według PIT (art. 31a ust. 2a)" : "NBP (art. 31a ust. 1 i 2)"}</dd></div>{/if}
+                {#if inv.fx}<div><dt>Kurs dokumentu</dt><dd class="num" data-testid="invoice-fx">{fxRateText(inv.fx.rate)} PLN · tabela NBP {inv.fx.tableNo} z {plDate(inv.fx.date)}</dd></div>{/if}
+                {#if inv.pln}<div><dt>Netto po kursie dokumentu</dt><dd class="num" data-testid="invoice-net-pln">{pln(inv.pln.netMinor)}</dd></div>{/if}
+                {#if period}
+                  <div><dt>Metoda PIT</dt><dd data-testid="invoice-income-method">{period.incomeMethod === "accrual" ? "Memoriałowa" : period.incomeMethod === "cash" ? "Kasowa" : "Nieustalona"}</dd></div>
+                  {#if income?.date && !incomeReview}<div><dt>Data przychodu</dt><dd class="num" data-testid="income-date">{plDate(income.date)}</dd></div>{/if}
+                  {#if incomeReady}
+                    <div><dt>Kurs przychodu</dt><dd class="num" data-testid="income-fx">{fxRateText(income.fx.rate)} PLN · tabela NBP {income.fx.tableNo} z {plDate(income.fx.date)}</dd></div>
+                    <div><dt>Przychód do PIT</dt><dd class="num" data-testid="invoice-pit-pln">{pln(income.netPlnMinor)}</dd></div>
+                  {:else if incomeReview}
+                    <div><dt>Przychód do PIT</dt><dd data-testid="income-review">Do weryfikacji. Sprawdź datę i kurs przychodu z księgowością. Nie wyliczono ryczałtu.</dd></div>
+                  {:else if incomePending}
+                    <div><dt>Przychód do PIT</dt><dd data-testid="income-pending">Czeka na kurs NBP. Do tego czasu nie wyliczymy przychodu w PLN ani ryczałtu.</dd></div>
+                  {:else if income?.status === "draft"}
+                    <div><dt>Przychód do PIT</dt><dd data-testid="income-draft">Kurs sprawdzimy przy wystawieniu faktury.</dd></div>
+                  {/if}
+                {:else if legacyUsd}
+                  <div><dt>Przychód do PIT</dt><dd data-testid="income-unconfirmed">Niepotwierdzony. Na fakturze nie określono okresu rozliczeniowego.</dd></div>
+                {/if}
+              </dl>
+              {#if incomePending && !deleted}
+                <div class="card-b">
+                  <button class="btn secondary" disabled={busy} onclick={retryIncomeFx} data-testid="income-fx-retry">Pobierz kurs przychodu</button>
+                  {#if incomeFxError}<p class="error" role="alert" data-testid="income-fx-error">{incomeFxError}</p>{/if}
+                </div>
+              {/if}
+            </section>
+          {/if}
 
           <section class="card mt" data-testid="payment-card">
             <h2 class="card-h">Płatności{#if inv.status !== "draft" && inv.settlement}<span class="num" style="font-weight:400">pozostało <b data-testid="remaining">{money(remaining)}</b></span>{/if}</h2>
@@ -561,29 +626,12 @@
             </section>
           {/if}
 
-          {#if inv.fx}
-            <section class="card mt" data-testid="fx-card">
-              <h2 class="card-h">Kurs walut</h2>
-              <div class="card-b g2">
-                {#each [["VAT", "fx-vat"], ["PIT", "fx-pit"]] as [kind, testid]}
-                  <div data-testid={testid}>
-                    <div>Kurs {kind} waluty {cur}: <b class="num">{fxRateText(inv.fx.rate)}</b></div>
-                    <div class="footnote sec">Tabela kursów średnich NBP nr {inv.fx.tableNo} z dnia {plDate(inv.fx.date)}</div>
-                  </div>
-                {/each}
-              </div>
-            </section>
-          {/if}
-
           <section class="card mt" data-testid="other-card">
             <h2 class="card-h">Inne</h2>
             <dl class="desc" style="border:0;border-radius:0">
               <div><dt>Mechanizm podzielonej płatności</dt><dd data-testid="split-payment">{inv.splitPayment ? "Tak" : "Nie"}</dd></div>
-              <div><dt>Moment obowiązku podatkowego VAT</dt><dd>w dniu sprzedaży</dd></div>
-              {#if foreign}<div><dt>Kurs waluty dla celów VAT</dt><dd>zgodny z momentem obowiązku podatkowego VAT</dd></div>{/if}
               <div><dt>Rodzaj sprzedaży</dt><dd data-testid="sale-kind">{inv.saleKind === "goods" ? "Towar" : "Usługa"}</dd></div>
               {#if inv.language === "en"}<div><dt>Język</dt><dd>angielski</dd></div>{/if}
-              {#if inv.fx}<div><dt>Kurs NBP</dt><dd class="num" data-testid="invoice-fx">{inv.fx.rate} PLN · tabela {inv.fx.tableNo} z {inv.fx.date}</dd></div>{/if}
             </dl>
           </section>
 

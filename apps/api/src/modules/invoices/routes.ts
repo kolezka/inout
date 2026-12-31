@@ -6,7 +6,8 @@ import { computeLines, invoiceFileName, InvoiceRuleError, isIsoDate, isLumpSumRa
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
-import { addPayment, buildPreview, fxReferenceDate, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
+import { fxReferenceDate, periodRate } from "./periodic-fx.ts";
+import { addPayment, buildPreview, fillIncomeFx, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
 import { enqueueKsef, invoiceXml, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -124,7 +125,10 @@ export function invoiceRoutes() {
     }
     const fx = c.get("deps").fx;
     if (!fx) throw fail("fx_unavailable", "No exchange-rate source configured", 503);
-    return c.json(await fx(currency, fxReferenceDate(dates.saleDate!, dates.issueDate!)));
+    const method = c.req.query("vatMethod");
+    if (method !== undefined && method !== "nbp" && method !== "income") throw fail("validation_failed", "Unsupported VAT method", 400, { field: "vatMethod" });
+    const before = fxReferenceDate(dates.saleDate!, dates.issueDate!, method);
+    return c.json(method ? await periodRate(before, fx) : await fx(currency, before));
   });
 
   r.get("/seller", async (c) => {
@@ -387,6 +391,14 @@ export function invoiceRoutes() {
     const fxManual = o && typeof o === "object" && o.fx ? manualFx(o.fx) : undefined;
     const res = await issueInvoice(deps.db, id, { scope: deps.config, fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
     return c.json({ ...res, invoice: await invoiceDetail(deps.db, id) });
+  });
+
+  r.post("/invoices/:id/income-fx", async (c) => {
+    const deps = c.get("deps");
+    const id = uuid(c.req.param("id"), "id");
+    const o = obj(await c.req.json().catch(() => null));
+    await fillIncomeFx(deps.db, id, ver(o), { scope: deps.config, fx: deps.fx });
+    return c.json(await invoiceDetail(deps.db, id));
   });
 
   r.post("/invoices/:id/payments", async (c) => {
