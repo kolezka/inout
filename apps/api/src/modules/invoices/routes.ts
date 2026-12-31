@@ -93,6 +93,8 @@ function templateHtml(o: Record<string, unknown>): string {
   return html;
 }
 
+const confirmationColumn = { test: "test_confirmed_at", demo: "demo_confirmed_at", prod: "confirmed_at" } as const;
+
 export function invoiceRoutes() {
   const r = new Hono<Env>();
   r.use("*", requireSession);
@@ -126,13 +128,29 @@ export function invoiceRoutes() {
   });
 
   r.get("/seller", async (c) => {
-    const [s] = await c.get("deps").db`select * from seller_profile where id = 1`;
+    const { db, config } = c.get("deps");
+    const [s] = await db`select * from seller_profile where id = 1`;
+    const column = confirmationColumn[config.ksefEnvironment];
     return c.json({
       seller: s
-        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, bankName: s.bank_name, swift: s.swift, signatoryName: s.signatory_name, incomeTaxForm: s.income_tax_form, lumpSumRate: s.lump_sum_rate ?? null, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s.confirmed_at }
+        ? { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, bankAccount: s.bank_account, bankName: s.bank_name, swift: s.swift, signatoryName: s.signatory_name, incomeTaxForm: s.income_tax_form, lumpSumRate: s.lump_sum_rate ?? null, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, logo: s.logo, confirmedAt: s[column] }
         : null,
-      environment: c.get("deps").config.ksefEnvironment,
+      revision: s?.revision ?? null,
+      environment: config.ksefEnvironment,
     });
+  });
+
+  r.post("/seller/confirm", async (c) => {
+    const { db, config } = c.get("deps");
+    const body = obj(await c.req.json().catch(() => null));
+    if (body.confirmed !== true) throw fail("validation_failed", "Explicit seller confirmation is required", 400);
+    const revision = uuid(body.revision, "revision");
+    if (body.environment !== config.ksefEnvironment) throw fail("conflict", "KSeF environment changed; reload settings", 409);
+    const column = confirmationColumn[config.ksefEnvironment];
+    const [saved] = await db`update seller_profile set ${db(column)} = coalesce(${db(column)}, now())
+      where id = 1 and revision = ${revision} returning id`;
+    if (!saved) throw fail("conflict", "Seller profile changed; review the saved data again", 409);
+    return c.json({ ok: true });
   });
 
   r.put("/seller", async (c) => {
@@ -240,7 +258,7 @@ export function invoiceRoutes() {
     if (!k) throw fail("not_found", "Invoice not found", 404);
     const d = parseDraft(o, k.kind);
     d.buyerId = uuid(d.buyerId, "buyerId");
-    await editIssuedInvoice(deps.db, id, ver(o), d, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, source: sourceOf(c) });
+    await editIssuedInvoice(deps.db, id, ver(o), d, { scope: deps.config, fx: deps.fx, source: sourceOf(c) });
     return c.json(await invoiceDetail(deps.db, id));
   });
 
@@ -252,7 +270,7 @@ export function invoiceRoutes() {
   r.post("/invoices/:id/restore", async (c) => {
     const deps = c.get("deps");
     const id = uuid(c.req.param("id"), "id");
-    await restoreInvoice(deps.db, id, sourceOf(c));
+    await restoreInvoice(deps.db, id, sourceOf(c), deps.config);
     return c.json(await invoiceDetail(deps.db, id));
   });
 
@@ -266,8 +284,8 @@ export function invoiceRoutes() {
   });
 
   r.post("/invoices/:id/duplicate", async (c) => {
-    const db = c.get("deps").db;
-    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()), sourceOf(c));
+    const { db, config } = c.get("deps");
+    const id = await duplicateInvoice(db, uuid(c.req.param("id"), "id"), isoDate(new Date()), sourceOf(c), config);
     return c.json(await invoiceDetail(db, id), 201);
   });
 
@@ -367,7 +385,7 @@ export function invoiceRoutes() {
     const id = uuid(c.req.param("id"), "id");
     const o = await c.req.json().catch(() => ({}));
     const fxManual = o && typeof o === "object" && o.fx ? manualFx(o.fx) : undefined;
-    const res = await issueInvoice(deps.db, id, { allowProduction: process.env.KSEF_ALLOW_PRODUCTION === "true", fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
+    const res = await issueInvoice(deps.db, id, { scope: deps.config, fx: deps.fx, manualFx: fxManual, source: sourceOf(c) });
     return c.json({ ...res, invoice: await invoiceDetail(deps.db, id) });
   });
 
@@ -392,7 +410,7 @@ export function invoiceRoutes() {
 
   r.post("/invoices/:id/ksef", async (c) => {
     const deps = c.get("deps");
-    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c));
+    const res = await enqueueKsef(deps.db, uuid(c.req.param("id"), "id"), sourceOf(c), deps.config);
     return c.json(res, res.created ? 202 : 200);
   });
 
@@ -453,7 +471,8 @@ export function invoiceRoutes() {
     const action = o.action;
     if (action !== "retry_reconcile" && action !== "mark_rejected_resend") throw fail("validation_failed", "Unknown operator action", 400, { field: "action" });
     const note = str(o, "note", { max: 500, min: 3 })!;
-    return c.json(await operatorAction(c.get("deps").db, uuid(c.req.param("id"), "id"), action, note));
+    const deps = c.get("deps");
+    return c.json(await operatorAction(deps.db, uuid(c.req.param("id"), "id"), action, note, deps.config));
   });
 
   return r;

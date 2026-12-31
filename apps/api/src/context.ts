@@ -13,6 +13,7 @@ export interface AppConfig {
   staticDir?: string;
   ai?: { provider: InsightsProvider; monthlyLimit: number; timeoutMs: number } | null;
   ksefEnvironment: "test" | "demo" | "prod";
+  allowKsefProduction?: boolean;
   /** iCloud share link of the InOut shortcut, shown in Settings. */
   iosShortcutUrl?: string | null;
   /** Where the server-configured AI connects, for display only. The key never leaves config. */

@@ -79,7 +79,10 @@ services:
     command: ["bun", "run", "apps/worker/src/ksef.ts"]
     environment:
       <<: *env
-      # Leave all three empty to run with KSeF delivery switched off.
+      # Worker-only runtime secrets. Bind the credential label independently of KSEF_ENV.
+      KSEF_CREDENTIALS_ENV: ${KSEF_CREDENTIALS_ENV:-}
+      KSEF_SUBJECT_IDENTIFIER_TYPE: ${KSEF_SUBJECT_IDENTIFIER_TYPE:-}
+      KSEF_SEAL_KEY_PASSPHRASE: ${KSEF_SEAL_KEY_PASSPHRASE:-}
       KSEF_NIP: ${KSEF_NIP:-}
       KSEF_SEAL_CERT_PEM: ${KSEF_SEAL_CERT_PEM:-}
       KSEF_SEAL_KEY_PEM: ${KSEF_SEAL_KEY_PEM:-}

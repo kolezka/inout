@@ -1,9 +1,37 @@
 # KSeF 2.0 integration adapter
 
-Code lives in `integrations/ksef/`. Bun built-ins and `node:crypto` only, no npm dependencies.
+The adapter lives in `integrations/ksef/`. The worker additionally parses X.509 KeyUsage with `@peculiar/asn1-x509` and `@peculiar/asn1-schema`.
 Checked against the live TEST API on 2026-11-28 (API 2.10.1, build `2.10.1-te-20261126.1`).
 
-## Sources (checked 2026-11-28)
+## Online authentication (checked 2026-12-31, offline tests only)
+
+- MF [certificate types and key profile](https://github.com/CIRFMF/ksef-api/blob/ac7de0f7e8322fb832c75b37db33003a0e7843d2/certyfikaty-KSeF.md#L15-L20): type 1 is `Authentication` (Digital Signature); type 2 is `Offline` (Non-Repudiation) for QR II. The latter cannot authenticate. [Enrollment](https://github.com/CIRFMF/ksef-api/blob/ac7de0f7e8322fb832c75b37db33003a0e7843d2/certyfikaty-KSeF.md#L102-L115) supports EC NIST P-256 (recommended) or RSA 2048.
+- The worker signs the [AuthTokenRequest](https://github.com/CIRFMF/ksef-api/blob/ac7de0f7e8322fb832c75b37db33003a0e7843d2/uwierzytelnianie.md#L125-L135), **not the invoice**. [XAdES SignedInfo](https://github.com/CIRFMF/ksef-api/blob/ac7de0f7e8322fb832c75b37db33003a0e7843d2/auth/podpis-xades.md#L40-L71): RSA PKCS#1 v1.5 SHA-256 or ECDSA SHA-256 with 64-byte `R || S` on P-256, not DER. This does not change session encryption.
+- In **Ustawienia / Sprzedawca i faktury**, save, check the displayed saved fields and environment, tick the review box, then confirm. Confirmation requires an owner session and same-origin request. A stale revision or environment returns 409. Every save clears all reviews. Only the PROD stamp (`confirmed_at`) authorizes production; confirmation does not configure credentials, enable production or create a submission.
+- The API and worker both require `KSEF_ENV=prod` plus `KSEF_ALLOW_PRODUCTION=true` for production. Use separate deployments, databases and secret bundles per environment. The seller profile itself is shared within a database. Jobs, including recovery, must match the worker environment and context NIP. Before a new production send, the current confirmed seller must match the frozen seller identity, address, email, tax status and account at the durable send claim, after authentication. Presentation-only changes (e.g. logo) require another confirmation but not another invoice. A profile change after the claim cannot recall an in-flight send. A queued job waits if confirmation is missing; a matching re-confirmation can resume an already queued job. An in-flight job still reconciles instead of being sent again. Restoring a deleted invoice always restores the local record; if delivery is not allowed, the existing cancelled submission needs an explicit resume after review.
+
+### Worker secrets
+
+Choose **one** source. Prefer a secret manager mounting files read-only at `KSEF_SECRETS_DIR`, readable only by the worker (container UID 10001). Never put material in a shared `.env`, build arguments, source, uploads, database, logs or chat. For platforms with worker-only runtime secret injection, use the equivalent independent secret variables:
+
+| File | Worker-only variable | Contents |
+| --- | --- | --- |
+| `environment` | `KSEF_CREDENTIALS_ENV` | Origin of the bundle: `test`, `demo` or `prod`. Set independently of the deployment target. |
+| `subject-identifier-type` | `KSEF_SUBJECT_IDENTIFIER_TYPE` | Optional [MF identity mode](https://github.com/CIRFMF/ksef-api/blob/ac7de0f7e8322fb832c75b37db33003a0e7843d2/uwierzytelnianie.md#L65-L87): `certificateSubject` by default; `certificateFingerprint` only when authorized by fingerprint. No automatic fallback. |
+| `nip` | `KSEF_NIP` | 10-digit seller context NIP, not necessarily the identity on the certificate |
+| `seal-cert.pem` | `KSEF_SEAL_CERT_PEM` | PEM leaf certificate, type 1 |
+| `seal-key.pem` | `KSEF_SEAL_KEY_PEM` | Matching encrypted PKCS#8 PEM (`ENCRYPTED PRIVATE KEY`) |
+| `seal-key.passphrase` | `KSEF_SEAL_KEY_PASSPHRASE` | Separate secret; one final LF/CRLF is removed from the file only |
+
+A label is an operator assertion, not proof of issuance. Do not relabel or reuse credentials from another environment. MF verifies trust, status and rights for the context. Chain verification is forced on DEMO and PROD. Only the legacy self-issued TEST fixture may omit the label and use a clear key. Older unencrypted or unlabelled non-test bundles fail closed. No source configured disables KSeF; incomplete, mixed, mismatched, expired or unusable credentials disable KSeF before polling and produce a sanitized startup error. The worker exits 2 unless it can continue a configured bank sync independently. Rotate all files together, then restart the worker with approval.
+
+Stop old workers before changing versions: they do not scope claims by environment. Apply migration `028_seller_review.sql` before starting the API and worker. It clears legacy production stamps because they do not prove review of a saved revision. Review pending jobs before confirming the seller. Keep the migration on rollback; old saves still invalidate reviews. Do not start an old worker against mixed queues or type 1 bundles. Keep delivery disabled until compatible workers and independently approved credentials are ready.
+
+The worker uses native keys (Bun documentation, `node:crypto` compatibility) and the [Node signing API](https://github.com/nodejs/node/blob/ce7aaf1cee78b8cf0ce17364260535c418d3ed26/doc/api/crypto.md#L4240) for `ieee-p1363`.
+
+Offline verification: `KSEF_LIVE=0 bun test tests/ksef integrations/ksef` with OpenSSL and `xmlsec1` installed. Synthetic local certificates and fake HTTP exercise signing and rejection; they do not establish acceptance by MF.
+
+## Historical integration sources (checked 2026-11-28)
 
 - OpenAPI, TEST: https://api-test.ksef.mf.gov.pl/docs/v2/openapi.json (server `https://api-test.ksef.mf.gov.pl/v2`)
 - Extended docs: https://github.com/CIRFMF/ksef-api (`uwierzytelnianie.md`, `sesja-interaktywna.md`, `auth/podpis-xades.md`, `api-changelog.md`)
@@ -21,15 +49,14 @@ Checked against the live TEST API on 2026-11-28 (API 2.10.1, build `2.10.1-te-20
 | demo | `https://api-demo.ksef.mf.gov.pl/v2`  |
 | prod | `https://api.ksef.mf.gov.pl/v2`       |
 
-`createKsefClient({ environment: "prod" })` throws unless `allowProduction: true` is passed. A production
-hostname with a non-prod environment also throws. Only TEST was exercised; DEMO/PROD URLs come from the docs.
+`createKsefClient({ environment: "prod" })` throws unless `allowProduction: true` is passed. A base URL other than the official endpoint of the selected environment also throws. Redirects are rejected. Only TEST was exercised; DEMO/PROD URLs come from the docs.
 
 ## Endpoints used
 
 | Step | Method + path | Notes |
 | --- | --- | --- |
 | Challenge | `POST /auth/challenge` | returns `challenge`, `timestamp`, `timestampMs` |
-| XAdES auth | `POST /auth/xades-signature?verifyCertificateChain=false` | body `application/xml`, signed `AuthTokenRequest` (ns `http://ksef.mf.gov.pl/auth/token/2.0`); 202 with `referenceNumber` + `authenticationToken` |
+| XAdES auth | `POST /auth/xades-signature` (`verifyCertificateChain=true` outside TEST) | body `application/xml`, signed `AuthTokenRequest` (ns `http://ksef.mf.gov.pl/auth/token/2.0`); 202 with `referenceNumber` + `authenticationToken` |
 | KSeF-token auth | `POST /auth/ksef-token` | `encryptedToken` = RSA-OAEP-SHA256(`token|timestampMs`) with the `KsefTokenEncryption` key. Implemented, not exercised live |
 | Auth status | `GET /auth/rev2/{ref}` | Bearer = authenticationToken. `GET /auth/{ref}` is deprecated, sunset 2027-06-15 |
 | Redeem | `POST /auth/token/redeem` | one time only; access token ~15 min, refresh token 7 days |
@@ -45,11 +72,11 @@ hostname with a non-prod environment also throws. Only TEST was exercised; DEMO/
 | Session UPO | `GET /sessions/{sessionRef}/upo/{upoRef}` | |
 | Metadata | `POST /invoices/query/metadata` | `subjectType` + `dateRange {dateType, from, to}`; results include `invoiceHash` |
 
-## Authentication (TEST)
+## Historical RSA seal test (TEST)
 
 `selfsigned.ts` builds an RSA-2048 self-signed certificate that mimics a qualified company seal: subject
 `C=PL, O=<name>, organizationIdentifier(2.5.4.97)=VATPL-<NIP>, CN=<name>`, no givenName/surname.
-`xades.ts` builds an enveloped XAdES-BES signature (rsa-sha256, exc-c14n, references to the document with the
+For this fixture, `xades.ts` builds an enveloped XAdES-BES signature (rsa-sha256, exc-c14n, references to the document with the
 enveloped transform and to `SignedProperties`, SigningCertificate = SHA-256 cert digest + IssuerSerial). The same
 layout as the official C# client.
 
@@ -157,8 +184,6 @@ fallback is not XSD validation.
 - Session AES key lives only in memory (`OnlineSession.sessionKey`); a crashed process cannot send more
   invoices to that session, but can still read status/UPO with a fresh access token.
 - Batch sessions, KSeF certificate enrollment, permissions, and fetching invoices from KSeF are not implemented.
-- The repo `bunfig.toml` preloads `./tests/setup.ts`, which did not exist when this was written, so
-  `bun test integrations/ksef` fails until that file exists. Workaround: `bun --config=<file without preload> test integrations/ksef`.
 
 ## Round trip CLI
 

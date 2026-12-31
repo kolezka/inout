@@ -8,12 +8,15 @@ import { runOnce, type KsefGateway } from "../../apps/worker/src/ksef-process.ts
 let ctx: TestCtx;
 let c: Client;
 let buyerId: string;
+const sellerNip = generateSyntheticNip();
 
 const line = (price: string) => ({ name: "Usługa", unit: "szt.", quantity: "1", unitNetPrice: price, vatRate: "23" });
 const body = (price: string) => ({ buyerId, issueDate: "2026-06-01", saleDate: "2026-06-01", dueDate: "2026-06-15", paymentMethod: "transfer", lines: [line(price)] });
 
 /** Records what reached KSeF; hooks run inside the worker step, between its reads and writes. */
 class HookedKsef implements KsefGateway {
+  readonly environment = "test";
+  readonly nip = sellerNip;
   sent: string[] = [];
   onOpen: () => Promise<void> = async () => {};
   onSend: () => Promise<void> = async () => {};
@@ -53,7 +56,7 @@ const subOf = async (id: string) => (await ctx.db`select state, xml, xml_sha256_
 beforeAll(async () => {
   ctx = await setup();
   c = await loggedIn(ctx);
-  await c.put("/api/v1/invoicing/seller", { name: "Sprzedawca", nip: generateSyntheticNip(), addressLine1: "ul. Testowa 1", vatStatus: "vat" });
+  await c.put("/api/v1/invoicing/seller", { name: "Sprzedawca", nip: sellerNip, addressLine1: "ul. Testowa 1", vatStatus: "vat" });
   buyerId = (await c.post("/api/v1/invoicing/buyers", { name: "Nabywca", nip: generateSyntheticNip(), addressLine1: "ul. Inna 2" })).body.id;
 });
 afterAll(() => ctx.close());

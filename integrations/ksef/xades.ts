@@ -2,13 +2,14 @@
 // Every signed fragment is emitted already in Exclusive XML Canonicalization (exc-c14n) form, so the bytes we
 // hash are exactly what a verifier gets after canonicalizing the parsed document. That only holds for XML we
 // generate ourselves (buildAuthTokenRequestXml); do not feed arbitrary XML into signEnveloped.
-import { createHash, createSign, X509Certificate } from "node:crypto";
+import { constants, createHash, createPrivateKey, sign, X509Certificate, type KeyObject } from "node:crypto";
 
 const NS_DS = "http://www.w3.org/2000/09/xmldsig#";
 const NS_XADES = "http://uri.etsi.org/01903/v1.3.2#";
 const ALG_EXC_C14N = "http://www.w3.org/2001/10/xml-exc-c14n#";
 const ALG_ENVELOPED = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 const ALG_RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+const ALG_ECDSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const ALG_SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256";
 const TYPE_SIGNED_PROPS = "http://uri.etsi.org/01903#SignedProperties";
 export const AUTH_NS = "http://ksef.mf.gov.pl/auth/token/2.0";
@@ -63,8 +64,35 @@ export function issuerNameDotNet(cert: X509Certificate): string {
 
 export interface SignOptions {
   certPem: string;
-  keyPem: string;
+  keyPem: string | KeyObject;
+  passphrase?: string;
   signingTime?: Date;
+}
+
+function signingMaterial({ certPem, keyPem, passphrase }: SignOptions) {
+  let cert: X509Certificate;
+  try {
+    cert = new X509Certificate(certPem);
+  } catch {
+    throw new Error("Invalid KSeF certificate");
+  }
+  let key: KeyObject;
+  try {
+    key = typeof keyPem === "string" ? createPrivateKey({ key: keyPem, passphrase }) : keyPem;
+  } catch {
+    throw new Error("Invalid KSeF private key or passphrase");
+  }
+  if (key?.type !== "private") throw new Error("Expected a KSeF private key");
+  const rsa = key.asymmetricKeyType === "rsa" && (key.asymmetricKeyDetails?.modulusLength ?? 0) >= 2048;
+  const ec = key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails?.namedCurve === "prime256v1";
+  if (!rsa && !ec) throw new Error("Unsupported KSeF signing key: expected RSA >= 2048 bits or EC P-256");
+  if (!cert.checkPrivateKey(key)) throw new Error("KSeF private key does not match certificate");
+  return { cert, key, algorithm: ec ? ALG_ECDSA_SHA256 : ALG_RSA_SHA256 };
+}
+
+/** Validate the signing pair once at startup and retain only the private KeyObject, not its PEM or passphrase. */
+export function prepareSigningKey(opts: SignOptions): KeyObject {
+  return signingMaterial(opts).key;
 }
 
 /** Signs a canonical-form XML document with an enveloped XAdES-BES signature appended as the root's last child. */
@@ -72,7 +100,7 @@ export function signEnveloped(canonicalXml: string, opts: SignOptions): string {
   if (canonicalXml.startsWith("<?xml")) throw new Error("signEnveloped expects canonical XML without declaration");
   const closeIdx = canonicalXml.lastIndexOf("</");
   if (closeIdx < 0) throw new Error("no root closing tag");
-  const cert = new X509Certificate(opts.certPem);
+  const { cert, key, algorithm } = signingMaterial(opts);
   const certB64 = cert.raw.toString("base64");
   const certDigest = sha256b64(cert.raw);
   const serialDec = BigInt("0x" + cert.serialNumber).toString(10);
@@ -104,16 +132,22 @@ export function signEnveloped(canonicalXml: string, opts: SignOptions): string {
   const signedInfo =
     `<ds:SignedInfo ${dsNs}>` +
     `<ds:CanonicalizationMethod Algorithm="${ALG_EXC_C14N}"></ds:CanonicalizationMethod>` +
-    `<ds:SignatureMethod Algorithm="${ALG_RSA_SHA256}"></ds:SignatureMethod>` +
+    `<ds:SignatureMethod Algorithm="${algorithm}"></ds:SignatureMethod>` +
     `<ds:Reference URI=""><ds:Transforms>${t(ALG_ENVELOPED)}${t(ALG_EXC_C14N)}</ds:Transforms>` +
     `<ds:DigestMethod Algorithm="${ALG_SHA256}"></ds:DigestMethod><ds:DigestValue>${docDigest}</ds:DigestValue></ds:Reference>` +
     `<ds:Reference Type="${TYPE_SIGNED_PROPS}" URI="#${spId}"><ds:Transforms>${t(ALG_EXC_C14N)}</ds:Transforms>` +
     `<ds:DigestMethod Algorithm="${ALG_SHA256}"></ds:DigestMethod><ds:DigestValue>${spDigest}</ds:DigestValue></ds:Reference>` +
     `</ds:SignedInfo>`;
 
-  const signer = createSign("RSA-SHA256");
-  signer.update(signedInfo);
-  const sigValue = signer.sign(opts.keyPem).toString("base64");
+  let sigValue: string;
+  try {
+    // XMLDSig ECDSA encodes fixed-width r || s, not the ASN.1 DER used by default.
+    sigValue = sign("sha256", Buffer.from(signedInfo), algorithm === ALG_ECDSA_SHA256
+      ? { key, dsaEncoding: "ieee-p1363" }
+      : { key, padding: constants.RSA_PKCS1_PADDING }).toString("base64");
+  } catch {
+    throw new Error("KSeF XAdES signing failed");
+  }
 
   const signature =
     `<ds:Signature ${dsNs} Id="${sigId}">` +

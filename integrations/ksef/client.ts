@@ -1,14 +1,15 @@
 // KSeF API 2.0 client (TEST/DEMO/PROD). Bun built-ins + node:crypto only.
-import { buildAuthTokenRequestXml, signEnveloped, type AuthContextIdentifier } from "./xades.ts";
+import type { KeyObject } from "node:crypto";
+import { buildAuthTokenRequestXml, prepareSigningKey, signEnveloped, type AuthContextIdentifier } from "./xades.ts";
 import { encryptInvoice, generateSessionKey, rsaOaepSha256Encrypt, type SessionKey } from "./crypto.ts";
 
 export type KsefEnvironment = "test" | "demo" | "prod";
 
-export const KSEF_BASE_URLS: Record<KsefEnvironment, string> = {
+export const KSEF_BASE_URLS: Readonly<Record<KsefEnvironment, string>> = Object.freeze({
   test: "https://api-test.ksef.mf.gov.pl/v2",
   demo: "https://api-demo.ksef.mf.gov.pl/v2",
   prod: "https://api.ksef.mf.gov.pl/v2",
-};
+});
 
 export const FA3_FORM_CODE = { systemCode: "FA (3)", schemaVersion: "1-0E", value: "FA" } as const;
 
@@ -170,9 +171,10 @@ export function isInvoiceStatusTerminal(code: number): boolean {
 
 export interface KsefClientOptions {
   environment: KsefEnvironment;
+  /** If supplied, must match the official endpoint of the selected environment. */
   baseUrl?: string;
   fetch?: typeof fetch;
-  /** Required for environment "prod" or a production base URL. */
+  /** Required for environment "prod". */
   allowProduction?: boolean;
   timeoutMs?: number;
 }
@@ -182,7 +184,7 @@ export interface KsefClient {
   readonly environment: KsefEnvironment;
   authChallenge(): Promise<AuthChallenge>;
   /** Builds AuthTokenRequest for the challenge, signs it (XAdES-BES) and submits it. Returns the auth operation. */
-  authenticateXades(certPem: string, keyPem: string, nip: string, opts?: { verifyCertificateChain?: boolean }): Promise<AuthInit>;
+  authenticateXades(certPem: string, keyPem: string | KeyObject, nip: string, opts?: { passphrase?: string; verifyCertificateChain?: boolean; subjectIdentifierType?: "certificateSubject" | "certificateFingerprint" }): Promise<AuthInit>;
   submitXadesSignedXml(signedXml: string, opts?: { verifyCertificateChain?: boolean }): Promise<AuthInit>;
   authenticateWithKsefToken(ksefToken: string, nip: string): Promise<AuthInit>;
   getAuthStatus(auth: AuthInit): Promise<AuthStatus>;
@@ -212,23 +214,18 @@ export interface KsefClient {
   findSessionInvoiceByHash(accessToken: string, sessionRef: string, invoiceHashB64: string): Promise<InvoiceStatus | null>;
 }
 
-function isProductionUrl(u: string): boolean {
-  try {
-    return new URL(u).hostname === "api.ksef.mf.gov.pl";
-  } catch {
-    return false;
-  }
-}
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function createKsefClient(options: KsefClientOptions): KsefClient {
   const environment = options.environment;
-  const baseUrl = (options.baseUrl ?? KSEF_BASE_URLS[environment]).replace(/\/+$/, "");
-  if ((environment === "prod" || isProductionUrl(baseUrl)) && options.allowProduction !== true) {
+  if (typeof environment !== "string" || !Object.hasOwn(KSEF_BASE_URLS, environment)) throw new Error("Unknown KSeF environment");
+  const baseUrl = KSEF_BASE_URLS[environment];
+  if (options.baseUrl !== undefined && options.baseUrl.replace(/\/+$/, "") !== baseUrl) {
+    throw new Error("KSeF base URL does not match the selected environment");
+  }
+  if (environment === "prod" && options.allowProduction !== true) {
     throw new Error("KSeF production requires allowProduction: true");
   }
-  if (environment !== "prod" && isProductionUrl(baseUrl)) throw new Error("production base URL with non-prod environment");
   const doFetch = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? 30_000;
 
@@ -252,7 +249,7 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
     }
     let res: Response;
     try {
-      res = await doFetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
+      res = await doFetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     } catch (cause) {
       const kind = classifyFetchFailure(cause);
       throw new KsefError({ kind, operation, message: `${operation}: ${kind} (${(cause as Error)?.message ?? cause})`, cause });
@@ -310,16 +307,17 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
     authChallenge: () => call("authChallenge", "POST", "/auth/challenge"),
 
     async authenticateXades(certPem, keyPem, nip, opts) {
+      const key = prepareSigningKey({ certPem, keyPem, passphrase: opts?.passphrase });
       const ch = await client.authChallenge();
-      const xml = buildAuthTokenRequestXml({ challenge: ch.challenge, context: { type: "Nip", value: nip } });
-      return client.submitXadesSignedXml(signEnveloped(xml, { certPem, keyPem }), opts);
+      const xml = buildAuthTokenRequestXml({ challenge: ch.challenge, context: { type: "Nip", value: nip }, subjectIdentifierType: opts?.subjectIdentifierType });
+      return client.submitXadesSignedXml(signEnveloped(xml, { certPem, keyPem: key }), { verifyCertificateChain: opts?.verifyCertificateChain });
     },
 
     submitXadesSignedXml: (signedXml, opts) =>
       call("authenticateXades", "POST", "/auth/xades-signature", {
         body: signedXml,
         contentType: "application/xml",
-        query: { verifyCertificateChain: String(opts?.verifyCertificateChain ?? false) },
+        query: { verifyCertificateChain: String(environment !== "test" || opts?.verifyCertificateChain === true) },
       }),
 
     async authenticateWithKsefToken(ksefToken, nip) {

@@ -278,7 +278,7 @@ export const invoices: ModuleSpec = {
         upoAvailable: { type: "boolean" },
         sentAt: { ...nullable(ref("Instant")), description: "When the invoice was queued for KSeF." },
         acceptedAt: nullable(ref("Instant")),
-        cancelled: { type: "boolean", description: "A queued submission stopped by deleting the invoice before the worker picked it up. Restoring the invoice queues it again." },
+        cancelled: { type: "boolean", description: "A queued submission stopped by deleting the invoice before the worker picked it up. Restoring queues it again only when the environment and seller allow delivery." },
       }),
       attachments: arrayOf(ref("InvoiceAttachment")),
       share: {
@@ -331,8 +331,8 @@ export const invoices: ModuleSpec = {
         upoSha256: nullable({ type: "string" }),
         lastError: nullable({ type: "string" }),
         operatorNote: nullable({ type: "string" }),
-        cancelledAt: { ...nullable(ref("Instant")), description: "Set while the submission is cancelled because its invoice is deleted." },
-        job: nullable(object({ state: { type: "string" }, attempts: { type: "integer" }, runAt: ref("Instant"), lastError: nullable({ type: "string" }) })),
+        cancelledAt: { ...nullable(ref("Instant")), description: "Set while delivery remains cancelled, including after a local-only restore." },
+        job: nullable(object({ state: { type: "string" }, attempts: { type: "integer" }, runAt: ref("Instant"), sellerBlockedAt: nullable(ref("Instant")), lastError: nullable({ type: "string" }) })),
         attempts: arrayOf(
           object({ kind: { type: "string" }, outcome: { type: "string" }, detail: nullable({ type: "object", additionalProperties: true }), at: ref("Instant") }),
         ),
@@ -378,7 +378,7 @@ export const invoices: ModuleSpec = {
         summary: "Get the seller profile",
         operationId: "getSellerProfile",
         responses: {
-          200: jsonResponse(object({ seller: nullable(ref("SellerProfile")), environment: { ...environment, description: "KSeF environment new invoices are created for." } })),
+          200: jsonResponse(object({ seller: nullable(ref("SellerProfile")), revision: nullable(ref("Uuid")), environment: { ...environment, description: "KSeF environment new invoices are created for." } })),
           ...errors(401),
         },
       },
@@ -409,6 +409,16 @@ export const invoices: ModuleSpec = {
           ),
         ),
         responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403) },
+      },
+    },
+    "/invoicing/seller/confirm": {
+      post: {
+        tags,
+        summary: "Confirm the saved seller profile as its owner",
+        description: "Review the current saved revision and environment first. Edits invalidate all confirmations. Does not enable production or queue invoices.",
+        operationId: "confirmSellerProfile",
+        requestBody: jsonBody(object({ confirmed: { type: "boolean", enum: [true] }, revision: ref("Uuid"), environment })),
+        responses: { 200: jsonResponse(ref("Ok")), ...errors(400, 401, 403, 409) },
       },
     },
     "/invoicing/numbering": {
@@ -533,7 +543,7 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Restore a deleted invoice",
         description:
-          "Clears the delete and records a `restored` event. A KSeF submission the delete cancelled is queued again with the XML frozen at issue. A correction cannot be restored while the invoice it corrects is deleted (409 `invoice_deleted`). Restoring an invoice that is not deleted changes nothing.",
+          "Clears the delete and records a `restored` event. A cancelled KSeF submission resumes only if the environment and seller allow it; otherwise it stays cancelled until explicitly queued. A correction cannot be restored while the invoice it corrects is deleted (409 `invoice_deleted`). Restoring an invoice that is not deleted changes nothing.",
         operationId: "restoreInvoice",
         parameters: [pathId()],
         responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409) },
@@ -568,7 +578,7 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Create a draft like this invoice (Wystaw podobną)",
         description:
-          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, document title, split payment and sale kind (not the transfer title) into a new draft in the same environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
+          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, document title, split payment and sale kind (not the transfer title) into a new draft in the same environment. Refused with 403 outside the enabled environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
         operationId: "duplicateInvoice",
         parameters: [pathId("id", "The invoice to copy.")],
         responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 404, 409) },
@@ -772,7 +782,7 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Queue the invoice for KSeF delivery",
-        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
+        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
         parameters: [pathId()],
         responses: {

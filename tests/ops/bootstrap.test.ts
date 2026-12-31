@@ -1,5 +1,6 @@
 // Behaviour the Coolify stack relies on: owner bootstrap from env, KSeF secrets from env, idle worker without secrets.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { join } from "node:path";
 import { freshDb } from "../helpers.ts";
 import { migrate } from "../../scripts/migrate.ts";
@@ -57,6 +58,18 @@ describe("deploy bootstrap", () => {
     expect(credentialsFromEnv({})).toBeNull();
     expect(credentialsFromEnv({ KSEF_NIP: " 123 ", KSEF_SEAL_CERT_PEM: "c", KSEF_SEAL_KEY_PEM: "k" })).toEqual({ nip: "123", certPem: "c", keyPem: "k" });
     expect(() => credentialsFromEnv({ KSEF_NIP: "123" })).toThrow(/KSEF_SEAL_CERT_PEM/);
+  });
+
+  test("invalid KSeF credentials disable only delivery when banking is configured", async () => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const r = await run(["apps/worker/src/ksef.ts"], { DATABASE_URL: url, KSEF_NIP: "123", ENABLE_BANKING_APP_ID: "local",
+      ENABLE_BANKING_PRIVATE_KEY: privateKey.export({ format: "pem", type: "pkcs8" }).toString() }, 1000);
+    if (r.code === null) r.p.kill("SIGTERM");
+    await r.p.exited;
+    expect(r.code).toBeNull();
+    const out = await new Response(r.p.stdout).text();
+    expect(out).toContain('"ksef":false,"bankSync":true');
+    expect(out).not.toContain("PRIVATE KEY");
   });
 
   test("worker with partial credentials exits 2 with a clear message", async () => {

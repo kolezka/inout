@@ -10,4 +10,5 @@ backups
 ops/secrets
 **/*.pem
 **/*.key
+**/*.passphrase
 tests

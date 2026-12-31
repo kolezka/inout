@@ -1,3 +1,4 @@
+import { confirmedSnapshot, environmentEnabled, requireEnvironment, sellerSnap, type KsefScope } from "./seller.ts";
 import { createHash } from "node:crypto";
 import { recordEvent, listEvents, type EventSource } from "./events.ts";
 import type { Db } from "../../db.ts";
@@ -29,7 +30,7 @@ import { renderInvoiceHtml, type FxInfo, type PartySnapshot } from "./document.t
 import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { submissionXml } from "../ksef/service.ts";
+import { resumeCancelled, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -324,10 +325,10 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
   });
 }
 
-/** Undoes a delete. A KSeF submission the delete cancelled is queued again with its frozen XML. */
-export async function restoreInvoice(db: Db, id: string, source: EventSource) {
+/** Undoes a delete. A local restore must succeed even when resuming delivery is not allowed. */
+export async function restoreInvoice(db: Db, id: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, corrected_invoice_id, deleted_at, environment, seller_snapshot from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (!inv.deleted_at) return;
     if (inv.corrected_invoice_id) {
@@ -335,20 +336,15 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource) {
       if (orig.deleted_at) throw fail("invoice_deleted", "The corrected invoice is deleted; restore it first", 409);
     }
     await tx`update invoices set deleted_at = null where id = ${id}`;
-    const [sub] = await tx`select id, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
-    if (sub?.cancelled_at) {
-      await tx`update ksef_submissions set cancelled_at = null, updated_at = now() where id = ${sub.id}`;
-      await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + sub.id}`;
-      await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${sub.id}, 'operator', 'requeued')`;
+    const [sub] = await tx`select id, environment, cancelled_at from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
+      && (inv.environment !== "prod" || await confirmedSnapshot(tx, inv.seller_snapshot))) {
+      await resumeCancelled(tx, sub.id);
     }
     await recordEvent(tx, id, "restored", source);
   });
 }
 
-function sellerSnap(s: any): PartySnapshot {
-  return { name: s.name, nip: s.nip, addressLine1: s.address_line1, addressLine2: s.address_line2, countryCode: s.country_code, bankAccount: s.bank_account, email: s.email, vatStatus: s.vat_status, exemptionBasis: s.exemption_basis, ...(s.logo ? { logo: s.logo } : {}),
-    ...(s.bank_name ? { bankName: s.bank_name } : {}), ...(s.swift ? { swift: s.swift } : {}), ...(s.signatory_name ? { signatoryName: s.signatory_name } : {}) };
-}
 // Domestic snapshots keep exactly the old shape, so documents and XML of Polish buyers do not change.
 function buyerSnap(b: any): PartySnapshot {
   const base = { name: b.name, nip: b.nip, addressLine1: b.address_line1, addressLine2: b.address_line2, countryCode: b.country_code, email: b.email };
@@ -428,7 +424,7 @@ export function isoDate(d: any): string {
 }
 
 export interface IssueOptions {
-  allowProduction: boolean;
+  scope: KsefScope;
   source: EventSource;
   /** NBP lookup for non-PLN invoices. */
   fx?: FxLookup;
@@ -513,13 +509,12 @@ export async function issueInvoice(db: Db, id: string, opts: IssueOptions) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
+    requireEnvironment(opts.scope, inv.environment);
     if (inv.status === "issued") return { id, number: inv.number, alreadyIssued: true };
-    const [seller] = await tx`select * from seller_profile where id = 1`;
+    const [seller] = await tx`select * from seller_profile where id = 1 for share`;
     if (!seller) throw fail("validation_failed", "Set up the seller profile before issuing", 400);
-    if (inv.environment === "prod") {
-      if (!opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
-      if (!seller.confirmed_at) throw fail("forbidden", "The seller profile must be confirmed by the owner before production issuance", 403);
-    }
+    if (inv.environment === "prod" && !seller.confirmed_at)
+      throw fail("forbidden", "The seller profile must be confirmed by the owner before production issuance", 403);
     const prep = await prepareDocument(tx, inv, seller, opts);
 
     // Series and counter are read under the environment lock, so a numbering change or another
@@ -578,7 +573,7 @@ export async function issuedEditBlocker(tx: Db, inv: any, lock: boolean): Promis
  * Edit of an issued invoice not yet sent to KSeF. Keeps the number, issue time and seller snapshot;
  * buyer, dates and lines come from the payload. The document, its hash and a queued FA(3) XML are rebuilt.
  */
-export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "allowProduction" | "fx" | "source">) {
+export async function editIssuedInvoice(db: Db, id: string, version: number, d: DraftInput, opts: Pick<IssueOptions, "scope" | "fx" | "source">) {
   return db.begin(async (tx) => {
     const [inv] = await tx`select * from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
@@ -588,7 +583,7 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
     const blocked = await issuedEditBlocker(tx, inv, true);
     if (blocked) throw fail("invoice_frozen", blocked, 409);
     if (inv.version !== version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
-    if (inv.environment === "prod" && !opts.allowProduction) throw fail("forbidden", "Production issuance is disabled in this deployment", 403);
+    requireEnvironment(opts.scope, inv.environment);
 
     // The format and reset that made the number, frozen at issue; the series may have changed since.
     const numbering: SeriesFormat = { format: inv.number_format, reset: inv.number_reset };
@@ -814,10 +809,11 @@ export async function invoiceDetail(db: Db, id: string) {
 }
 
 /** "Wystaw podobną": a new draft like an app-issued VAT invoice, dated today, keeping its payment term in days. */
-export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource): Promise<string> {
+export async function duplicateInvoice(db: Db, id: string, today: string, source: EventSource, scope: KsefScope): Promise<string> {
   const [inv] = await db`select * from invoices where id = ${id}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   refuseDeleted(inv);
+  requireEnvironment(scope, inv.environment);
   if (inv.kind !== "vat") throw fail("invoice_type_unsupported", "A correction cannot be duplicated; duplicate the original invoice", 409);
   if (inv.origin === "imported") throw fail("invoice_type_unsupported", "This invoice was issued outside the app and cannot be duplicated", 409);
   const lines = await loadLines(db, id);
