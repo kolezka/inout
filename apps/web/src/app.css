@@ -240,6 +240,8 @@ button.stat:hover { border-color: var(--primary-bd); }
 .chip.warn:not(.on) { border-color: var(--warn-bd); color: var(--warn); background: var(--warn-bg); }
 
 /* Invoice list: filter row, active filter tags, pager */
+.invoice-number { display: block; overflow-wrap: anywhere; }
+.badge.ksef-status { display: inline-block; white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .toolbar.filters { gap: 12px; align-items: flex-end; }
 .fl { display: flex; flex-direction: column; gap: 4px; flex: 1 1 160px; min-width: 0; font-size: 12px; line-height: 20px; color: var(--t2); }
 .fl select { min-height: 32px; padding: 4px 8px; border: 1px solid var(--bd); border-radius: 6px; background: var(--card); color: var(--t1); font-size: 14px; }
@@ -377,6 +379,7 @@ dialog.modal::backdrop { background: var(--mask); }
 }
 
 @media (max-width: 899px) {
+  .filters .fl { flex-basis: 40%; }
   .steps { flex-direction: column; align-items: stretch; }
   .step::after { display: none; }
   .picker span { min-width: 104px; }

@@ -752,6 +752,8 @@ try {
     await page.click(".chip", "Usunięte");
     await page.waitFor(`location.hash === '#invoices?f=deleted' && document.querySelector('[data-testid=deleted-row]')?.textContent.includes('${number}')`);
     await page.click("[data-testid=restore-row]");
+    await page.waitFor("document.body.textContent.includes('może wznowić wysyłkę do KSeF TEST')");
+    await page.click("[data-testid=confirm-ok]");
     await page.waitFor("document.querySelector('[data-testid=invoice-list]')?.textContent.includes('Brak usuniętych faktur.')");
     await page.click(".chip", "Wszystkie");
     await page.waitFor(`document.querySelector('[data-testid=invoice-list]')?.textContent.includes('${number}')`);

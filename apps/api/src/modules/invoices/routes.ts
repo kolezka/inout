@@ -8,7 +8,7 @@ import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
 import { manualReceipt } from "../ksef/manual.ts";
 import { fxReferenceDate, periodRate } from "./periodic-fx.ts";
-import { addPayment, buildPreview, fillIncomeFx, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
+import { addPayment, buildPreview, fillIncomeFx, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, INVOICE_PAGE_SIZE, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
 import { enqueueKsef, invoiceXml, ksefDetail, operatorAction } from "../ksef/service.ts";
 import { openReceivables } from "../ledger/service.ts";
 import { BUILTIN_ID, isBuiltinId, checkTemplate, createTemplate, getTemplate, installGalleryTemplate, listTemplates, saveTemplate, setDefaultTemplate } from "./templates.ts";
@@ -224,11 +224,17 @@ export function invoiceRoutes() {
   });
 
   r.get("/invoices", async (c) => {
-    const db = c.get("deps").db;
+    const { db, config } = c.get("deps");
     const deleted = c.req.query("deleted");
+    const cursor = c.req.query("before");
+    const before = cursor === undefined ? undefined : uuid(cursor, "before");
     if (deleted !== undefined && deleted !== "true" && deleted !== "false") throw fail("validation_failed", "deleted must be true or false", 400, { field: "deleted" });
-    const [invoices, receivables] = await Promise.all([listInvoices(db, { deleted: deleted === "true" }), openReceivables(db)]);
-    return c.json({ invoices, openReceivables: receivables });
+    const [invoices, receivables] = await Promise.all([
+      listInvoices(db, { deleted: deleted === "true", before }),
+      before ? undefined : openReceivables(db),
+    ]);
+    const nextBefore = invoices.length === INVOICE_PAGE_SIZE ? invoices.at(-1)!.id : null;
+    return c.json({ invoices, nextBefore, openReceivables: receivables, activeKsefEnvironment: config.ksefEnvironment });
   });
 
   r.post("/invoices", async (c) => {
@@ -240,7 +246,11 @@ export function invoiceRoutes() {
     return c.json(await invoiceDetail(deps.db, id), 201);
   });
 
-  r.get("/invoices/:id", async (c) => c.json(await invoiceDetail(c.get("deps").db, uuid(c.req.param("id"), "id"))));
+  r.get("/invoices/:id", async (c) => {
+    const { db, config } = c.get("deps");
+    const invoice = await invoiceDetail(db, uuid(c.req.param("id"), "id"));
+    return c.json({ ...invoice, activeKsefEnvironment: config.ksefEnvironment });
+  });
 
   r.put("/invoices/:id", async (c) => {
     const deps = c.get("deps");
