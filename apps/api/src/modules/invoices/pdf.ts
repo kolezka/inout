@@ -96,8 +96,13 @@ export function chromiumPdf(chrome = process.env.CHROME_PATH ?? "/usr/bin/chromi
       ws.addEventListener("error", () => rej(new Error("cannot connect to chromium")), { once: true });
     });
     pid = proc.pid;
-    proc.exited.then(() => (started = null));
-    ws.addEventListener("close", () => (started = null));
+    // A killed browser's socket may close after its replacement has started.
+    const owner = started;
+    const clear = () => {
+      if (started === owner) started = null;
+    };
+    proc.exited.then(clear);
+    ws.addEventListener("close", clear);
     return { cdp: new Cdp(ws), proc, dir };
   };
 

@@ -296,10 +296,10 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
   });
 
   // Only advance time on a warm browser. Startup and recovery use the real clock.
-  async function renderWithElapsedTime(ms: number) {
+  async function renderWithElapsedTime(ms: number, renderer: PdfRenderer = pdf) {
     jest.useFakeTimers();
     try {
-      const pending = pdf.render("<p>pending</p>");
+      const pending = renderer.render("<p>pending</p>");
       // Let the queue arm the deadline before Chromium can reply over the socket.
       await Promise.resolve();
       jest.advanceTimersByTime(ms);
@@ -328,6 +328,49 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
     expect(new TextDecoder().decode(ok.slice(0, 5))).toBe("%PDF-");
     expect(pdf.pid()).not.toBeNull();
     expect(pdf.pid()).not.toBe(first);
+  });
+
+  test.serial("a late close from the timed-out browser cannot orphan its replacement", async () => {
+    const renderer = chromiumPdf(chrome);
+    const NativeSocket = globalThis.WebSocket;
+    const closed = Promise.withResolvers<void>();
+    let first: WebSocket | undefined;
+    let second: WebSocket | undefined;
+    // Deliver the old socket's close while the replacement is still connecting.
+    globalThis.WebSocket = class extends NativeSocket {
+      constructor(...args: ConstructorParameters<typeof NativeSocket>) {
+        super(...args);
+        if (first) {
+          second = this;
+          first.dispatchEvent(new CloseEvent("close"));
+        } else {
+          first = this;
+          this.addEventListener("close", (event) => {
+            event.stopImmediatePropagation();
+            closed.resolve();
+          }, { once: true });
+        }
+      }
+    };
+    try {
+      await renderer.render("<p>warm</p>");
+      const oldPid = renderer.pid()!;
+      await expect(renderWithElapsedTime(10_000, renderer)).rejects.toMatchObject({ status: 503, message: "PDF rendering timed out" });
+      expect(() => process.kill(oldPid, 0)).toThrow();
+      await closed.promise;
+      const bytes = await renderer.render("<p>after</p>");
+      expect(new TextDecoder().decode(bytes.slice(0, 5))).toBe("%PDF-");
+      const newPid = renderer.pid()!;
+      expect(newPid).not.toBe(oldPid);
+      expect(process.kill(newPid, 0)).toBe(true);
+      await renderer.close();
+      expect(() => process.kill(newPid, 0)).toThrow();
+    } finally {
+      globalThis.WebSocket = NativeSocket;
+      // If the regression returns, close the lost browser through its own CDP connection.
+      if (second?.readyState === NativeSocket.OPEN) second.send(JSON.stringify({ id: 0, method: "Browser.close" }));
+      await renderer.close();
+    }
   });
 
   test("renders queue one at a time and all finish", async () => {
