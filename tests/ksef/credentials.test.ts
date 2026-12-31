@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGateway } from "../../apps/worker/src/ksef.ts";
-import { prepareCredentials, workerCredentials, type KsefCredentials } from "../../apps/worker/src/ksef-credentials.ts";
+import { prepareCredentials, workerCredentials, type CertificateCredentials } from "../../apps/worker/src/ksef-credentials.ts";
 import { createKsefClient, type KsefClient } from "../../integrations/ksef/client.ts";
 import { generateSyntheticNip, generateTestSealCertificate } from "../../integrations/ksef/selfsigned.ts";
 
@@ -20,7 +20,7 @@ const openssl = (args: string[]) => {
   const r = spawnSync("openssl", args, { cwd: dir, input: `${passphrase}\n`, stdio: ["pipe", "ignore", "ignore"] });
   if (r.status !== 0) throw new Error("Synthetic OpenSSL fixture failed");
 };
-let creds: KsefCredentials;
+let creds: CertificateCredentials;
 
 beforeAll(() => {
   const ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-passout", "stdin"];
@@ -33,16 +33,18 @@ beforeAll(() => {
   write("nip", `${nip}\n`);
   write("environment", "demo\n");
   write("seal-key.passphrase", `${passphrase}\r\n`);
-  creds = workerCredentials(files)!;
+  const loaded = workerCredentials(files);
+  if (!loaded || !("certPem" in loaded)) throw new Error("Expected a certificate fixture");
+  creds = loaded;
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("type 1 worker preflight", () => {
   test("reads the encrypted bundle from secret files or worker-only injection; never mixes sources", () => {
-    expect(prepareCredentials(creds, "demo").key.asymmetricKeyType).toBe("ec");
+    expect(prepareCredentials(creds, "demo").key?.asymmetricKeyType).toBe("ec");
     const env = { KSEF_NIP: nip, KSEF_SEAL_CERT_PEM: creds.certPem, KSEF_SEAL_KEY_PEM: creds.keyPem,
       KSEF_SEAL_KEY_PASSPHRASE: passphrase, KSEF_CREDENTIALS_ENV: "demo" };
-    expect(prepareCredentials(workerCredentials(env)!, "demo").key.asymmetricKeyType).toBe("ec");
+    expect(prepareCredentials(workerCredentials(env)!, "demo").key?.asymmetricKeyType).toBe("ec");
     expect(() => workerCredentials({ ...env, ...files })).toThrow(/one KSeF credential source/);
     expect(() => workerCredentials({ KSEF_SEAL_KEY_PASSPHRASE: passphrase })).toThrow(/together/);
   });
@@ -62,7 +64,7 @@ describe("type 1 worker preflight", () => {
   test("only TEST accepts the legacy synthetic RSA seal; expiry is checked locally", () => {
     const subject = { nip, organizationName: "Synthetic" };
     const legacy = { nip, ...generateTestSealCertificate(subject) };
-    expect(prepareCredentials(legacy, "test").key.asymmetricKeyType).toBe("rsa");
+    expect(prepareCredentials(legacy, "test").key?.asymmetricKeyType).toBe("rsa");
     expect(() => prepareCredentials({ ...legacy, environment: "prod" }, "prod")).toThrow(/end-entity/);
     expect(() => prepareCredentials({ nip, ...generateTestSealCertificate(subject, -1) }, "test")).toThrow(/validity/);
   });

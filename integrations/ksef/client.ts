@@ -294,9 +294,9 @@ export function createKsefClient(options: KsefClientOptions): KsefClient {
 
   let cachedKeys: PublicKeyCertificate[] | undefined;
   async function keyFor(usage: string, keys?: PublicKeyCertificate[]): Promise<PublicKeyCertificate> {
-    const list = keys ?? (cachedKeys ??= await client.getPublicKeys());
-    const now = Date.now();
-    const k = list.find((c) => c.usage.includes(usage) && Date.parse(c.validFrom) <= now && now < Date.parse(c.validTo));
+    const usable = (c: PublicKeyCertificate) => c.usage.includes(usage) && Date.parse(c.validFrom) <= Date.now() && Date.now() < Date.parse(c.validTo);
+    // A long-running worker can outlive the published keys. Never replace a caller-supplied list.
+    const k = keys ? keys.find(usable) : cachedKeys?.find(usable) ?? (await client.getPublicKeys()).find(usable);
     if (!k) throw new KsefError({ kind: "protocol", operation: "getPublicKeys", message: `no valid public key for ${usage}` });
     return k;
   }

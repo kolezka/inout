@@ -81,6 +81,7 @@ services:
       <<: *env
       # Worker-only runtime secrets. Bind the credential label independently of KSEF_ENV.
       KSEF_CREDENTIALS_ENV: ${KSEF_CREDENTIALS_ENV:-}
+      KSEF_TOKEN: ${KSEF_TOKEN:-}
       KSEF_SUBJECT_IDENTIFIER_TYPE: ${KSEF_SUBJECT_IDENTIFIER_TYPE:-}
       KSEF_SEAL_KEY_PASSPHRASE: ${KSEF_SEAL_KEY_PASSPHRASE:-}
       KSEF_NIP: ${KSEF_NIP:-}

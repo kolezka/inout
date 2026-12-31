@@ -9,7 +9,7 @@ import { isValidNip } from "../../../packages/domain/src/invoices.ts";
 
 export class CredentialError extends Error {}
 
-export interface KsefCredentials {
+export interface CertificateCredentials {
   nip: string;
   certPem: string;
   keyPem: string;
@@ -18,37 +18,60 @@ export interface KsefCredentials {
   subjectIdentifierType?: string;
 }
 
-/** A worker-only secret injection. The environment label belongs to the bundle, not the target URL. */
-export function credentialsFromEnv(env: Record<string, string | undefined>): KsefCredentials | null {
-  const nip = env.KSEF_NIP?.trim();
-  const certPem = env.KSEF_SEAL_CERT_PEM?.trim();
-  const keyPem = env.KSEF_SEAL_KEY_PEM?.trim();
-  const passphrase = env.KSEF_SEAL_KEY_PASSPHRASE || undefined;
-  const environment = env.KSEF_CREDENTIALS_ENV || undefined;
-  const subjectIdentifierType = env.KSEF_SUBJECT_IDENTIFIER_TYPE || undefined;
-  if (!nip && !certPem && !keyPem && !passphrase && !environment && !subjectIdentifierType) return null;
-  if (!nip || !certPem || !keyPem) throw new CredentialError("Set KSEF_NIP, KSEF_SEAL_CERT_PEM and KSEF_SEAL_KEY_PEM together");
+interface TokenCredentials {
+  nip: string;
+  environment: string;
+  ksefToken: string;
+}
+
+export type KsefCredentials = CertificateCredentials | TokenCredentials;
+
+function parseBundle(input: Partial<CertificateCredentials> & { ksefToken?: string }): KsefCredentials {
+  const { nip, environment, ksefToken, certPem, keyPem, passphrase, subjectIdentifierType } = input;
+  if (ksefToken !== undefined) {
+    if ([certPem, keyPem, passphrase, subjectIdentifierType].some((v) => v !== undefined))
+      throw new CredentialError("Choose one KSeF authentication method: token or certificate");
+    if (!nip || !environment) throw new CredentialError("A KSeF token requires a context NIP and credential environment");
+    if (!ksefToken || /\s/.test(ksefToken)) throw new CredentialError("Expected a single non-empty KSeF token");
+    return { nip, environment, ksefToken };
+  }
+  if (!nip || !certPem || !keyPem) throw new CredentialError("Set KSEF_NIP with KSEF_TOKEN or with KSEF_SEAL_CERT_PEM and KSEF_SEAL_KEY_PEM together");
   return { nip, certPem, keyPem, passphrase, environment, subjectIdentifierType };
 }
 
+/** Empty Compose defaults mean absent. The credential label is independent of the target URL. */
+export function credentialsFromEnv(env: Record<string, string | undefined>): KsefCredentials | null {
+  const input = {
+    nip: env.KSEF_NIP?.trim() || undefined,
+    environment: env.KSEF_CREDENTIALS_ENV || undefined,
+    ksefToken: env.KSEF_TOKEN || undefined,
+    certPem: env.KSEF_SEAL_CERT_PEM?.trim() || undefined,
+    keyPem: env.KSEF_SEAL_KEY_PEM?.trim() || undefined,
+    passphrase: env.KSEF_SEAL_KEY_PASSPHRASE || undefined,
+    subjectIdentifierType: env.KSEF_SUBJECT_IDENTIFIER_TYPE || undefined,
+  };
+  return Object.values(input).some(Boolean) ? parseBundle(input) : null;
+}
+
 export function loadCredentials(dir: string): KsefCredentials {
-  const read = (file: string, optional = false) => {
+  const read = (file: string) => {
     try {
-      return readFileSync(join(dir, file), "utf8");
+      // Strip one terminal newline, never meaningful whitespace in a passphrase.
+      return readFileSync(join(dir, file), "utf8").replace(/\r?\n$/, "");
     } catch (e) {
-      if (optional && (e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw new CredentialError(`Cannot read KSeF secret file: ${file}`);
     }
   };
-  return {
-    nip: read("nip")!.trim(),
-    certPem: read("seal-cert.pem")!.trim(),
-    keyPem: read("seal-key.pem")!.trim(),
-    // Strip the secret file's one terminal newline, never meaningful whitespace.
-    passphrase: read("seal-key.passphrase", true)?.replace(/\r?\n$/, ""),
-    environment: read("environment", true)?.trim(),
-    subjectIdentifierType: read("subject-identifier-type", true)?.trim(),
-  };
+  return parseBundle({
+    nip: read("nip")?.trim(),
+    environment: read("environment")?.trim(),
+    ksefToken: read("token"),
+    certPem: read("seal-cert.pem")?.trim(),
+    keyPem: read("seal-key.pem")?.trim(),
+    passphrase: read("seal-key.passphrase"),
+    subjectIdentifierType: read("subject-identifier-type")?.trim(),
+  });
 }
 
 export function workerCredentials(env: Record<string, string | undefined>) {
@@ -64,10 +87,11 @@ export function checkValidity(cert: X509Certificate) {
     throw new CredentialError("KSeF certificate is outside its validity period");
 }
 
-/** Check the leaf locally before even asking for a challenge. MF verifies the chain and the right to act for the context NIP. */
+/** Check local constraints before requesting a challenge. MF verifies rights for the context NIP. */
 export function prepareCredentials(creds: KsefCredentials, target: KsefEnvironment) {
   if (!/^\d{10}$/.test(creds.nip) || !isValidNip(creds.nip)) throw new CredentialError("Invalid KSeF context NIP");
   if (creds.environment !== undefined && creds.environment !== target) throw new CredentialError("Wrong KSeF credential environment");
+  if ("ksefToken" in creds) return { method: "token", nip: creds.nip, ksefToken: creds.ksefToken } as const;
   const subjectIdentifierType = creds.subjectIdentifierType ?? "certificateSubject";
   if (subjectIdentifierType !== "certificateSubject" && subjectIdentifierType !== "certificateFingerprint")
     throw new CredentialError("Invalid KSeF subject identifier type");
@@ -87,7 +111,7 @@ export function prepareCredentials(creds: KsefCredentials, target: KsefEnvironme
     if (flags !== KeyUsageFlags.digitalSignature && !(legacyTest && flags === (KeyUsageFlags.digitalSignature | KeyUsageFlags.nonRepudiation)))
       throw new CredentialError("Expected KSeF type 1 (Digital Signature), not Offline");
     const key = prepareSigningKey(creds);
-    return { nip: creds.nip, cert, key, subjectIdentifierType } as const;
+    return { method: "certificate", nip: creds.nip, cert, key, subjectIdentifierType } as const;
   } catch (e) {
     if (e instanceof CredentialError) throw e;
     throw new CredentialError("Invalid KSeF certificate, private key or passphrase");
