@@ -724,7 +724,42 @@ try {
       await page.screenshot(join(ART, `ksef-offline-${w}.png`));
     }
     if ((await db`select id from ksef_submissions where invoice_id = ${id}`).length) throw new Error("Checkbox alone queued an invoice");
+    // Roll back the API under an open tab: old versions ignore POST bodies and reject PUT.
+    await page.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).endsWith('/ksef') && init?.method === 'PUT')
+          return Promise.resolve(Response.json({ error: { code: 'not_found' } }, { status: 404 }));
+        if (String(url).endsWith('/ksef') && init?.method === 'POST')
+          return original(url, { ...init, body: '{}' });
+        return original(url, init);
+      };
+      window.restoreApi = () => { window.fetch = original; };
+    })()`);
     await page.click("[data-testid=send-ksef]");
+    await page.waitFor("!!document.querySelector('[role=alert], [data-testid=ksef-mode]')");
+    const wrongMode = await db`select offline_mode from ksef_submissions where invoice_id = ${id}`;
+    if (wrongMode.length) throw new Error(`Expected no submission on rollback, received offlineMode=${wrongMode[0].offline_mode}`);
+    if (!await page.eval("document.querySelector('[data-testid=ksef-offline]:enabled')?.checked && document.querySelector('[role=alert]').textContent.includes('trybu wysyłki')"))
+      throw new Error("API rollback must show an error and retain the offline choice");
+    await page.eval("window.restoreApi()");
+    // The PUT succeeds but the subsequent GET fails. Do not offer a second choice.
+    await page.eval(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).endsWith('/ksef') && init?.method === 'GET') {
+          window.fetch = original;
+          return Promise.resolve(Response.json({ error: { code: 'internal' } }, { status: 503 }));
+        }
+        return original(url, init);
+      };
+    })()`);
+    await page.click("[data-testid=send-ksef]");
+    await page.waitFor("!!document.querySelector('[role=alert]') && !document.querySelector('[data-testid=send-ksef]:disabled')");
+    const frozen = await page.eval("document.querySelector('[data-testid=ksef-mode]')?.textContent ?? 'missing'");
+    if (frozen !== "Offline" || await page.eval("!!document.querySelector('[data-testid=ksef-offline], [data-testid=send-ksef]')"))
+      throw new Error(`Expected frozen Offline after failed refresh, received ${frozen}`);
+    await page.reload();
     await page.waitFor("document.querySelector('[data-testid=ksef-mode]')?.textContent === 'Offline' && !document.querySelector('[data-testid=ksef-offline]')");
     const [submission] = await db`select id, offline_mode from ksef_submissions where invoice_id = ${id}`;
     if (submission?.offline_mode !== true) throw new Error("Offline choice was not persisted");

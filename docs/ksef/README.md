@@ -102,8 +102,10 @@ for XML it builds itself. Verified with `xmlsec1 --verify` and accepted by KSeF.
 ## Declaring offline issuance
 
 Before the first automatic send, **Wystawiono offline** opts that invoice into `offlineMode: true`.
-The checkbox alone never sends. `POST /api/v1/invoicing/invoices/{id}/ksef` accepts an optional
-JSON object with that boolean. No body or `{}` defaults to false on a new submission and preserves
+The checkbox alone never sends. Use `PUT /api/v1/invoicing/invoices/{id}/ksef` with a required
+JSON boolean `offlineMode` for both choices. Do not retry via POST: an older server rejects PUT
+but silently ignores POST bodies. The legacy POST remains compatible with an optional mode;
+no body or `{}` defaults to false on a new submission and preserves
 the stored choice on replay or resume. An explicit different choice returns 409. GET reports the
 declaration, not MF's final classification (null for a manual receipt, absent before queueing).
 
@@ -114,8 +116,8 @@ even if the sender declared online.
 
 Apply migration 033 before starting the new services. Existing jobs keep their original online
 declaration. Offline jobs use `ksef_offline` so old workers leave them pending on rollback; keep
-the additive migration and resume with the new worker. Deploy the API and web bundle together:
-the old API ignores the request body. Do not send from a stale tab after a rollback.
+the additive migration and resume with the new worker. Stale tabs cannot declare a mode on an
+older API. Reload after upgrading again and check the recorded status before retrying.
 
 ## State machine
 

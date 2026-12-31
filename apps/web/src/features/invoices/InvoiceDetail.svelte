@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { get, post, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
+  import { get, post, put, del, upload, money as pln, parseMoney, localNow, warsawToIso, currentMonth, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { invoiceFileName } from "../../../../../packages/domain/src/invoices.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
@@ -180,7 +180,18 @@
       busy = false;
     }
   }
-  const sendKsef = () => act(() => post(`/invoicing/invoices/${id}/ksef`, paused ? {} : { offlineMode }));
+  const sendKsef = () => act(async () => {
+    try {
+      const mode = paused ? ksef.offlineMode : offlineMode;
+      const submission = await put(`/invoicing/invoices/${id}/ksef`, { offlineMode: mode });
+      // A committed declaration stays read-only even if the following status refresh fails.
+      ksef = { ...submission, deliveryMethod: "automatic", offlineMode: mode };
+    } catch (e) {
+      if (e instanceof ApiFailure && e.status === 404)
+        throw new ApiFailure(404, "delivery_unavailable", "Nie można potwierdzić trybu wysyłki. Odśwież stronę i sprawdź status faktury.");
+      throw e;
+    }
+  });
 
   async function refreshAfterManual(receipt?: Receipt) {
     // Keep send/edit locked even if refreshing the invoice after confirmation fails.

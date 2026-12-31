@@ -484,7 +484,7 @@ describe("KSeF offline mode", () => {
       const xml = await c.get(`${path}/xml`);
       expect(xml.status).toBe(200);
       // Client.post substitutes {} for a missing body.
-      const first = await c.req("POST", path, body);
+      const first = await c.req(body && "offlineMode" in body ? "PUT" : "POST", path, body);
       expect(first.status).toBe(202);
       const queued = await detail(id);
       // A worker from before the upgrade must not claim an offline request as online.
@@ -493,7 +493,8 @@ describe("KSeF offline mode", () => {
       for (const replay of [{ offlineMode }, {}, undefined]) {
         expect(await c.req("POST", path, replay)).toMatchObject({ status: 200, body: { submissionId: first.body.submissionId } });
       }
-      const conflict = await c.post(path, { offlineMode: !offlineMode });
+      expect(await c.put(path, { offlineMode })).toMatchObject({ status: 200, body: { submissionId: first.body.submissionId } });
+      const conflict = await c.put(path, { offlineMode: !offlineMode });
       const unavailable = new FakeKsef();
       unavailable.opts.failOpen = 1;
       await runOnce(ctx.db, unavailable);
@@ -515,7 +516,7 @@ describe("KSeF offline mode", () => {
   test("concurrent contradictory modes send only the winning request", async () => {
     const id = await issuedInvoice();
     const path = `/api/v1/invoicing/invoices/${id}/ksef`;
-    const [online, offline] = await Promise.all([c.post(path, { offlineMode: false }), c.post(path, { offlineMode: true })]);
+    const [online, offline] = await Promise.all([c.put(path, { offlineMode: false }), c.put(path, { offlineMode: true })]);
     const gw = new FakeKsef();
     await drain(gw);
     expect([online.status, offline.status].sort()).toEqual([202, 409]);
@@ -528,12 +529,17 @@ describe("KSeF offline mode", () => {
   test("invalid modes and unknown fields do not enqueue a submission", async () => {
     const id = await issuedInvoice();
     const path = `/api/v1/invoicing/invoices/${id}/ksef`;
-    const malformed = await ctx.app.fetch(new Request(`${c.origin}${path}`, {
-      method: "POST", headers: { origin: c.origin!, cookie: c.cookie, "content-type": "application/json" }, body: '{"offlineMode":',
-    }));
-    expect(malformed.status).toBe(400);
+    for (const body of ['{"offlineMode":', new Uint8Array([0xef, 0xbb, 0xbf])]) {
+      const malformed = await ctx.app.fetch(new Request(`${c.origin}${path}`, {
+        method: "POST", headers: { origin: c.origin!, cookie: c.cookie, "content-type": "application/json" }, body,
+      }));
+      expect(malformed.status).toBe(400);
+    }
+    expect((await c.put(path)).status).toBe(400);
+    expect((await c.put(path, {})).status).toBe(400);
     for (const body of [{ offlineMode: "false" }, { offlineMode: 1 }, { offlineMode: null }, { offlineMode: true, extra: true }]) {
       expect((await c.post(path, body)).status).toBe(400);
+      expect((await c.put(path, body)).status).toBe(400);
     }
     expect((await detail(id)).state).toBe("not_sent");
     expect(await ksefEvents(id)).toEqual([]);
