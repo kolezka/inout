@@ -333,7 +333,7 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
   test.serial("a late close from the timed-out browser cannot orphan its replacement", async () => {
     const renderer = chromiumPdf(chrome);
     const NativeSocket = globalThis.WebSocket;
-    const closed = Promise.withResolvers<void>();
+    const lateClose = new CloseEvent("close");
     let first: WebSocket | undefined;
     let second: WebSocket | undefined;
     // Deliver the old socket's close while the replacement is still connecting.
@@ -342,13 +342,12 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
         super(...args);
         if (first) {
           second = this;
-          first.dispatchEvent(new CloseEvent("close"));
+          first.dispatchEvent(lateClose);
         } else {
           first = this;
           this.addEventListener("close", (event) => {
-            event.stopImmediatePropagation();
-            closed.resolve();
-          }, { once: true });
+            if (event !== lateClose) event.stopImmediatePropagation();
+          });
         }
       }
     };
@@ -357,7 +356,6 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
       const oldPid = renderer.pid()!;
       await expect(renderWithElapsedTime(10_000, renderer)).rejects.toMatchObject({ status: 503, message: "PDF rendering timed out" });
       expect(() => process.kill(oldPid, 0)).toThrow();
-      await closed.promise;
       const bytes = await renderer.render("<p>after</p>");
       expect(new TextDecoder().decode(bytes.slice(0, 5))).toBe("%PDF-");
       const newPid = renderer.pid()!;
@@ -371,6 +369,24 @@ describe.skipIf(!hasChrome)("Chromium renderer", () => {
       if (second?.readyState === NativeSocket.OPEN) second.send(JSON.stringify({ id: 0, method: "Browser.close" }));
       await renderer.close();
     }
+  });
+
+  test.serial("close before a queued render starts cannot detach its browser", async () => {
+    const renderer = chromiumPdf(chrome);
+    const pending = renderer.render("<p>queued</p>");
+    await renderer.close();
+    await pending;
+    const pid = renderer.pid()!;
+    expect(process.kill(pid, 0)).toBe(true);
+    await renderer.close();
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      expect(error).toMatchObject({ code: "ESRCH" });
+      return;
+    }
+    process.kill(pid, "SIGKILL");
+    throw new Error("The queued browser survived close()");
   });
 
   test("renders queue one at a time and all finish", async () => {

@@ -75,7 +75,7 @@ export function chromiumPdf(chrome = process.env.CHROME_PATH ?? "/usr/bin/chromi
   let pid: number | null = null;
   let started: Promise<{ cdp: Cdp; proc: ReturnType<typeof Bun.spawn>; dir: string }> | null = null;
 
-  const start = async () => {
+  const start = async (clear: () => void) => {
     if (!existsSync(chrome)) throw new Error(`chromium not found at ${chrome}`);
     const dir = mkdtempSync(join(tmpdir(), "inout-pdf-"));
     const proc = Bun.spawn(
@@ -96,11 +96,6 @@ export function chromiumPdf(chrome = process.env.CHROME_PATH ?? "/usr/bin/chromi
       ws.addEventListener("error", () => rej(new Error("cannot connect to chromium")), { once: true });
     });
     pid = proc.pid;
-    // A killed browser's socket may close after its replacement has started.
-    const owner = started;
-    const clear = () => {
-      if (started === owner) started = null;
-    };
     proc.exited.then(clear);
     ws.addEventListener("close", clear);
     return { cdp: new Cdp(ws), proc, dir };
@@ -108,10 +103,15 @@ export function chromiumPdf(chrome = process.env.CHROME_PATH ?? "/usr/bin/chromi
 
   // Opens a locked-down tab with the document loaded and passes its session to work(); always closes it.
   const withPage = async <T>(html: string, work: (send: (m: string, p?: Record<string, unknown>) => Promise<any>) => Promise<T>): Promise<T> => {
-    started ??= start().catch((e) => {
-      started = null;
-      throw e;
-    });
+    if (!started) {
+      // A killed browser's socket may close while its replacement is starting.
+      const clear = () => {
+        if (started === owner) started = null;
+      };
+      const owner = start(clear);
+      started = owner;
+      owner.catch(clear);
+    }
     const { cdp } = await started;
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
     let detach = () => {};
@@ -183,8 +183,10 @@ export function chromiumPdf(chrome = process.env.CHROME_PATH ?? "/usr/bin/chromi
   };
 
   const kill = async () => {
-    const s = await started?.catch(() => null);
+    // Detach before yielding so a queued render cannot lose its new browser.
+    const owner = started;
     started = null;
+    const s = await owner?.catch(() => null);
     if (!s) return;
     s.proc.kill("SIGKILL");
     await s.proc.exited;
