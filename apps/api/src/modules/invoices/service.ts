@@ -36,7 +36,7 @@ import { compileTemplate, renderTemplate, type Compiled } from "../../../../../p
 import type { PdfRenderer } from "./pdf.ts";
 import { assertReverseChargeTemplate, resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { correctionBase, fa3InputFromInvoice, resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
+import { correctionBase, fa3InputFromInvoice, legacyUsdCorrection, resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -387,8 +387,11 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource, sc
       exists (select 1 from correction_fx_repairs where submission_id = k.id) as repaired
       from ksef_submissions k where invoice_id = ${id} for update`;
     if (sub?.cancelled_at || sub?.state === "closed_unaccepted") await correctionBase(tx, inv);
-    if ((sub?.cancelled_at && sub.repaired) || sub?.state === "closed_unaccepted") {
-      // A replacement may have been issued locally since the owner hid the recovered correction.
+    // Check both directions: the item being restored may predate a visible recovered sibling.
+    const [recovered] = inv.corrected_invoice_id ? await tx`select 1 from invoices p join ksef_submissions k on k.invoice_id = p.id
+      where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is null and
+        (k.state = 'closed_unaccepted' or exists (select 1 from correction_fx_repairs where submission_id = k.id)) limit 1` : [];
+    if (recovered) {
       if (await overlapsCorrection(tx, id) || !isDeepStrictEqual(await currentStateOf(tx, inv.corrected_invoice_id, id), inv.totals_snapshot.before)
         || (await settlementOf(tx, inv.corrected_invoice_id)).amountDueMinor !== inv.totals_snapshot.after.grossMinor)
         throw fail("conflict", "Cannot restore an overlapping correction", 409, { field: "correctionBase" });
@@ -537,6 +540,9 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
     const [hidden] = await tx`select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
       where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is not null and s.state = 'accepted' limit 1`;
     if (hidden) throw fail("conflict", "Restore accepted corrections first", 409, { field: "hiddenCorrection" });
+    const [closed] = await tx`select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
+      where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is null and s.state = 'closed_unaccepted' limit 1`;
+    if (closed) throw fail("conflict", "Hide the correction closed without acceptance first", 409, { field: "closedCorrection" });
   }
   const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
   checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
@@ -1017,6 +1023,8 @@ export async function invoiceDetail(db: Db, id: string) {
     language: inv.language,
     splitPayment: inv.split_payment as boolean,
     buyerAccountsForTax: (inv.buyer_accounts_for_tax ?? inv.reviewed_buyer_tax ?? null) as boolean | null,
+    legacyTaxReview: !inv.ksef_state && inv.kind === "correction" && inv.status === "issued" &&
+      reverseChargeFor(totals, inv.buyer_accounts_for_tax) === null && await legacyUsdCorrection(db, inv),
     beforeHasNpI: hasNpI(before),
     correctionBaseHasNpI: hasNpI(correctionBase),
     saleKind: inv.sale_kind as SaleKind,

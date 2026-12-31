@@ -113,6 +113,27 @@ test("historical USD review echoes only the detected flag; regular proof is unch
   expect(await has(`${$("manual-ksef")},${$("send-ksef")}:enabled`)).toBe(false);
 });
 
+test("historical np I review needs a fresh explicit answer and binds it to both UPO calls", async () => {
+  correction.buyerAccountsForTax = null;
+  correction.legacyTaxReview = true;
+  preview = { ...receipt, legacyUsd: true };
+  await open();
+  expect(await has($("manual-ksef"))).toBe(true);
+  await click("manual-ksef");
+  await wait("dialog[open]");
+  expect(await has(`${$("verify-upo")}:disabled`)).toBe(true);
+  expect(await has("dialog input[type=radio]:checked")).toBe(false);
+  await render("tax-choice");
+  await click("manual-tax-yes");
+  await page.eval(`(() => { const input = document.querySelector('#upo-file'), data = new DataTransfer(); data.items.add(new File(['${upoXml}'], 'UPO.xml')); input.files = data.files; input.dispatchEvent(new Event('change')); })()`);
+  await click("verify-upo");
+  await wait($("confirm-upo"));
+  await render("legacy-tax");
+  await click("confirm-upo");
+  await wait($("manual-accepted"));
+  expect(writes.map(w => w.body.buyerAccountsForTax)).toEqual([true, true]);
+});
+
 test("held correction: cancel is read-only, confirmed non-acceptance and evidence are both mandatory", async () => {
   preview = { ...receipt, legacyUsd: true, laterCorrection: later };
   await open();
@@ -152,6 +173,7 @@ test("closed correction is not pending, rejected, unsent, or available for deliv
   correction = { ...base, id: "k2", number: later.number, ksef: submission };
   await open();
   expect(await page.text($("ksef"))).toContain("bez przyjęcia");
+  expect(await page.text($("next"))).toContain("saldo");
   await render("closed");
   expect(await has(`${$("send-ksef")},${$("resume-ksef")},${$("manual-ksef")},${$("download-xml")},.step.now,.step.err`)).toBe(false);
   await open("invoices");

@@ -29,7 +29,7 @@ async function issue(url: string, body: object, fx?: typeof oldFx) {
 
 // Before the FX gate a hidden correction could outlive an edit to the original. Recreate that edit
 // and the old, rate-less FA(3) queue entry locally. The real delete records the pre-claim cancellation.
-async function legacy(change?: "buyer" | "base" | "delta" | "line" | "np I" | "matching" | "old rate") {
+async function legacy(change?: "buyer" | "base" | "delta" | "line" | "np I" | "matching" | "old rate" | "earlier") {
   const { db } = ctx;
   const buyerId = (await c.post(`${api}/buyers`, buyer)).body.id;
   const lines = (unitNetPrice: string) => [{ name: "Service", unit: "h", quantity: "1", unitNetPrice, vatRate: change === "np I" ? "np I" : "np II" }];
@@ -37,6 +37,8 @@ async function legacy(change?: "buyer" | "base" | "delta" | "line" | "np I" | "m
   const original = await issue(invoices, body, oldFx);
   const parent = `${invoices}/${original.id}`;
   const correction = { ...body, lines: lines("75.00"), correctionReason: "Discount" };
+  const earlier = change === "earlier" ? await issue(`${parent}/corrections`, { ...correction, lines: lines("90") }) : null;
+  if (earlier) expect((await c.del(`${invoices}/${earlier.id}`)).status).toBe(200);
   const kor = await issue(`${parent}/corrections`, correction);
   const path = `${invoices}/${kor.id}`;
   expect(kor.fx).toEqual(oldFx);
@@ -73,7 +75,7 @@ async function legacy(change?: "buyer" | "base" | "delta" | "line" | "np I" | "m
     (select jsonb_agg(a order by a.id) from ksef_attempts a where a.submission_id = s.id) as attempts,
     (select jsonb_agg(e.kind order by e.id) from invoice_events e where e.invoice_id = i.id) as events
     from invoices i join ksef_submissions s on s.invoice_id = i.id join jobs j on j.dedupe_key = 'ksef:' || s.id where i.id = ${kor.id}`)[0];
-  return { path, parent, original, kor, correction, subId: sub.id, xml, review, repair, read };
+  return { path, parent, original, kor, earlier, correction, subId: sub.id, xml, review, repair, read };
 }
 
 test("owner repairs a cancelled legacy USD correction once, locally, without reopening delivery", async () => {
@@ -232,4 +234,11 @@ test("a competing delivery blocks strict XML regeneration and rolls back visibil
   expect(refused.body.error.details.field).toBe("correctionBase");
   expect(await read()).toEqual(before);
   expect(await db`select 1 from correction_fx_repairs where submission_id = ${subId}`).toHaveLength(0);
+});
+
+test("restoring an older local-only correction cannot double-count the repaired reduction", async () => {
+  const { parent, earlier, repair } = await legacy("earlier");
+  expect((await repair()).status).toBe(200);
+  expect((await c.post(`${invoices}/${earlier.id}/restore`)).status).toBe(409);
+  expect((await c.get(parent)).body.settlement.amountDueMinor).toBe(7500);
 });

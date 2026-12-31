@@ -349,7 +349,7 @@
   const missingBuyerTax = $derived(showBuyerTax && inv.buyerAccountsForTax == null);
   const paused = $derived(kstate === "queued" && !!ksef?.cancelledAt);
   const cancelledBeforeSend = $derived(paused && ksef.job?.state === "done" && !ksef.sessionReference && !ksef.invoiceReference);
-  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && ((ksef?.state === "not_sent" && !missingBuyerTax) || stoppedSend || cancelledBeforeSend));
+  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && ((ksef?.state === "not_sent" && (!missingBuyerTax || inv.legacyTaxReview)) || stoppedSend || cancelledBeforeSend));
   const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const waitingForSeller = $derived(kstate === "queued" && !paused && !!ksef?.job?.sellerBlockedAt);
   const delayed = $derived(ksef?.job?.state === "pending" && Date.now() - Date.parse(ksef.job.runAt) > 15 * 60_000);
@@ -397,7 +397,7 @@
       };
     }
     if (closed) return { tone: "", title: "Wysyłka zamknięta bez przyjęcia",
-      body: "Na podstawie niezależnego potwierdzenia zamknięto wysyłkę w InOut. Nie jest to odrzucenie przez KSeF. InOut nie wyśle tej korekty ponownie." };
+      body: "Na podstawie niezależnego potwierdzenia zamknięto wysyłkę w InOut. Nie jest to odrzucenie przez KSeF. Korekta nadal wpływa na saldo. Ukryj ją przed wystawieniem następnej. InOut nie wyśle jej ponownie." };
     if (missingBuyerTax && inv.status === "draft")
       return { tone: "warn", title: "Uzupełnij rozliczenie podatku dla np I", body: "Przed wystawieniem faktury wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I." };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
@@ -409,7 +409,7 @@
       return {
         tone: "warn",
         title: "Brak informacji o rozliczeniu podatku dla np I",
-        body: inv.editable
+        body: inv.legacyTaxReview ? "Jeśli masz UPO, wybierz „Potwierdź ręczną wysyłkę” i odpowiedz na pytanie o podatek. Nie edytuj korekty ani nie wysyłaj jej ponownie." : inv.editable
           ? "Jeśli KSeF przyjął fakturę wysłaną ręcznie, nie edytuj jej ani nie wysyłaj ponownie. W przeciwnym razie wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek."
           : "Nie można już edytować tej faktury. Sprawdź adnotację na dokumencie i status w KSeF przed dalszymi działaniami.",
       };

@@ -51,17 +51,18 @@ async function chain(vatRate: "23" | "np I" | "np II" = "23") {
 
 // The current enqueue gate correctly refuses this second delta. Seed the pre-027 queue, then use
 // the actual worker with an offline lookup stub until it stops. No send method is permitted.
-async function held() {
+async function held(vatRate: "23" | "np II" = "23") {
   const { db } = ctx;
-  const { first, current, request, ref, second } = await chain();
+  const { first, current, request, ref, second } = await chain(vatRate);
   const later = await second();
   const [inv] = await db`select * from invoices where id = ${later.id}`;
   const xml = buildFa3Xml(fa3InputFromInvoice(inv, ref));
-  expect(xml).toContain("<P_13_1>-15.00</P_13_1>");
+  expect(xml).toContain(vatRate === "23" ? "<P_13_1>-15.00</P_13_1>" : "<P_13_9>-15.00</P_13_9>");
   const [sub] = await db`insert into ksef_submissions (invoice_id, environment, schema_code, xml, xml_sha256_b64, session_reference)
     values (${later.id}, 'test', 'FA (3) 1-0E', ${xml}, ${sha256Base64(xml)}, 'session-2') returning id`;
   const [job] = await db`insert into jobs (queue, payload, dedupe_key) values ('ksef', ${{ submissionId: sub.id }}, ${"ksef:" + sub.id}) returning id`;
-  await db`update schema_migrations set applied_at = clock_timestamp() where version = '027_manual_ksef_confirmation.sql'`;
+  // An old writer could still queue work after 027, before the next binary replaced it.
+  await db`update schema_migrations set applied_at = clock_timestamp() where version = '032_close_unaccepted_correction.sql'`;
   const status = async () => (await c.get(`${later.url}/ksef`)).body;
   async function misses() {
     for (let n = 0; n < 6; n++) {
@@ -103,6 +104,13 @@ test("only documented owner review can close K2 alongside a verified K1; retries
   for (const action of ["retry_reconcile", "mark_rejected_resend"]) expect((await c.post(`${later.url}/ksef/operator`, { action, note: "blocked" })).status).toBe(409);
   expect((await c.post(`${later.url}/ksef`)).status).toBe(409);
   expect((await c.get(`${later.url}/ksef/xml`)).status).toBe(409);
+  const invoice = (await c.get(first.url)).body;
+  const draft = await c.post(`${api}/invoices/${invoice.correctedInvoiceId}/corrections`, {
+    issueDate, dueDate: "2026-06-15", saleDate: issueDate, buyerId: invoice.buyerId, paymentMethod: "transfer", correctionReason: "Replacement",
+    lines: [{ name: "Service", unit: "h", quantity: "1", unitNetPrice: "50.00", vatRate: "23" }],
+  });
+  expect(draft.status).toBe(201);
+  expect((await c.post(`${api}/invoices/${draft.body.id}/issue`)).status).toBe(409);
   expect((await c.del(later.url)).status).toBe(200);
   expect((await c.post(`${later.url}/restore`)).status).toBe(200);
   expect((await c.del(later.url)).status).toBe(200);
@@ -110,6 +118,17 @@ test("only documented owner review can close K2 alongside a verified K1; retries
   expect((await c.post(`${later.url}/restore`)).status).toBe(409);
   expect(await runOnce(ctx.db, gw)).toBe(false);
   expect(await ctx.db`select 1 from jobs where queue = 'ksef' and state in ('pending','running')`).toHaveLength(0);
+});
+
+test("a later USD submission with a different rate cannot be closed against the reviewed chain", async () => {
+  const { first, later, request, status, confirm } = await held("np II");
+  await ctx.db.begin(async tx => {
+    await tx`select set_config('inout.invoice_reedit', ${later.id}, true)`;
+    await tx`update invoices set fx_rate = 4.0123 where id = ${later.id}`;
+  });
+  expect((await c.post(first.verify, request)).status).toBe(409);
+  expect((await confirm()).status).toBe(409);
+  expect(await status()).toMatchObject({ state: "needs_reconciliation", job: { state: "held" } });
 });
 
 test("a fresh retry invalidates a prior review even after six more misses; previous 440 evidence survives status reset", async () => {
@@ -151,13 +170,14 @@ test("historical USD correction requires exact signed no-rate bytes and explicit
   const old = current.replaceAll("<KursWaluty>3.9876</KursWaluty>", "");
   const proof = first.proof(old);
   expect((await c.post(first.verify, proof)).status).toBe(422);
-  // Model an unchanged document already issued at the first migration following per-line FX.
-  await ctx.db`update schema_migrations set applied_at = clock_timestamp() where version = '028_seller_review.sql'`;
+  // Model an unchanged issue by an old writer during an earlier rollout.
+  await ctx.db`update schema_migrations set applied_at = clock_timestamp() where version = '032_close_unaccepted_correction.sql'`;
   const preview = await c.post(first.verify, proof);
   expect(preview.status).toBe(200);
   expect(preview.body).toMatchObject({ legacyUsd: true, xmlSha256: sha256Base64(old) });
   expect((await c.get(`${first.url}/ksef/xml`)).body).toBe(current);
   expect((await c.post(first.confirm, proof)).status).toBe(409);
+  expect((await c.post(first.verify, { ...proof, buyerAccountsForTax: true })).status).toBe(422);
   expect((await c.post(first.confirm, { ...first.proof(old + " "), legacyUsd: true })).status).toBe(422);
   expect((await c.post(first.confirm, { ...proof, legacyUsd: true })).status).toBe(200);
   expect((await c.get(`${first.url}/ksef/xml`)).body).toBe(old);
@@ -166,7 +186,7 @@ test("historical USD correction requires exact signed no-rate bytes and explicit
   const frozen = await chain("np II");
   const path = `${frozen.first.url}/ksef`;
   const sub = (await c.post(path)).body.submissionId;
-  await ctx.db`update schema_migrations set applied_at = clock_timestamp() where version = '028_seller_review.sql'`;
+  await ctx.db`update schema_migrations set applied_at = clock_timestamp() where version = '032_close_unaccepted_correction.sql'`;
   await ctx.db`update ksef_submissions set state = 'rejected' where id = ${sub}`;
   await ctx.db`update jobs set state = 'done' where dedupe_key = ${"ksef:" + sub}`;
   expect((await c.post(frozen.first.verify, frozen.first.proof(frozen.current.replaceAll("<KursWaluty>3.9876</KursWaluty>", "")))).status).toBe(422);
@@ -178,12 +198,27 @@ test("historical proof does not supply a missing np I decision", async () => {
   await ctx.db.begin(async tx => {
     await tx`select set_config('inout.invoice_reedit', ${first.id}, true)`;
     await tx`update invoices set buyer_accounts_for_tax = null where id = ${first.id}`;
-    await tx`update schema_migrations set applied_at = clock_timestamp() where version = '028_seller_review.sql'`;
+    await tx`update schema_migrations set applied_at = clock_timestamp() where version = '032_close_unaccepted_correction.sql'`;
   });
   const proof = first.proof(current.replaceAll("<KursWaluty>3.9876</KursWaluty>", ""));
   const attempt = await c.post(first.verify, proof);
   expect(attempt.status).toBe(422);
   expect(attempt.body.error.details.field).toBe("buyerAccountsForTax");
+  const prior = (await c.get(first.url)).body;
+  expect(prior.legacyTaxReview).toBe(true);
+  expect((await c.post(first.verify, { ...proof, buyerAccountsForTax: false })).status).toBe(422);
+  const reviewed = { ...proof, buyerAccountsForTax: true };
+  const preview = await c.post(first.verify, reviewed);
+  expect(preview.status).toBe(200);
+  expect(preview.body.legacyUsd).toBe(true);
+  expect((await c.get(first.url)).body.buyerAccountsForTax).toBeNull();
+  expect((await c.get(`${first.url}/ksef/xml`)).status).toBe(422);
+  expect((await c.post(first.confirm, { ...proof, legacyUsd: true })).status).toBe(422);
+  expect((await c.post(first.confirm, { ...reviewed, legacyUsd: true })).status).toBe(200);
+  expect((await c.get(first.url)).body).toMatchObject({ buyerAccountsForTax: true, documentSha256: prior.documentSha256, version: prior.version });
+  expect((await c.get(`${first.url}/ksef`)).body.attempts[0].detail.buyerAccountsForTax).toBe(true);
+  const [row] = await ctx.db`select buyer_accounts_for_tax from invoices where id = ${first.id}`;
+  expect(row.buyer_accounts_for_tax).toBeNull();
 });
 
 test("closing K2 and retrying reconciliation cannot both win", async () => {

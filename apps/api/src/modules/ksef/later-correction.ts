@@ -13,9 +13,10 @@ export async function reviewableLaterCorrection(tx: Db, inv: any, upoSha256: str
     join ksef_submissions s on s.invoice_id = p.id join jobs j on j.dedupe_key = 'ksef:' || s.id
     where i.id = ${inv.id} and p.issued_at > i.issued_at and p.deleted_at is null and p.status = 'issued'
       and p.environment = i.environment and s.environment = i.environment and p.currency = i.currency
+      and p.fx_rate is not distinct from i.fx_rate
       and p.seller_snapshot->>'nip' = i.seller_snapshot->>'nip'
       and p.totals_snapshot->'before' = i.totals_snapshot->'after'
-      and s.created_at < (select applied_at from schema_migrations where version = '027_manual_ksef_confirmation.sql')
+      and s.created_at < (select applied_at from schema_migrations where version = '032_close_unaccepted_correction.sql')
       and s.schema_code = 'FA (3) 1-0E' and s.manual_submitted_at is null
       and s.delivery_method = 'automatic' and s.state = 'needs_reconciliation' and s.cancelled_at is null
       and s.session_reference <> '' and s.invoice_reference is null and s.status_code is null and s.status_description is null

@@ -62,7 +62,7 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
     const later = await reviewableLaterCorrection(tx, inv, upoSha256);
     if (action === "confirm") await closeLaterCorrection(tx, later, body.laterReview, invoiceId, upoSha256);
     // Confirm uses the full base check. Any failure rolls the sibling closure back with the receipt.
-    const { xml, legacyUsd } = await receiptXml(tx, inv, existing?.xml, xmlSha256, action === "verify" ? later?.id : undefined);
+    const { xml, legacyUsd, reviewedTax } = await receiptXml(tx, inv, existing?.xml, xmlSha256, body.buyerAccountsForTax, action === "verify" ? later?.id : undefined);
     if (action === "verify") {
       const [duplicate] = await tx`select 1 from ksef_submissions where state = 'accepted' and environment = ${environment}
         and replace(ksef_number, '-', '') = ${ksefNumber.replaceAll("-", "")}`;
@@ -76,9 +76,9 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
       lastError: existing.last_error } : undefined;
     const [sub] = await tx`
       insert into ksef_submissions (invoice_id, environment, delivery_method, state, schema_code, xml, xml_sha256_b64,
-        session_reference, ksef_number, upo_xml, upo_sha256, manual_submitted_at, accepted_at)
+        session_reference, ksef_number, upo_xml, upo_sha256, manual_submitted_at, accepted_at, reviewed_buyer_tax)
       values (${invoiceId}, ${environment}, 'manual', 'accepted', 'FA (3) 1-0E', ${xml}, ${xmlSha256},
-        ${proof.sessionReference}, ${ksefNumber}, ${upoXml}, ${upoSha256}, ${proof.submittedAt}, ${acceptedAt})
+        ${proof.sessionReference}, ${ksefNumber}, ${upoXml}, ${upoSha256}, ${proof.submittedAt}, ${acceptedAt}, ${reviewedTax ?? null})
       on conflict (invoice_id) do update set delivery_method = 'manual', state = 'accepted', cancelled_at = null,
         ksef_number = excluded.ksef_number, session_reference = excluded.session_reference, invoice_reference = null,
         upo_xml = excluded.upo_xml, upo_sha256 = excluded.upo_sha256, manual_submitted_at = excluded.manual_submitted_at,
@@ -88,7 +88,7 @@ export async function manualReceipt({ db, config }: Deps, invoiceId: string, inp
     if (existing) await tx`update jobs set state = 'done', locked_at = null, locked_by = null, last_error = null, updated_at = now()
       where dedupe_key = ${"ksef:" + sub.id}`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome, detail)
-      values (${sub.id}, 'operator', 'manual_confirmed', ${{ version, signerSha256: signer, upoSha256, xmlSha256, previous, ...(legacyUsd && { legacyUsd }), closedSubmissionId: later?.id }})`;
+      values (${sub.id}, 'operator', 'manual_confirmed', ${{ version, signerSha256: signer, upoSha256, xmlSha256, previous, buyerAccountsForTax: reviewedTax, ...(legacyUsd && { legacyUsd }), closedSubmissionId: later?.id }})`;
     await recordEvent(tx, invoiceId, "ksef_accepted", source);
     return { ...summary, state: "accepted", submissionId: sub.id };
   }).catch((e) => {

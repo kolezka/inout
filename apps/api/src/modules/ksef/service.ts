@@ -172,20 +172,30 @@ async function validateInvoiceXml(xml: string) {
   if (!(await validateWithXsd(xml, FA3_XSD)).valid) throw fail("validation_failed", "Invoice XML does not match the FA(3) schema", 422);
 }
 
+// A previous writer could still issue after 027/028 during rollout. Drain writes before 032.
+export async function legacyUsdCorrection(db: Db, inv: any) {
+  if (inv.kind !== "correction" || inv.currency !== "USD" || inv.origin !== "app" || inv.status !== "issued") return false;
+  const [old] = await db`select 1 from invoices i join schema_migrations m on m.version = '032_close_unaccepted_correction.sql'
+    where i.id = ${inv.id} and i.version = ${inv.version} and greatest(i.issued_at, i.updated_at) < m.applied_at`;
+  return !!old;
+}
+
 /** Evidence only, never export or enqueue this fallback. The caller has locked the issued invoice and submission. */
-export async function receiptXml(tx: Db, inv: any, frozen: string | undefined, xmlSha256: string, previewClosure?: string) {
+export async function receiptXml(tx: Db, inv: any, frozen: string | undefined, xmlSha256: string, taxReview: unknown, previewClosure?: string) {
   const corrected = await checkedBase(tx, inv, previewClosure);
-  let xml = frozen ?? renderSubmission(inv, corrected).xml;
-  const legacyUsd = frozen == null && inv.kind === "correction" && inv.currency === "USD" && sha256Base64(xml) !== xmlSha256;
-  if (legacyUsd) {
-    // 028 was the first migration shipped after per-line USD rates. Never project this format onto new edits.
-    const [old] = await tx`select 1 from invoices i join schema_migrations m on m.version = '028_seller_review.sql'
-      where i.id = ${inv.id} and greatest(i.issued_at, i.updated_at) < m.applied_at`;
-    if (old) xml = renderSubmission(inv, corrected, "usd-before-kurs-waluty").xml;
-  }
+  const historical = frozen == null && await legacyUsdCorrection(tx, inv);
+  const needsTax = historical && reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax) === null;
+  // Before the tax decision existed, np I always set P_18 to 1. Never supply an answer on the owner's behalf.
+  if (needsTax ? typeof taxReview !== "boolean" || !reverseChargeFor(inv.totals_snapshot, taxReview) : taxReview !== undefined)
+    throw fail("validation_failed", "Review buyer tax liability without changing the historical declaration", 422, { field: "buyerAccountsForTax" });
+  const reviewedTax = typeof taxReview === "boolean" ? taxReview : undefined;
+  const snapshot = needsTax ? { ...inv, buyer_accounts_for_tax: reviewedTax } : inv;
+  let xml = frozen ?? renderSubmission(snapshot, corrected).xml;
+  const legacyUsd = historical && sha256Base64(xml) !== xmlSha256;
+  if (legacyUsd) xml = renderSubmission(snapshot, corrected, "usd-before-kurs-waluty").xml;
   if (sha256Base64(xml) !== xmlSha256) throw fail("validation_failed", "UPO does not match the exact FA(3) bytes", 422, { field: "xmlSha256" });
   await validateInvoiceXml(xml);
-  return { xml, legacyUsd };
+  return { xml, legacyUsd, reviewedTax };
 }
 
 /** Caller holds invoice and submission locks, and has checked environment and seller. */
