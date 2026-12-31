@@ -5,6 +5,7 @@
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
+  import { hasNpI } from "./editor-form.ts";
   let { id, correcting = false, go }: { id: string; correcting?: boolean; go: (hash: string) => void } = $props();
 
   let inv = $state<any>(null);
@@ -192,6 +193,7 @@
       else if (e instanceof ApiFailure && e.code === "conflict") error = "Korekta nie uwzględnia stanu potwierdzonego w KSeF. Sprawdź przyjęcie wcześniejszych korekt.";
       else if (e instanceof ApiFailure && e.status === 503) error = "Serwer nie może sprawdzić zgodności XML ze schematem FA(3). Plik nie został pobrany.";
       else if (e instanceof ApiFailure && e.code === "invoice_type_unsupported") error = "Eksport XML do KSeF nie obsługuje jeszcze sprzedawców zwolnionych z VAT.";
+      else if (e instanceof ApiFailure && (e.details as any)?.field === "buyerAccountsForTax") error = errorText(e);
       else if (e instanceof ApiFailure && e.status === 422) error = "Dane faktury nie spełniają wymagań KSeF (FA(3)). Sprawdź dane stron i pozycje faktury.";
       else error = errorText(e);
     } finally {
@@ -302,7 +304,9 @@
   const today = warsawDay(new Date());
   const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
   const overdueDays = $derived(inv && inv.status === "issued" && remaining > 0 && inv.dueDate && inv.dueDate < today ? daysBetween(inv.dueDate, today) : 0);
-  const kstate = $derived(ksef?.state ?? "not_sent");
+  const kstate = $derived(ksef?.state ?? inv?.ksef?.state ?? "not_sent");
+  const showBuyerTax = $derived(!!inv && !imported && hasNpI(inv.lines, inv.beforeHasNpI));
+  const missingBuyerTax = $derived(showBuyerTax && inv.buyerAccountsForTax == null);
   const paused = $derived(kstate === "queued" && !!ksef?.cancelledAt);
   const waitingForSeller = $derived(kstate === "queued" && !paused && !!ksef?.job?.sellerBlockedAt);
   const delayed = $derived(ksef?.job?.state === "pending" && Date.now() - Date.parse(ksef.job.runAt) > 15 * 60_000);
@@ -343,11 +347,21 @@
         title: "Faktura usunięta",
         body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Po przywróceniu wysyłka zostanie wznowiona tylko wtedy, gdy środowisko i dane sprzedawcy na to pozwolą." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
       };
+    if (missingBuyerTax && inv.status === "draft")
+      return { tone: "warn", title: "Uzupełnij rozliczenie podatku dla np I", body: "Przed wystawieniem faktury wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I." };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
     if (imported) {
       if (remaining > 0) return { tone: overdueDays ? "warn" : "", title: `Czeka na płatność ${money(remaining)}`, body: "Faktura wystawiona poza aplikacją. Gdy pieniądze wpłyną, dodaj płatność albo powiąż wpływ, który już jest we wpisach." };
       return { tone: "ok", title: inv.settlement?.status === "paid" ? "Opłacona" : "Gotowe", body: "Nic więcej do zrobienia." };
     }
+    if (missingBuyerTax && (kstate === "not_sent" || kstate === "queued"))
+      return {
+        tone: "warn",
+        title: "Brak informacji o rozliczeniu podatku dla np I",
+        body: inv.editable
+          ? "Jeśli KSeF przyjął fakturę wysłaną ręcznie, nie edytuj jej ani nie wysyłaj ponownie. W przeciwnym razie wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek."
+          : "Nie można już edytować tej faktury. Sprawdź adnotację na dokumencie i status w KSeF przed dalszymi działaniami.",
+      };
     if (paused) return { tone: "warn", title: "Wysyłka do KSeF wstrzymana", body: "Przywrócono fakturę bez wysyłki. Sprawdź środowisko i potwierdzone dane sprzedawcy przed wznowieniem." };
     if (waitingForSeller) return { tone: "warn", title: "KSeF czeka na potwierdzenie danych", body: "Porównaj dane sprzedawcy na fakturze z danymi w ustawieniach. Wysyłka ruszy po potwierdzeniu zgodnych danych." };
     if (delayed) return { tone: "warn", title: "Opóźniona obsługa KSeF", body: "Sprawdź, czy działa usługa KSeF dla środowiska i NIP tej faktury. Nie wysyłaj jej ponownie." };
@@ -413,8 +427,8 @@
             <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
           {/if}
         {:else if inv.status === "draft"}
-          <button class="btn" disabled={busy} onclick={issue} data-testid="issue">Wystaw fakturę</button>
-          <button class="btn secondary" onclick={() => go(`invoices/${id}/edit`)}>Edytuj</button>
+          <button class="btn" disabled={busy || missingBuyerTax} onclick={issue} data-testid="issue">Wystaw fakturę</button>
+          <button class="btn" class:secondary={!missingBuyerTax} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-draft">Edytuj</button>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/preview" target="_blank" rel="noopener">Podgląd</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf?inline=1" target="_blank" rel="noopener">Podgląd PDF</a>
         {:else if imported}
@@ -424,8 +438,8 @@
           {/if}
           {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
         {:else}
-          {#if paused}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
-          {#if kstate === "not_sent"}<button class="btn" disabled={busy} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
+          {#if paused}<button class="btn" disabled={busy || missingBuyerTax} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
+          {#if kstate === "not_sent"}<button class="btn" disabled={busy || missingBuyerTax} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
           {#if inv.editable}<button class="btn secondary" disabled={busy} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
           {#if remaining > 0 && !pay}
             <button class="btn" class:secondary={kstate === "not_sent"} disabled={busy} onclick={() => openPay("new")} data-testid="pay-new">Dodaj płatność</button>
@@ -434,7 +448,7 @@
           {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
-          <button class="btn secondary" disabled={busy} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
+          <button class="btn secondary" disabled={busy || (missingBuyerTax && kstate === "not_sent")} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
           {#if inv.kind === "vat" && remaining > 0 && !pay}<button class="btn secondary" disabled={busy} onclick={markPaid} data-testid="mark-paid">Oznacz jako zapłaconą</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" onclick={() => go(`invoices/${id}/correct`)}>Wystaw korektę</button>{/if}
           {#if inv.kind === "vat"}<button class="btn secondary" disabled={busy} onclick={duplicate} data-testid="duplicate">Wystaw podobną</button>{/if}
@@ -451,7 +465,7 @@
             <div class="field"><label for="fxt">Numer tabeli</label><input id="fxt" placeholder="231/A/NBP/2026" bind:value={fxForm.tableNo} required data-testid="fx-table" /></div>
             <div class="field"><label for="fxd">Data tabeli</label><input id="fxd" type="date" bind:value={fxForm.date} required data-testid="fx-date" /></div>
             <div class="actions">
-              <button class="btn" type="submit" disabled={busy} data-testid="fx-issue">Wystaw z tym kursem</button>
+              <button class="btn" type="submit" disabled={busy || missingBuyerTax} data-testid="fx-issue">Wystaw z tym kursem</button>
               <button class="btn secondary" type="button" onclick={() => (fxForm = null)}>Anuluj</button>
             </div>
           </div>
@@ -635,6 +649,12 @@
             <h2 class="card-h">Inne</h2>
             <dl class="desc" style="border:0;border-radius:0">
               <div><dt>Mechanizm podzielonej płatności</dt><dd data-testid="split-payment">{inv.splitPayment ? "Tak" : "Nie"}</dd></div>
+              {#if showBuyerTax}
+                <div><dt>Nabywca rozlicza VAT lub podobny podatek od pozycji np I</dt><dd data-testid="buyer-tax-answer">
+                  {#if missingBuyerTax}Brak odpowiedzi.{#if kstate !== "not_sent" && !deleted} Sprawdź adnotację w zapisanym XML KSeF.{/if}
+                  {:else}{inv.buyerAccountsForTax ? "Tak" : "Nie"}{/if}
+                </dd></div>
+              {/if}
               <div><dt>Rodzaj sprzedaży</dt><dd data-testid="sale-kind">{inv.saleKind === "goods" ? "Towar" : "Usługa"}</dd></div>
               {#if inv.language === "en"}<div><dt>Język</dt><dd>angielski</dd></div>{/if}
             </dl>

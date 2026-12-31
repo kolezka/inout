@@ -128,7 +128,7 @@ describe("invoices with ryczałt", () => {
   });
 
   test("detail estimate for a USD invoice uses the invoice rate, after issue", async () => {
-    const d = await c.post(`${API}/invoices`, draft({ buyerId: usBuyer, currency: "USD", lines: [line({ unitNetPrice: "1000.00", vatRate: "np I", lumpSumRate: "12" }), line({ unitNetPrice: "333.33", vatRate: "np I", lumpSumRate: "8.5" })] }));
+    const d = await c.post(`${API}/invoices`, draft({ buyerId: usBuyer, currency: "USD", buyerAccountsForTax: false, lines: [line({ unitNetPrice: "1000.00", vatRate: "np I", lumpSumRate: "12" }), line({ unitNetPrice: "333.33", vatRate: "np I", lumpSumRate: "8.5" })] }));
     expect(d.status).toBe(201);
     // A foreign draft has no rate yet, so no PLN estimate.
     expect(d.body.lumpSumTaxMinor).toBeNull();

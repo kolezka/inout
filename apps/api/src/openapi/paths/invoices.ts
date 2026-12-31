@@ -59,6 +59,10 @@ const draftFields: Record<string, Schema> = {
   templateId: { ...nullable(ref("Uuid")), description: "A saved template. Null or omitted renders with the default template for the invoice language." },
   currency: { type: "string", enum: [...INVOICE_CURRENCIES], description: "Omitted: PLN on a new draft, the original's on a correction. Non-PLN invoices may only use rates `np I` or `np II`." },
   language: { ...language, description: "Document language. Omitted: the buyer's language." },
+  buyerAccountsForTax: {
+    ...nullable({ type: "boolean" }),
+    description: "Whether the buyer must account for VAT or a similar tax on `np I` supplies. Required before issue (including either side of a correction). Null clears the choice. Omitted on creation: undecided. Omitted on edit: keep the choice for the same buyer. Cleared without `np I`. `np II` independently requires reverse charge.",
+  },
   splitPayment: { type: "boolean", description: "Mechanizm podzielonej płatności (FA(3) P_18A). Omitted: false on a new draft, the original's on a correction, which cannot change it." },
   saleKind: { type: "string", enum: ["service", "goods"], description: "Omitted: service on a new draft, the original's on a correction, which cannot change it." },
   documentTitle: {
@@ -70,7 +74,7 @@ const draftFields: Record<string, Schema> = {
     description: "Transfer title printed by templates that show one, instead of the invoice number. Trimmed; empty, null or omitted means the number. No control characters. Not sent to KSeF.",
   },
 };
-const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "saleKind", "servicePeriod", "documentTitle", "transferTitle"];
+const draftOptional = ["placeOfIssue", "paymentMethod", "notes", "templateId", "currency", "language", "splitPayment", "buyerAccountsForTax", "saleKind", "servicePeriod", "documentTitle", "transferTitle"];
 const correctionReason = str(500, { minLength: 1 });
 
 const buyerInput = object(
@@ -256,6 +260,9 @@ export const invoices: ModuleSpec = {
       currency: { type: "string", enum: [...INVOICE_CURRENCIES, "EUR"], description: "EUR only on imported invoices." },
       language,
       splitPayment: { type: "boolean" },
+      buyerAccountsForTax: { ...nullable({ type: "boolean" }), description: "Explicit np I decision, including a separate operator review of a frozen submission. Null: not applicable or undecided, including older invoices." },
+      correctionBaseHasNpI: { type: "boolean", description: "The latest state of this original would include np I before a new correction." },
+      beforeHasNpI: { type: "boolean", description: "The correction includes np I in its before state, even if removed afterwards." },
       saleKind: { type: "string", enum: ["service", "goods"] },
       documentTitle: { ...nullable({ type: "string" }), description: "Owner's document title; null prints the default." },
       transferTitle: { ...nullable({ type: "string" }), description: "Owner's transfer title; null uses the invoice number." },
@@ -585,7 +592,7 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Create a correction draft for an issued invoice",
         description:
-          "The lines describe the full state after the correction; the document shows the difference against the latest issued state. Only an issued VAT invoice can be corrected, with the same buyer, currency and language.",
+          "The lines describe the full state after the correction; the document shows the difference against the latest issued state. Only an issued VAT invoice can be corrected, with the same buyer, currency and language. Answer np I separately. A change to a known prior P_18 can be corrected with zero monetary delta.",
         operationId: "createInvoiceCorrection",
         parameters: [pathId("id", "The original invoice.")],
         requestBody: jsonBody({ allOf: [ref("InvoiceDraftInput"), object({ correctionReason })] }),
@@ -597,7 +604,7 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Create a draft like this invoice (Wystaw podobną)",
         description:
-          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, document title, split payment and sale kind (not the transfer title) into a new draft in the same environment. Refused with 403 outside the enabled environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
+          "Copies buyer, lines, currency, language, payment method, place of issue, notes, template, document title, split payment and sale kind (not the transfer title or np I decision) into a new draft in the same environment. Refused with 403 outside the enabled environment. Issue and sale date are today; the due date keeps the original payment term in days. Corrections and imported invoices are refused with 409 `invoice_type_unsupported`.",
         operationId: "duplicateInvoice",
         parameters: [pathId("id", "The invoice to copy.")],
         responses: { 201: jsonResponse(ref("InvoiceDetail"), "Created"), ...errors(400, 401, 403, 404, 409) },
@@ -610,7 +617,7 @@ export const invoices: ModuleSpec = {
         description: "Drafts render live without a number; issued invoices return the stored document. Served with a restrictive document CSP.",
         operationId: "previewInvoice",
         parameters: [pathId()],
-        responses: { 200: html(), ...errors(400, 401, 404) },
+        responses: { 200: html(), ...errors(400, 401, 404, 503) },
       },
     },
     "/invoicing/invoices/{id}/document": {
@@ -729,7 +736,7 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Issue a draft invoice",
         description:
-          "Assigns the number, freezes seller, buyer and totals snapshots and stores the hashed HTML document. Idempotent: an issued invoice returns `alreadyIssued: true`. Non-PLN invoices need an NBP rate; `fx` overrides the lookup (503 `fx_unavailable` when none is available). Missing separate income FX does not block issue; an elected common rate requires an NBP table and cannot be overridden manually. Production issuance needs a confirmed seller profile (403).",
+          "Assigns the number, freezes seller, buyer and totals snapshots and stores the hashed HTML document. An undecided `np I` returns 400 (`field: buyerAccountsForTax`). Idempotent: an issued invoice returns `alreadyIssued: true`. Non-PLN invoices need an NBP rate; `fx` overrides the lookup (503 `fx_unavailable` when none is available). Missing separate income FX does not block issue; an elected common rate requires an NBP table and cannot be overridden manually. Production issuance needs a confirmed seller profile (403).",
         operationId: "issueInvoice",
         parameters: [pathId()],
         requestBody: {
@@ -812,7 +819,7 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Queue the invoice for KSeF delivery",
-        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
+        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
         parameters: [pathId()],
         responses: {
@@ -826,7 +833,7 @@ export const invoices: ModuleSpec = {
       get: {
         tags,
         summary: "Download the FA(3) invoice XML for manual KSeF upload",
-        description: "Returns the saved submission XML or builds it from the issued invoice snapshots. Does not queue, send or change delivery status. Refuses drafts and imports (400), deleted invoices or corrections missing the accepted base in InOut (409), and unsupported or invalid FA(3) data (422). Requires the offline XSD validator (503 if unavailable).",
+        description: "Returns the saved submission XML or builds it from the issued invoice snapshots. Without saved XML an undecided `np I` is refused (422). Does not queue, send or change delivery status. Refuses drafts and imports (400), deleted invoices or corrections missing the accepted base in InOut (409), and unsupported or invalid FA(3) data (422). Requires the offline XSD validator (503 if unavailable).",
         operationId: "downloadInvoiceKsefXml",
         parameters: [pathId()],
         responses: { 200: { description: "FA(3) XML as a UTF-8 attachment", content: { "application/xml": { schema: { type: "string" } } } }, ...errors(400, 401, 404, 409, 422, 503) },
@@ -846,11 +853,16 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Run a KSeF operator action",
         description:
-          "For submissions stopped at `needs_reconciliation`. `retry_reconcile` looks up the remote state again and never resends. `mark_rejected_resend` records that the operator confirmed in KSeF nothing was accepted and allows one new send; it is also allowed from `rejected`. Other states return 409.",
+          "For submissions stopped at `needs_reconciliation`. `retry_reconcile` looks up the remote state again and never resends. `mark_rejected_resend` records that the operator confirmed in KSeF nothing was accepted and allows one new send; it is also allowed from `rejected`. `confirm_queued_tax` reviews an undecided queued XML without a session or invoice reference. For either delivery action on unresolved np I, supply an explicit buyerAccountsForTax and the reviewed xmlSha256. A mismatched declaration is refused (422); a stale digest or invalid state returns 409. Confirmation can release an active job immediately; a cancelled job still requires explicit resumption.",
         operationId: "ksefOperatorAction",
         parameters: [pathId()],
-        requestBody: jsonBody(object({ action: { type: "string", enum: ["retry_reconcile", "mark_rejected_resend"] }, note: str(500, { minLength: 3 }) })),
-        responses: { 200: jsonResponse(object({ state: { type: "string", enum: ["submitted", "queued"] } })), ...errors(400, 401, 403, 404, 409) },
+        requestBody: jsonBody(object({
+          action: { type: "string", enum: ["retry_reconcile", "mark_rejected_resend", "confirm_queued_tax"] },
+          note: str(500, { minLength: 3 }),
+          buyerAccountsForTax: { type: "boolean" },
+          xmlSha256: { type: "string", description: "Base64 SHA-256 of the reviewed submission XML." },
+        }, ["buyerAccountsForTax", "xmlSha256"])),
+        responses: { 200: jsonResponse(object({ state: { type: "string", enum: ["submitted", "queued"] } })), ...errors(400, 401, 403, 404, 409, 422) },
       },
     },
     "/invoicing/templates": {

@@ -177,6 +177,8 @@ export function buildFa3Xml(inv: Fa3Input): string {
   check(inv.invoiceNumber.length > 0 && inv.invoiceNumber.length <= 256, "invoiceNumber length");
   check(inv.lines.length > 0, "at least one line");
   const kor = inv.correction;
+  if (inv.lines.some((l) => l.vatRate === "np I") || kor?.linesBefore.some((l) => l.vatRate === "np I"))
+    check(typeof inv.reverseCharge === "boolean", "np I requires an explicit reverseCharge decision");
   if (kor) {
     check(kor.reason.length > 0 && kor.reason.length <= 256, "correction reason length");
     check(DATE.test(kor.originalIssueDate), "originalIssueDate format");

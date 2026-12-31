@@ -9,6 +9,7 @@ export async function operationalSignals(db: Db, now: Date) {
   const [j] = await db`
     select
       extract(epoch from (${now}::timestamptz - min(coalesce(seller_blocked_at, run_at)) filter (where state = 'pending' and coalesce(seller_blocked_at, run_at) <= ${now})))::int as oldest_pending,
+      count(*) filter (where state in ('pending', 'running') and buyer_tax_blocked_at is not null)::int as buyer_tax_blocked,
       count(*) filter (where state in ('pending', 'running') and seller_blocked_at is not null)::int as seller_blocked,
       count(*) filter (where state = 'held')::int as held,
       count(*) filter (where state = 'failed')::int as failed,
@@ -31,6 +32,7 @@ export async function operationalSignals(db: Db, now: Date) {
   if (jobs.held > 0) problems.push("jobs_held");
   if (jobs.failed > 0) problems.push("jobs_failed");
   if (jobs.stuckRunning > 0) problems.push("jobs_stuck");
+  if (j.buyer_tax_blocked > 0) problems.push("ksef_buyer_tax_blocked");
   if (j.seller_blocked > 0) problems.push("ksef_seller_blocked");
   if (k.recon > 0) problems.push("ksef_needs_reconciliation");
   return { ok: problems.length === 0, problems, backup, jobs, ksef: { needsReconciliation: k.recon } };

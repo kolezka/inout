@@ -1,7 +1,7 @@
 import type { Db } from "../../db.ts";
 import { fail } from "../../../../../packages/contracts/src/index.ts";
 import { compileTemplate, renderTemplate, TemplateError, type Compiled } from "../../../../../packages/domain/src/template.ts";
-import { BUILTIN_TEMPLATE, BUILTIN_TEMPLATE_EN, documentView, type DocumentInput } from "./document.ts";
+import { BUILTIN_TEMPLATE, BUILTIN_TEMPLATE_EN, documentView, LABELS, type DocumentInput, type DocumentView } from "./document.ts";
 import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts";
 import type { PdfRenderer } from "./pdf.ts";
 import { galleryPreset } from "./gallery.ts";
@@ -64,6 +64,7 @@ const SAMPLE_EN: DocumentInput = {
   notes: "Thank you for your business",
   language: "en",
   currency: "USD",
+  buyerAccountsForTax: true,
   fx: { rate: "3.9876", tableNo: "231/A/NBP/2026", date: "2026-11-26" },
   buyer: { name: "Sample Buyer Inc.", nip: null, kind: "foreign", taxId: "12-3456789", addressLine1: "100 Market Street", addressLine2: "San Francisco, CA 94105", countryCode: "US" },
   totals: {
@@ -115,7 +116,6 @@ function vatFields(d: DocumentInput): Field[] {
     ...v.rates.map((r) => ({ label: `netto dla stawki ${r.rate}`, text: r.net })),
     // A rate outside Polish VAT has no VAT amount to show.
     ...v.rates.filter((r) => r.rate !== v.labels.np).map((r) => ({ label: `VAT dla stawki ${r.rate}`, text: r.vat })),
-    ...(v.reverseCharge ? [{ label: "adnotacja odwrotne obciążenie", text: v.reverseCharge }] : []),
     ...(v.fx ? [{ label: "kurs NBP", text: v.fx.text }] : []),
     { label: "suma brutto", text: v.totals.gross },
     { label: "kwota do zapłaty", text: v.amountDue.value },
@@ -142,10 +142,50 @@ export function visibleTextApprox(html: string): string {
     .replace(/<(script|style|template|noscript|textarea|title)[\s\S]*?<\/\1>/gi, " ")
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<("[^"]*"|'[^']*'|[^'">])*>/g, " ")
+    .replace(/&#(x[0-9a-f]+|[0-9]+);/gi, (_, code: string) => {
+      const point = /^x/i.test(code) ? parseInt(code.slice(1), 16) : Number(code);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : "�";
+    })
     .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, "\u00a0").replace(/&amp;/g, "&");
 }
 
 const norm = (s: string) => s.replace(/[\s\u00a0]+/g, " ");
+const chargeLabel = "adnotacja odwrotne obciążenie";
+
+function correctCharge(text: string, expected: string) {
+  const lower = norm(text).toLowerCase();
+  return expected ? lower.includes(expected.toLowerCase()) : !Object.values(LABELS).some((l) => lower.includes(l.reverseCharge.toLowerCase()));
+}
+
+// Keep layout inputs such as currency, classes and tables. A note or line name that quotes
+// the annotation must not pass for the template's own declaration (or invalidate a negative).
+function maskIncidentalCharge(path: string, value: string) {
+  return path === "reverseCharge" || path === "labels.reverseCharge" ? value : value.replace(/reverse\s+charge|odwrotne\s+obciążenie/gi, (s) => "_".repeat(s.length));
+}
+
+// The renderer's own deadline starts after its queue. Bound the total wait as issuance
+// holds the numbering lock, and roll back rather than freezing an unchecked document.
+async function printText(pdf: PdfRenderer, html: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([pdf.visibleText(html), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("print check deadline")), 3000);
+    })]);
+  } catch {
+    throw fail("internal", "Cannot verify invoice print visibility. Retry or use the built-in template.", 503, { field: "templateId" });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Guard persisted custom templates predating the np I decision, for the actual invoice being rendered. */
+export async function assertReverseChargeTemplate(template: Compiled, view: DocumentView, pdf?: PdfRenderer) {
+  const html = renderTemplate(template, view, maskIncidentalCharge);
+  const markup = visibleTextApprox(html);
+  const text = pdf ? await printText(pdf, html) : markup;
+  if (!correctCharge(text, view.reverseCharge) || (!view.reverseCharge && !correctCharge(markup, "")))
+    throw fail("validation_failed", "The invoice template does not match the reverse charge decision. Use {{reverseCharge}} or select another template.", 400, { field: "templateId" });
+}
 
 export interface CheckResult {
   compiled: Compiled;
@@ -153,10 +193,17 @@ export interface CheckResult {
   missing: string[];
 }
 
-function compileAndRender(src: string, d: DocumentInput) {
+function renderSamples(src: string, language: DocLanguage) {
   try {
     const compiled = compileTemplate(src);
-    return { compiled, html: renderTemplate(compiled, documentView(d)) };
+    const render = (d: DocumentInput) => {
+      const view = documentView(d);
+      // Exercise both branches without replacing the Polish sample's two taxable rates.
+      const on = renderTemplate(compiled, { ...view, reverseCharge: view.labels.reverseCharge });
+      const off = renderTemplate(compiled, { ...view, reverseCharge: "" });
+      return { on, off, html: view.reverseCharge ? on : off };
+    };
+    return { compiled, vat: render(SAMPLES[language].vat), corr: render(SAMPLES[language].correction) };
   } catch (e) {
     if (e instanceof TemplateError) throw fail("validation_failed", e.message, 400, { field: "html", line: e.line });
     throw e;
@@ -169,13 +216,20 @@ function compileAndRender(src: string, d: DocumentInput) {
  */
 export async function checkTemplate(src: string, pdf?: PdfRenderer, language: DocLanguage = "pl"): Promise<CheckResult> {
   const { vat: SAMPLE, correction: CORRECTION_SAMPLE } = SAMPLES[language];
-  const vat = compileAndRender(src, SAMPLE);
-  const corr = compileAndRender(src, CORRECTION_SAMPLE);
-  const textOf = async (html: string) => norm(pdf ? await pdf.visibleText(html) : visibleTextApprox(html));
-  const [vatText, corrText] = await Promise.all([textOf(vat.html), textOf(corr.html)]);
-  const miss = (text: string, fields: Field[]) => fields.filter((f) => !text.includes(norm(f.text))).map((f) => f.label);
-  const missing = [...new Set([...miss(vatText, vatFields(SAMPLE)), ...miss(corrText, [...vatFields(CORRECTION_SAMPLE), ...correctionFields(CORRECTION_SAMPLE)]).map((l) => (l.startsWith("korekta:") ? l : `korekta: ${l}`))])];
-  return { compiled: vat.compiled, html: vat.html, missing };
+  const { compiled, vat, corr } = renderSamples(src, language);
+  const miss = async (sample: typeof vat, fields: Field[]) => {
+    // Required fields must print in both branches. A fixed annotation must be absent
+    // from the negative branch, not merely hidden by print CSS.
+    const on = norm(pdf ? await pdf.visibleText(sample.on) : visibleTextApprox(sample.on));
+    const offMarkup = visibleTextApprox(sample.off);
+    const off = norm(pdf ? await pdf.visibleText(sample.off) : offMarkup);
+    const missing = fields.filter((f) => !on.includes(norm(f.text)) || !off.includes(norm(f.text))).map((f) => f.label);
+    if (!correctCharge(on, LABELS[language].reverseCharge) || !correctCharge(off, "") || !correctCharge(offMarkup, "")) missing.push(chargeLabel);
+    return missing;
+  };
+  const [invoice, correction] = await Promise.all([miss(vat, vatFields(SAMPLE)), miss(corr, [...vatFields(CORRECTION_SAMPLE), ...correctionFields(CORRECTION_SAMPLE)])]);
+  const missing = [...new Set([...invoice, ...correction.map((l) => (l.startsWith("korekta:") ? l : `korekta: ${l}`))])];
+  return { compiled, html: vat.html, missing };
 }
 
 const toApi = (r: any) => ({

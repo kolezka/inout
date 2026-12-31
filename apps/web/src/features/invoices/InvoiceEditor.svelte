@@ -3,7 +3,7 @@
   import { get, post, put, del, money, errorText, ApiFailure, fxRateText, plDate } from "../../lib/api.ts";
   import { ask } from "../../lib/confirm.ts";
   import { parseTaxId } from "../../../../../packages/domain/src/parties.ts";
-  import { bodyFromForm, formFromInvoice, isUsdService } from "./editor-form.ts";
+  import { bodyFromForm, formFromInvoice, hasNpI, isUsdService } from "./editor-form.ts";
   let { id, correctionOf, onDone }: { id?: string; correctionOf?: any; onDone: (id?: string) => void } = $props();
 
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
@@ -18,7 +18,7 @@
   const LUMP_SUM_RATES = ["17", "15", "14", "12.5", "12", "10", "8.5", "5.5", "3", "2"];
   // Also shown when a line already has a rate, so it stays editable after the seller changes tax form.
   const showLumpSum = $derived(seller?.incomeTaxForm === "lump_sum" || d.lines.some((l: any) => l.lumpSumRate));
-  let d = $state<any>({ buyerId: "", currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", documentTitle: "", transferTitle: "", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
+  let d = $state<any>({ buyerId: "", buyerAccountsForTax: null, currency: "PLN", language: "", issueDate: today, saleDate: today, dueDate: plus14, paymentMethod: "transfer", notes: "", correctionReason: "", splitPayment: false, saleKind: "service", documentTitle: "", transferTitle: "", lines: [{ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: "23" }] });
   let version = $state(0);
   let preview = $state<any>(null);
   let error = $state("");
@@ -31,6 +31,18 @@
   const period = $derived(canSetPeriod ? d.servicePeriod : null);
   // Editing an issued invoice that has not gone to KSeF yet: same form, it keeps its number.
   let issuedNumber = $state<string | null>(null);
+  let pendingDelivery = $state(false);
+  let beforeHasNpI = $state(false);
+  const askBuyerTax = $derived(hasNpI(d.lines, beforeHasNpI));
+  const missingIssuedAnswer = $derived(!!issuedNumber && askBuyerTax && d.buyerAccountsForTax == null);
+  $effect(() => {
+    if (!askBuyerTax) d.buyerAccountsForTax = null;
+  });
+
+  function selectBuyer(id: string) {
+    if (id !== d.buyerId) d.buyerAccountsForTax = null;
+    d.buyerId = id;
+  }
 
   // Live recognition of the tax id, before saving; the server parses it again.
   const TAX_ERRORS: Record<string, string> = {
@@ -98,14 +110,17 @@
         version = inv.version;
         isCorrection = inv.kind === "correction";
         appOriginal = inv.kind === "vat" && inv.origin === "app";
+        beforeHasNpI = inv.beforeHasNpI;
         if (inv.status === "issued") {
           issuedNumber = inv.number;
+          pendingDelivery = inv.ksef?.state === "queued" && !inv.ksef.cancelled;
           if (!inv.editable) error = "Tej faktury nie można już edytować, bo trafiła do KSeF albo ma korektę. Wystaw korektę.";
         }
         d = formFromInvoice(inv);
       } else if (correctionOf) {
         isCorrection = true;
-        d = { ...d, buyerId: correctionOf.buyerId, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? "" })) };
+        beforeHasNpI = correctionOf.correctionBaseHasNpI;
+        d = { ...d, buyerId: correctionOf.buyerId, buyerAccountsForTax: null, currency: correctionOf.currency ?? "PLN", language: correctionOf.language ?? "", saleDate: correctionOf.saleDate, lines: correctionOf.lines.map((l: any) => ({ name: l.name, unit: l.unit, quantity: l.quantity, unitNetPrice: l.unitNetPrice, vatRate: l.vatRate, lumpSumRate: l.lumpSumRate ?? "" })) };
       }
     } catch (e) {
       error = errorText(e);
@@ -133,7 +148,7 @@
       const body = { name: nb.name, taxId: nb.taxId, addressLine1: nb.addressLine1, ...(nb.countryCode ? { countryCode: nb.countryCode.toUpperCase() } : {}), ...(nb.language ? { language: nb.language } : {}) };
       const b = await post("/invoicing/buyers", body);
       buyers = [...buyers, b];
-      d.buyerId = b.id;
+      selectBuyer(b.id);
       newBuyer = null;
     } catch (e) {
       error = e instanceof ApiFailure && (e.details as any)?.field === "taxId" ? `Identyfikator podatkowy: ${recognised && !recognised.ok ? recognised.text : e.message}` : errorText(e);
@@ -142,12 +157,13 @@
 
   async function save(e: Event) {
     e.preventDefault();
+    if (missingIssuedAnswer) return;
     busy = true;
     error = "";
     const body = bodyFromForm(d, isCorrection);
     try {
       if (id && issuedNumber) {
-        if (!(await ask({ title: `Zapisać zmiany w fakturze ${issuedNumber}?`, body: "Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.", ok: "Zapisz zmiany" }))) return;
+        if (!(await ask({ title: `Zapisać zmiany w fakturze ${issuedNumber}?`, body: pendingDelivery ? "Faktura zachowa numer. Zapis zastąpi dokument i XML w kolejce. Wysyłka do KSeF może ruszyć od razu." : "Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.", ok: "Zapisz zmiany" }))) return;
         await put(`/invoicing/invoices/${id}/issued`, { ...body, version });
         onDone(id);
       } else if (id) {
@@ -186,18 +202,18 @@
   <div class="ph">
     <h1>{correctionOf ? `Korekta ${correctionOf.number}` : issuedNumber ? `Edytuj fakturę ${issuedNumber}` : id ? "Edytuj szkic" : "Nowa faktura"}</h1>
     <button type="button" class="btn secondary" onclick={() => onDone(correctionOf ? correctionOf.id : id)} data-testid="cancel-invoice">Anuluj</button>
-    <button type="submit" class="btn" disabled={busy} data-testid="save-invoice">{issuedNumber ? "Zapisz zmiany" : "Zapisz szkic"}</button>
+    <button type="submit" class="btn" disabled={busy || missingIssuedAnswer} data-testid="save-invoice">{issuedNumber ? "Zapisz zmiany" : "Zapisz szkic"}</button>
   </div>
   <div class="wrap">
     {#if !seller}<p class="notice" style="margin-top:12px">Uzupełnij dane sprzedawcy w Ustawieniach, zanim wystawisz fakturę.</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#if issuedNumber}<p class="notice" style="margin-top:12px" data-testid="issued-edit-note">Faktura zachowa numer. Dokument zostanie wygenerowany ponownie.</p>{/if}
+    {#if issuedNumber}<p class="notice" style="margin-top:12px" data-testid="issued-edit-note">Faktura zachowa numer. Dokument zostanie wygenerowany ponownie. {#if missingIssuedAnswer}Przed zapisem uzupełnij odpowiedź o podatku dla np I pod pozycjami faktury.{/if}</p>{/if}
     <section>
       <div class="group-h">Nabywca</div>
       <div class="group">
         <div class="row">
           <label for="buyer">Nabywca</label>
-          <select id="buyer" bind:value={d.buyerId} data-testid="buyer">
+          <select id="buyer" bind:value={() => d.buyerId, selectBuyer} data-testid="buyer">
             <option value="">Wybierz…</option>
             {#each buyers as b}<option value={b.id}>{b.name}{b.kind && b.kind !== "domestic" ? ` (${b.countryCode})` : ""}</option>{/each}
           </select>
@@ -354,6 +370,23 @@
       </section>
     {/each}
     <button type="button" class="btn secondary block dashed" style="margin-top:16px" onclick={() => d.lines.push({ name: "", unit: "szt.", quantity: "1", unitNetPrice: "", vatRate: d.currency === "PLN" ? "23" : "np I", ...(seller?.incomeTaxForm === "lump_sum" ? { lumpSumRate: seller.lumpSumRate ?? "" } : {}) })}>Dodaj pozycję</button>
+    {#if askBuyerTax}
+      <fieldset class="mt" style="border:0;padding:0;min-width:0" aria-describedby="buyer-tax-help" data-testid="buyer-tax">
+        <legend class="group-h">Czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I?</legend>
+        <div class="group">
+          <div class="row" style="flex-wrap:wrap">
+            <label class="split" style="width:auto;align-items:center;cursor:pointer"><input type="radio" name="buyerAccountsForTax" value={true} bind:group={d.buyerAccountsForTax} required={!!issuedNumber} data-testid="buyer-tax-yes" />Tak</label>
+            <label class="split" style="width:auto;align-items:center;cursor:pointer"><input type="radio" name="buyerAccountsForTax" value={false} bind:group={d.buyerAccountsForTax} required={!!issuedNumber} data-testid="buyer-tax-no" />Nie</label>
+            {#if d.buyerAccountsForTax != null}<button type="button" class="textbtn" onclick={() => (d.buyerAccountsForTax = null)} data-testid="buyer-tax-reset">Wyczyść wybór</button>{/if}
+          </div>
+        </div>
+        <p id="buyer-tax-help" class="group-f">
+          {#if beforeHasNpI}Odpowiedź dotyczy także pozycji np I sprzed korekty.{/if}
+          {#if d.buyerAccountsForTax == null}{issuedNumber ? "Wybierz odpowiedź przed zapisem." : "Możesz zapisać szkic bez odpowiedzi. Wybierz ją przed wystawieniem faktury."}{/if}
+          „Tak” dodaje adnotację „odwrotne obciążenie”. Dla np II adnotacja pojawia się zawsze.
+        </p>
+      </fieldset>
+    {/if}
     <section>
       <div class="group-h">Podsumowanie (liczone przez serwer)</div>
       <div class="group" data-testid="preview">

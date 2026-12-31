@@ -32,6 +32,28 @@ describe("invoice editor form", () => {
     expect(formFromInvoice({ ...detail, documentTitle: "Rachunek", transferTitle: "Zamówienie 7" })).toMatchObject({ documentTitle: "Rachunek", transferTitle: "Zamówienie 7" });
     expect(formFromInvoice({ ...detail, documentTitle: null, transferTitle: null })).toMatchObject({ documentTitle: "", transferTitle: "" });
   });
+
+  for (const choice of [null, false, true]) {
+    test(`np I keeps the buyer tax decision (${choice}) when reopening the editor`, () => {
+      const inv = { ...detail, currency: "USD", buyerAccountsForTax: choice, lines: [{ ...detail.lines[0], vatRate: "np I" }] };
+      expect(formFromInvoice(inv).buyerAccountsForTax).toBe(choice);
+    });
+  }
+
+  test("a missing historical answer is not a negative answer", () => {
+    expect(formFromInvoice({ ...detail, lines: [{ ...detail.lines[0], vatRate: "np I" }] }).buyerAccountsForTax).toBeNull();
+  });
+
+  test("a correction keeps the answer even if only its before state has np I", () => {
+    expect(formFromInvoice({ ...detail, kind: "correction", beforeHasNpI: true, buyerAccountsForTax: false }).buyerAccountsForTax).toBe(false);
+  });
+
+  test("np II alone clears a stale choice but does not hide a mixed invoice's np I answer", () => {
+    const lines = [{ ...detail.lines[0], vatRate: "np II" }];
+    expect(formFromInvoice({ ...detail, lines, buyerAccountsForTax: true }).buyerAccountsForTax).toBeNull();
+    lines.push({ ...detail.lines[0], vatRate: "np I" });
+    expect(formFromInvoice({ ...detail, lines, buyerAccountsForTax: false }).buyerAccountsForTax).toBe(false);
+  });
 });
 
 const usd = { ...detail, kind: "vat", origin: "app", currency: "USD" };

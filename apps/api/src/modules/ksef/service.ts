@@ -1,14 +1,13 @@
 import { requireDeliverySeller, requireEnvironment, type KsefScope } from "../invoices/seller.ts";
 import type { Db } from "../../db.ts";
-import { fail } from "../../../../../packages/contracts/src/index.ts";
+import { ApiError, fail } from "../../../../../packages/contracts/src/index.ts";
 import { minorToDecimalString } from "../../../../../packages/domain/src/money.ts";
-import type { InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
+import { reverseChargeFor, type InvoiceTotals } from "../../../../../packages/domain/src/invoices.ts";
 import { buildFa3Xml, sha256Base64, type Fa3BuyerId, type Fa3Currency, type Fa3Input, type Fa3VatRate } from "../../../../../integrations/ksef/fa3.ts";
 import { FA3_XSD, findXmllint, validateWithXsd } from "../../../../../integrations/ksef/validate.ts";
 import { isoDate } from "../invoices/service.ts";
 import { normaliseRate } from "../invoices/nbp.ts";
 import { recordEvent, type EventSource } from "../invoices/events.ts";
-import { isReverseCharge } from "../invoices/document.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
 export const KSEF_QUEUE = "ksef";
@@ -33,6 +32,18 @@ export interface CorrectedRef {
   ksefNumber?: string;
 }
 
+// Only InOut's frozen FA(3) payloads, not arbitrary uploaded XML. P_18A is a different field.
+export function storedReverseCharge(xml: string): boolean | null {
+  const value = xml.match(/<P_18>([12])<\/P_18>/)?.[1];
+  return value ? value === "1" : null;
+}
+
+function requireReverseChargeDecision(inv: any, reviewed?: boolean | null): boolean {
+  const charge = reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? reviewed);
+  if (charge === null) throw fail("validation_failed", "Missing np I buyer tax decision; review the invoice before creating XML or sending", 422, { field: "buyerAccountsForTax" });
+  return charge;
+}
+
 export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Input {
   // For a correction the snapshot holds { before, after, delta }: lines go out as before (StanPrzed) and after, totals as the delta.
   const snap = inv.totals_snapshot;
@@ -55,7 +66,7 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
     servicePeriod: inv.service_from ? { from: isoDate(inv.service_from), to: saleDate } : undefined,
     currency: inv.currency as Fa3Currency,
     exchangeRate: inv.fx_rate == null ? undefined : normaliseRate(String(inv.fx_rate)),
-    reverseCharge: isReverseCharge([...t.lines.map((l) => l.vatRate), ...(isKor ? (snap.before as InvoiceTotals).lines.map((l) => l.vatRate) : [])]),
+    reverseCharge: requireReverseChargeDecision(inv),
     splitPayment: !!inv.split_payment,
     lines: fa3Lines(t),
     // Both sets of correction lines are present, so unchanged rates need their zero deltas too.
@@ -98,6 +109,7 @@ export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; ha
   try {
     xml = buildFa3Xml(fa3InputFromInvoice(inv, corrected));
   } catch (e: any) {
+    if (e instanceof ApiError) throw e;
     throw fail("validation_failed", `Cannot build FA(3): ${e.message}`, 422);
   }
   return { xml, hash: sha256Base64(xml) };
@@ -136,7 +148,7 @@ export async function resumeCancelled(tx: Db, id: string) {
     where id = ${id} and cancelled_at is not null and state = 'queued' and session_reference is null returning id`;
   if (!rows.length) throw fail("conflict", "Cannot resume an in-flight submission", 409);
   await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, locked_at = null, last_error = null,
-    seller_blocked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + id}`;
+    seller_blocked_at = null, buyer_tax_blocked_at = null, updated_at = now() where dedupe_key = ${"ksef:" + id}`;
   await tx`insert into ksef_attempts (submission_id, kind, outcome) values (${id}, 'operator', 'requeued')`;
 }
 
@@ -148,7 +160,8 @@ export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource
     if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
     if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     requireEnvironment(scope, inv.environment);
-    const [existing] = await tx`select id, state, cancelled_at, environment from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    const [existing] = await tx`select id, state, cancelled_at, environment, session_reference, reviewed_buyer_tax from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    if (existing?.state === "queued" && !existing.session_reference) requireReverseChargeDecision(inv, existing.reviewed_buyer_tax);
     if (existing?.cancelled_at) {
       requireEnvironment(scope, existing.environment);
       await requireDeliverySeller(tx, inv);
@@ -197,21 +210,44 @@ export async function ksefDetail(db: Db, invoiceId: string) {
 
 /**
  * Operator actions for submissions stopped at needs_reconciliation:
+ * - confirm_queued_tax: confirm a legacy, unclaimed XML without changing its bytes or resetting a session.
  * - retry_reconcile: look up the remote state again (never resends by itself).
  * - mark_rejected_resend: operator confirmed in KSeF that nothing was accepted; allow one new send.
  */
-export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend", note: string, scope: KsefScope) {
+export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend" | "confirm_queued_tax", note: string, scope: KsefScope, review?: { buyerAccountsForTax: unknown; xmlSha256: unknown }) {
   return db.begin(async (tx) => {
     const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (!k) throw fail("not_found", "No KSeF submission", 404);
     // The delete holds this row lock too, so a deleted invoice is seen here once its delete has committed.
-    const [inv] = await tx`select deleted_at, environment, seller_snapshot from invoices where id = ${invoiceId}`;
+    const [inv] = await tx`select deleted_at, environment, seller_snapshot, totals_snapshot, buyer_accounts_for_tax from invoices where id = ${invoiceId}`;
     requireEnvironment(scope, inv.environment);
     requireEnvironment(scope, k.environment);
-    if (action === "mark_rejected_resend") await requireDeliverySeller(tx, inv);
     if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
-    if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
+    if (action === "confirm_queued_tax") {
+      if (k.state !== "queued" || k.session_reference || k.invoice_reference || k.reviewed_buyer_tax != null || reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax) !== null)
+        throw fail("conflict", "No unclaimed XML awaiting a buyer tax decision", 409);
+    } else if (k.state !== "needs_reconciliation" && !(action === "mark_rejected_resend" && k.state === "rejected")) {
       throw fail("conflict", `Operator action not allowed in state ${k.state}`, 409);
+    }
+    let detail: Record<string, unknown> = { note };
+    if (action !== "retry_reconcile") {
+      await requireDeliverySeller(tx, inv);
+      if (reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? k.reviewed_buyer_tax) === null) {
+        if (typeof review?.buyerAccountsForTax !== "boolean")
+          throw fail("validation_failed", "Review buyer tax liability before releasing this XML", 422, { field: "buyerAccountsForTax" });
+        if (review.xmlSha256 !== k.xml_sha256_b64 || sha256Base64(k.xml) !== review.xmlSha256)
+          throw fail("conflict", "Review the current XML before releasing it", 409);
+        if (requireReverseChargeDecision(inv, review.buyerAccountsForTax) !== storedReverseCharge(k.xml))
+          throw fail("validation_failed", "Buyer tax decision conflicts with the frozen XML; do not resend", 422);
+        await tx`update ksef_submissions set reviewed_buyer_tax = ${review.buyerAccountsForTax} where id = ${k.id}`;
+        detail = { note, buyerAccountsForTax: review.buyerAccountsForTax, xmlSha256: review.xmlSha256 };
+      } else if (review) throw fail("conflict", "This invoice already has a decision", 409);
+    }
+    if (action === "confirm_queued_tax") {
+      await tx`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${k.id}, 'operator', ${action}, ${detail})`;
+      if (!k.cancelled_at) await tx`update jobs set run_at = now(), buyer_tax_blocked_at = null, updated_at = now()
+        where dedupe_key = ${"ksef:" + k.id} and state = 'pending'`;
+      return { state: "queued" };
     }
     const nextState = action === "retry_reconcile" ? "submitted" : "queued";
     const phase = action === "retry_reconcile" ? "reconcile" : "send";
@@ -219,8 +255,8 @@ export async function operatorAction(db: Db, invoiceId: string, action: "retry_r
       session_reference = case when ${phase} = 'send' then null else session_reference end,
       invoice_reference = case when ${phase} = 'send' then null else invoice_reference end,
       last_error = null, updated_at = now() where id = ${k.id}`;
-    await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, payload = ${{ submissionId: k.id, phase }}, updated_at = now() where dedupe_key = ${"ksef:" + k.id}`;
-    await tx`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${k.id}, 'operator', ${action}, ${{ note }})`;
+    await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, buyer_tax_blocked_at = null, payload = ${{ submissionId: k.id, phase }}, updated_at = now() where dedupe_key = ${"ksef:" + k.id}`;
+    await tx`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${k.id}, 'operator', ${action}, ${detail})`;
     return { state: nextState };
   });
 }
