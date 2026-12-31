@@ -1,10 +1,11 @@
 // Docker-free check of the production image layout: copies exactly what the Dockerfile copies, installs
 // production dependencies only, then runs migrate, api, worker and backup from that tree against a throwaway DB.
 // Catches missing COPY lines and dev-only imports. Usage: PG_BIN_DIR=... bun run tests/ops/image-layout.ts
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { startDevPg } from "../../scripts/dev-db.ts";
+import { imageLayout } from "./image-copy.ts";
 
 const root = join(import.meta.dir, "..", "..");
 const stage = mkdtempSync(join(tmpdir(), "inout-image-"));
@@ -20,45 +21,25 @@ function sh(cmd: string[], opts: { cwd?: string; env?: Record<string, string> } 
 }
 
 // 1. Build stage: manifests + lockfile, production install, then sources and web build.
-const dockerfile = readFileSync(join(root, "Dockerfile"), "utf8");
-const build = join(stage, "build");
-const copies = [...dockerfile.matchAll(/^COPY (?!--from)(.+) (\S+)$/gm)].map((m) => ({ srcs: m[1]!.split(/\s+/), dest: m[2]! }));
-mkdirSync(build, { recursive: true });
-for (const { srcs, dest } of copies) {
-  for (const s of srcs) {
-    if (s === ".") {
-      cpSync(root, build, { recursive: true, filter: (p) => !/\/(node_modules|dist|\.git|\.data|\.design|\.worktrees|backups)(\/|$)/.test(p.slice(root.length)) && !/\.env$/.test(p) });
-    } else {
-      const to = dest.endsWith("/") ? join(build, dest, s.split("/").pop()!) : join(build, dest === "./" ? s : dest);
-      mkdirSync(dirname(to), { recursive: true });
-      cpSync(join(root, s), to);
-    }
-  }
-}
+const layout = imageLayout(root, stage);
+const { build, app } = layout;
+layout.copyManifests();
 let r = sh(["bun", "install", "--frozen-lockfile", "--production", "--ignore-scripts"], { cwd: build });
 step("bun install --frozen-lockfile --production", r.code === 0, r.code ? r.out.slice(-400) : "");
+layout.copySources();
 r = sh(["bun", "run", "scripts/build-web.ts"], { cwd: build });
 step("web build in build stage", r.code === 0, r.code ? r.out.slice(-400) : "");
 
-// 2. Runtime stage: only the paths copied --from=build.
-const app = join(stage, "app");
-mkdirSync(app, { recursive: true });
-for (const m of dockerfile.matchAll(/^COPY --from=build \S+ (.+) (\S+)$/gm)) {
-  const srcs = m[1]!.split(/\s+/);
-  const dest = m[2]!;
-  for (const s of srcs) {
-    const rel = s.replace(/^\/app\//, "");
-    const to = dest.endsWith("/") && srcs.length > 1 ? join(app, dest, rel.split("/").pop()!) : join(app, dest === "./" ? rel : dest);
-    mkdirSync(dirname(to), { recursive: true });
-    cpSync(join(build, rel), to, { recursive: true });
-  }
-}
+// 2. Runtime stage: context files and artifacts from the build image.
+layout.copyRuntime();
+const geist = "usr/local/share/fonts/geist/Geist-Regular.ttf";
+step("Geist installed only in the runtime image", Bun.file(join(stage, "runtime", geist)).size > 0 && !Bun.file(join(stage, "build", geist)).size);
 step("no devDependencies in runtime tree", !Bun.file(join(app, "node_modules", "typescript", "package.json")).size);
 
 // 3. Run the runtime tree against a throwaway database.
 const pg = await startDevPg({ dir: join(stage, "pg"), port: 58000 + (process.pid % 1000), password: "layout-check-only", persistent: false });
 await pg.createDatabase("inout");
-const env = { DATABASE_URL: pg.url("inout"), NODE_ENV: "development", PUBLIC_ORIGIN: "http://localhost", PORT: String(59000 + (process.pid % 1000)), KSEF_ENV: "test" };
+const env = { DATABASE_URL: pg.url("inout"), NODE_ENV: "development", HOST: "127.0.0.1", PUBLIC_ORIGIN: "http://localhost", PORT: String(59000 + (process.pid % 1000)), KSEF_ENV: "test" };
 try {
   r = sh(["bun", "run", "scripts/migrate.ts"], { cwd: app, env });
   step("migrate from image tree", r.code === 0, r.out.trim().split("\n").pop());
@@ -79,7 +60,9 @@ try {
   step("api /health/ready from image tree", ready === 200, String(ready));
   step("SPA and bundle served from image tree", html.includes("<title>") && jsStatus === 200, `${js} ${jsStatus}`);
 
-  const worker = Bun.spawn(["bun", "run", "apps/worker/src/ksef.ts"], { cwd: app, env: { ...process.env, ...env, KSEF_SECRETS_DIR: join(stage, "no-secrets") }, stdout: "pipe", stderr: "pipe" });
+  const worker = Bun.spawn([process.execPath, "--no-env-file", "run", "apps/worker/src/ksef.ts"], {
+    cwd: app, env: { ...env, KSEF_SECRETS_DIR: join(stage, "no-secrets") }, stdout: "pipe", stderr: "pipe",
+  });
   const exited = await Promise.race([worker.exited, Bun.sleep(3000).then(() => null)]);
   const wout = exited === null ? "" : (await new Response(worker.stderr).text()) + (await new Response(worker.stdout).text());
   worker.kill();
@@ -88,8 +71,18 @@ try {
 
   r = sh(["bun", "run", "ops/backup/cli.ts", "keygen", join(stage, "keys")], { cwd: app });
   const bdir = join(stage, "bk");
-  const r2 = sh(["bun", "run", "ops/backup/cli.ts", "create"], { cwd: app, env: { ...env, BACKUP_PUBLIC_KEY: join(stage, "keys", "backup-public.pem"), BACKUP_DIR: bdir } });
+  const r2 = sh(["bun", "run", "ops/backup/cli.ts", "create"], {
+    cwd: app, env: { ...env, BACKUP_PUBLIC_KEY: join(stage, "keys", "backup-public.pem"), BACKUP_DIR: bdir, BACKUP_OFFHOST_DIR: "" },
+  });
   step("backup create from image tree", r.code === 0 && r2.code === 0, r2.out.trim().split("\n").pop());
+  if (r2.code === 0) {
+    const file = readdirSync(bdir).find((name) => name.endsWith(".inoutbak"));
+    if (!file) throw new Error("Backup did not produce an archive");
+    r = sh(["bun", "run", "ops/backup/cli.ts", "verify", join(bdir, file), pg.url("postgres")], {
+      cwd: app, env: { ...env, BACKUP_PRIVATE_KEY: join(stage, "keys", "backup-private.pem") },
+    });
+    step("restore and compare backup from image tree", r.code === 0, r.out.trim().split("\n").pop());
+  }
 } finally {
   await pg.stop();
   rmSync(stage, { recursive: true, force: true });
