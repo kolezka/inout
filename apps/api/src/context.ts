@@ -13,6 +13,8 @@ export interface AppConfig {
   staticDir?: string;
   ai?: { provider: InsightsProvider; monthlyLimit: number; timeoutMs: number } | null;
   ksefEnvironment: "test" | "demo" | "prod";
+  /** Trusted MF UPO signing certificate fingerprint for ksefEnvironment, not the taxpayer seal. */
+  ksefUpoSignerSha256?: string;
   allowKsefProduction?: boolean;
   /** iCloud share link of the InOut shortcut, shown in Settings. */
   iosShortcutUrl?: string | null;

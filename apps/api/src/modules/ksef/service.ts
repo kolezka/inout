@@ -11,6 +11,7 @@ import { recordEvent, type EventSource } from "../invoices/events.ts";
 import { countryToVatPrefix } from "../../../../../packages/domain/src/parties.ts";
 
 export const KSEF_QUEUE = "ksef";
+export const isKsefNumberConflict = (e: any) => (e?.errno ?? e?.code) === "23505" && e?.constraint === "ksef_accepted_number";
 const RATE_MAP: Record<string, Fa3VatRate> = { "23": "23", "8": "8", "5": "5", "0": "0 KR", zw: "zw", "np I": "np I", "np II": "np II" };
 const NO_VAT_AMOUNT = new Set<Fa3VatRate>(["0 KR", "zw", "np I", "np II"]);
 
@@ -91,19 +92,45 @@ export function fa3InputFromInvoice(inv: any, corrected?: CorrectedRef): Fa3Inpu
   };
 }
 
+/** Same lock order as issued edits: correction first, then its original, then submission. */
+export async function lockDeliveryInvoice(tx: Db, invoiceId: string) {
+  // Serialize with edits but allow the worker to insert an event (FK KEY SHARE) while we wait for its submission.
+  const [inv] = await tx`select * from invoices where id = ${invoiceId} for no key update`;
+  if (!inv) throw fail("not_found", "Invoice not found", 404);
+  if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
+  if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
+  if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
+  if (inv.corrected_invoice_id) await tx`select id from invoices where id = ${inv.corrected_invoice_id} for no key update`;
+  return inv;
+}
+
+/** A KOR carries a delta. Hidden acceptances and visible paused sends count; a hidden cancelled send does not. */
+export async function correctionBase(tx: Db, inv: any): Promise<CorrectedRef | undefined> {
+  if (inv.kind !== "correction") return;
+  const [orig] = await tx`
+    select o.number, o.issue_date, k.ksef_number, o.fx_rate is distinct from i.fx_rate as wrong_rate,
+      i.totals_snapshot->'before' is distinct from coalesce((
+        select p.totals_snapshot->'after' from invoices p
+        join ksef_submissions s on s.invoice_id = p.id and s.state = 'accepted'
+        where p.corrected_invoice_id = o.id and p.issued_at < i.issued_at and s.environment = i.environment
+        order by p.issued_at desc limit 1
+      ), o.totals_snapshot) as wrong_base,
+      exists (select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
+        where p.corrected_invoice_id = o.id and p.id <> i.id and (s.cancelled_at is null or p.deleted_at is null) and
+          (s.state in ('queued','submitted','needs_reconciliation') or
+            (s.state = 'accepted' and (p.issued_at >= i.issued_at or s.environment <> i.environment)))) as competing
+    from invoices i join invoices o on o.id = i.corrected_invoice_id and o.environment = i.environment
+    join ksef_submissions k on k.invoice_id = o.id and k.environment = i.environment and k.state = 'accepted'
+    where i.id = ${inv.id}`;
+  if (!orig?.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number in this environment", 409);
+  if (orig.wrong_rate) throw fail("conflict", "Correction exchange rate differs from the accepted original", 409);
+  if (orig.wrong_base || orig.competing) throw fail("conflict", "Correction does not start from the last settled KSeF state", 409, { field: "correctionBase" });
+  return { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
+}
+
 /** The FA(3) XML of an issued invoice row and its Base64 SHA-256, as frozen in its submission. */
 export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; hash: string }> {
-  let corrected: CorrectedRef | undefined;
-  if (inv.kind === "correction") {
-    // A KOR must reference the original's KSeF number, so the original has to be accepted first.
-    const [orig] = await tx`
-      select i.number, i.issue_date, i.fx_rate, k.state, k.ksef_number from invoices i
-      left join ksef_submissions k on k.invoice_id = i.id where i.id = ${inv.corrected_invoice_id}`;
-    if (orig.state !== "accepted" || !orig.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number before correction", 409);
-    // A hidden correction can be restored after the original's rate has changed without changing its totals.
-    if (orig.fx_rate !== inv.fx_rate) throw fail("conflict", "Correction exchange rate differs from the accepted original", 409);
-    corrected = { number: orig.number, issueDate: isoDate(orig.issue_date), ksefNumber: orig.ksef_number };
-  }
+  const corrected = await correctionBase(tx, inv);
   if (inv.seller_snapshot.vatStatus === "exempt") throw fail("invoice_type_unsupported", "KSeF mapping for VAT-exempt sellers is not implemented yet", 422);
   let xml: string;
   try {
@@ -117,24 +144,13 @@ export async function submissionXml(tx: Db, inv: any): Promise<{ xml: string; ha
 
 /** Read the invoice and its frozen payload together, even if a queued invoice is being edited. */
 export async function invoiceXml(db: Db, invoiceId: string): Promise<{ number: string; xml: string }> {
-  // Each KOR carries only its delta. A hidden accepted correction still counts in KSeF, an unsent one does not.
   const [inv] = await db`
-    select i.*, k.xml as submitted_xml,
-      case when i.kind = 'correction' and k.state is distinct from 'accepted' then
-        i.totals_snapshot->'before' is distinct from coalesce((
-          select p.totals_snapshot->'after' from invoices p
-          join ksef_submissions s on s.invoice_id = p.id and s.state = 'accepted'
-          where p.corrected_invoice_id = i.corrected_invoice_id and p.issued_at < i.issued_at
-          order by p.issued_at desc limit 1
-        ), orig.totals_snapshot)
-      end as wrong_base
-    from invoices i
-    left join invoices orig on orig.id = i.corrected_invoice_id
+    select i.*, k.xml as submitted_xml, k.state as submission_state from invoices i
     left join ksef_submissions k on k.invoice_id = i.id where i.id = ${invoiceId}`;
   if (!inv) throw fail("not_found", "Invoice not found", 404);
   if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
   if (inv.origin === "imported" || inv.status !== "issued") throw fail("validation_failed", "XML is available only for invoices issued in this app", 400);
-  if (inv.wrong_base) throw fail("conflict", "Correction does not start from the last state accepted by KSeF", 409);
+  if (inv.submitted_xml && inv.submission_state !== "accepted") await correctionBase(db, inv);
 
   const xml = inv.submitted_xml ?? (await submissionXml(db, inv)).xml;
   if (!findXmllint()) throw fail("internal", "XML schema validation is unavailable on this server", 503);
@@ -155,20 +171,18 @@ export async function resumeCancelled(tx: Db, id: string) {
 /** Freeze the exact XML and enqueue one logical submission. Repeated calls return the existing one. */
 export async function enqueueKsef(db: Db, invoiceId: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select * from invoices where id = ${invoiceId} for update`;
-    if (!inv) throw fail("not_found", "Invoice not found", 404);
-    if (inv.origin === "imported") throw fail("validation_failed", "This invoice was issued outside the app; it is not sent to KSeF from here", 400);
-    if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
+    const inv = await lockDeliveryInvoice(tx, invoiceId);
     requireEnvironment(scope, inv.environment);
-    const [existing] = await tx`select id, state, cancelled_at, environment, session_reference, reviewed_buyer_tax from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    const [existing] = await tx`select id, state, delivery_method, cancelled_at, environment, session_reference, reviewed_buyer_tax from ksef_submissions where invoice_id = ${invoiceId} for update`;
+    if (existing?.delivery_method === "manual") throw fail("conflict", "Manual KSeF acceptance already confirmed", 409);
     if (existing?.state === "queued" && !existing.session_reference) requireReverseChargeDecision(inv, existing.reviewed_buyer_tax);
     if (existing?.cancelled_at) {
       requireEnvironment(scope, existing.environment);
       await requireDeliverySeller(tx, inv);
+      await correctionBase(tx, inv);
       await resumeCancelled(tx, existing.id);
     }
     if (existing) return { submissionId: existing.id, state: existing.state, created: false };
-    if (inv.status !== "issued") throw fail("validation_failed", "Issue the invoice before sending it to KSeF", 400);
     await requireDeliverySeller(tx, inv);
     const { xml, hash } = await submissionXml(tx, inv);
     const [sub] = await tx`
@@ -189,6 +203,7 @@ export async function ksefDetail(db: Db, invoiceId: string) {
   return {
     submissionId: k.id,
     environment: k.environment,
+    deliveryMethod: k.delivery_method,
     state: k.state,
     schema: k.schema_code,
     xmlSha256: k.xml_sha256_b64,
@@ -216,13 +231,11 @@ export async function ksefDetail(db: Db, invoiceId: string) {
  */
 export async function operatorAction(db: Db, invoiceId: string, action: "retry_reconcile" | "mark_rejected_resend" | "confirm_queued_tax", note: string, scope: KsefScope, review?: { buyerAccountsForTax: unknown; xmlSha256: unknown }) {
   return db.begin(async (tx) => {
+    const inv = await lockDeliveryInvoice(tx, invoiceId);
     const [k] = await tx`select * from ksef_submissions where invoice_id = ${invoiceId} for update`;
     if (!k) throw fail("not_found", "No KSeF submission", 404);
-    // The delete holds this row lock too, so a deleted invoice is seen here once its delete has committed.
-    const [inv] = await tx`select deleted_at, environment, seller_snapshot, totals_snapshot, buyer_accounts_for_tax from invoices where id = ${invoiceId}`;
     requireEnvironment(scope, inv.environment);
     requireEnvironment(scope, k.environment);
-    if (inv.deleted_at) throw fail("invoice_deleted", "This invoice is deleted; restore it first", 409);
     if (action === "confirm_queued_tax") {
       if (k.state !== "queued" || k.session_reference || k.invoice_reference || k.reviewed_buyer_tax != null || reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax) !== null)
         throw fail("conflict", "No unclaimed XML awaiting a buyer tax decision", 409);
@@ -232,6 +245,7 @@ export async function operatorAction(db: Db, invoiceId: string, action: "retry_r
     let detail: Record<string, unknown> = { note };
     if (action !== "retry_reconcile") {
       await requireDeliverySeller(tx, inv);
+      if (action === "mark_rejected_resend") await correctionBase(tx, inv);
       if (reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? k.reviewed_buyer_tax) === null) {
         if (typeof review?.buyerAccountsForTax !== "boolean")
           throw fail("validation_failed", "Review buyer tax liability before releasing this XML", 422, { field: "buyerAccountsForTax" });
@@ -254,7 +268,7 @@ export async function operatorAction(db: Db, invoiceId: string, action: "retry_r
     await tx`update ksef_submissions set state = ${nextState}, operator_note = ${note},
       session_reference = case when ${phase} = 'send' then null else session_reference end,
       invoice_reference = case when ${phase} = 'send' then null else invoice_reference end,
-      last_error = null, updated_at = now() where id = ${k.id}`;
+      status_code = null, status_description = null, last_error = null, updated_at = now() where id = ${k.id}`;
     await tx`update jobs set state = 'pending', run_at = now(), attempts = 0, buyer_tax_blocked_at = null, payload = ${{ submissionId: k.id, phase }}, updated_at = now() where dedupe_key = ${"ksef:" + k.id}`;
     await tx`insert into ksef_attempts (submission_id, kind, outcome, detail) values (${k.id}, 'operator', ${action}, ${detail})`;
     return { state: nextState };

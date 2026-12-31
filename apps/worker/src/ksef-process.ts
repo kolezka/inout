@@ -5,6 +5,8 @@
 // submitted                   -> poll status -> accepted | rejected
 // accepted without UPO        -> fetch UPO with backoff
 // anything inconclusive       -> needs_reconciliation (held for the operator)
+import { ApiError } from "../../../packages/contracts/src/index.ts";
+import { correctionBase, isKsefNumberConflict } from "../../api/src/modules/ksef/service.ts";
 import type { Db } from "../../api/src/db.ts";
 import { reverseChargeFor } from "../../../packages/domain/src/invoices.ts";
 import { recordEvent } from "../../api/src/modules/invoices/events.ts";
@@ -64,7 +66,9 @@ async function attempt(db: Db, id: string, kind: string, outcome: string, detail
 async function setState(db: Db, id: string, fields: Record<string, unknown>) {
   const allowed = ["state", "session_reference", "invoice_reference", "ksef_number", "status_code", "status_description", "upo_xml", "upo_sha256", "accepted_at", "last_error"];
   for (const k of Object.keys(fields)) if (!allowed.includes(k)) throw new Error(`bad field ${k}`);
-  await db`update ksef_submissions set ${db(fields)}, updated_at = now() where id = ${id}`;
+  const [row] = await db`update ksef_submissions set ${db(fields)}, updated_at = now()
+    where id = ${id} and delivery_method = 'automatic' returning id`;
+  if (!row) throw new Error("KSeF submission no longer belongs to worker");
 }
 
 /** A terminal KSeF outcome and its invoice event commit together. */
@@ -83,14 +87,28 @@ function errInfo(e: unknown): Classified {
 async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: number): Promise<StepResult> {
   const code = st.status.code;
   if (code === 200 && st.ksefNumber) {
-    await setFinalState(db, sub, {
-      state: "accepted",
-      ksef_number: st.ksefNumber,
-      status_code: code,
-      status_description: st.status.description,
-      accepted_at: st.acquisitionDate ? new Date(st.acquisitionDate) : new Date(),
-      invoice_reference: st.referenceNumber ?? sub.invoice_reference,
-    });
+    if (st.invoiceHash !== sub.xml_sha256_b64) {
+      const reason = "KSeF status hash does not match the stored XML";
+      await setState(db, sub.id, { state: "needs_reconciliation", last_error: reason });
+      await attempt(db, sub.id, "status", "mismatch");
+      return { next: "held", reason };
+    }
+    try {
+      await setFinalState(db, sub, {
+        state: "accepted",
+        ksef_number: st.ksefNumber,
+        status_code: code,
+        status_description: st.status.description,
+        accepted_at: st.acquisitionDate ? new Date(st.acquisitionDate) : new Date(),
+        invoice_reference: st.referenceNumber ?? sub.invoice_reference,
+      });
+    } catch (e) {
+      if (!isKsefNumberConflict(e)) throw e;
+      const reason = "KSeF number already linked to another invoice";
+      await setState(db, sub.id, { state: "needs_reconciliation", last_error: reason });
+      await attempt(db, sub.id, "status", "number_conflict", { ksefNumber: st.ksefNumber });
+      return { next: "held", reason };
+    }
     await attempt(db, sub.id, "status", "accepted", { code, ksefNumber: st.ksefNumber });
     return { next: "retry", delayMs: 0, reason: "fetch upo" };
   }
@@ -112,16 +130,27 @@ async function applyStatus(db: Db, sub: any, st: InvoiceStatus, attemptNo: numbe
 }
 
 export async function processSubmission(db: Db, gw: KsefGateway, submissionId: string, attemptNo: number): Promise<StepResult> {
-  const [sub] = await db`select k.*, i.seller_snapshot, i.totals_snapshot, i.buyer_accounts_for_tax from ksef_submissions k join invoices i on i.id = k.invoice_id
+  const [sub] = await db`select k.*, i.seller_snapshot, i.kind as invoice_kind, i.totals_snapshot, i.buyer_accounts_for_tax from ksef_submissions k join invoices i on i.id = k.invoice_id
     where k.id = ${submissionId} and k.environment = ${gw.environment} and i.environment = k.environment
       and i.seller_snapshot->>'nip' = ${gw.nip}`;
   if (!sub) return { next: "held", reason: "submission missing or outside worker scope" };
+
+  if (sub.delivery_method === "manual") return { next: "done" };
 
   switch (sub.state) {
     case "queued": {
       // Cancelled by deleting the invoice before the worker claimed it; a restore queues the job again.
       if (sub.cancelled_at) return { next: "done" };
       if (sub.session_reference && !sub.invoice_reference) return reconcile(db, gw, sub, attemptNo);
+      if (sub.invoice_kind === "correction") {
+        // Pre-027 queues can contain a delta calculated from a correction KSeF never received.
+        try {
+          await correctionBase(db, { id: sub.invoice_id, kind: sub.invoice_kind });
+        } catch (e) {
+          if (!(e instanceof ApiError) || e.status !== 409) throw e;
+          return { next: "held", reason: "Unsettled correction base; cancel the queue and resolve previous corrections first" };
+        }
+      }
       // Legacy queued XML is evidence, not an explicit decision. Never interrupt reconciliation above.
       const buyerTaxBlocked = reverseChargeFor(sub.totals_snapshot, sub.buyer_accounts_for_tax ?? sub.reviewed_buyer_tax) === null;
       const sellerBlocked = gw.environment === "prod" && !(await confirmedSnapshot(db, sub.seller_snapshot));
@@ -267,7 +296,7 @@ async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
 
 export async function finishJob(db: Db, jobId: number, r: StepResult) {
   if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
-  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, updated_at = now() where id = ${jobId}`;
+  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, seller_blocked_at = null, buyer_tax_blocked_at = null, updated_at = now() where id = ${jobId}`;
   // Neither owner review nor authentication consumes the status, reconciliation or receipt budget.
   else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
     buyer_tax_blocked_at = case when ${r.next === "wait" && r.buyerTaxBlocked === true} then coalesce(buyer_tax_blocked_at, now()) else null end,

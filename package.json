@@ -21,9 +21,11 @@
   "dependencies": {
     "@peculiar/asn1-schema": "3.3.0",
     "@peculiar/asn1-x509": "3.3.0",
+    "@xmldom/xmldom": "0.8.15",
     "hono": "4.13.23",
     "svelte": "5.59.2",
-    "swagger-ui-dist": "5.35.1"
+    "swagger-ui-dist": "5.35.1",
+    "xml-crypto": "6.4.0"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

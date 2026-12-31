@@ -6,6 +6,7 @@ import { computeLines, invoiceFileName, InvoiceRuleError, isIsoDate, isLumpSumRa
 import { parseTaxId, TaxIdError } from "../../../../../packages/domain/src/parties.ts";
 import { manualFx } from "./nbp.ts";
 import { isInvoiceCurrency } from "../../../../../packages/domain/src/money.ts";
+import { manualReceipt } from "../ksef/manual.ts";
 import { fxReferenceDate, periodRate } from "./periodic-fx.ts";
 import { addPayment, buildPreview, fillIncomeFx, createDraft, deleteInvoice, duplicateInvoice, editIssuedInvoice, importedNoDocument, invoiceDetail, isoDate, issueInvoice, listInvoices, parseDraft, removePayment, restoreInvoice, updateDraft } from "./service.ts";
 import { enqueueKsef, invoiceXml, ksefDetail, operatorAction } from "../ksef/service.ts";
@@ -463,7 +464,11 @@ export function invoiceRoutes() {
   r.get("/invoices/:id/ksef", async (c) => c.json(await ksefDetail(c.get("deps").db, uuid(c.req.param("id"), "id"))));
 
   r.get("/invoices/:id/ksef/xml", async (c) => {
-    const { number, xml } = await invoiceXml(c.get("deps").db, uuid(c.req.param("id"), "id"));
+    const invoiceId = uuid(c.req.param("id"), "id");
+    const { number, xml } = await c.get("deps").db.begin(async (tx) => {
+      await tx`set transaction isolation level repeatable read, read only`;
+      return invoiceXml(tx, invoiceId);
+    });
     return new Response(xml, {
       headers: {
         "content-type": "application/xml; charset=utf-8",
@@ -473,10 +478,18 @@ export function invoiceRoutes() {
     });
   });
 
+  for (const action of ["verify", "confirm"] as const) {
+    r.post(`/invoices/:id/ksef/manual/${action}`, async (c) => {
+      const body = await c.req.json().catch(() => null);
+      c.header("cache-control", "private, no-store");
+      return c.json(await manualReceipt(c.get("deps"), uuid(c.req.param("id"), "id"), body, action, sourceOf(c)));
+    });
+  }
+
   r.get("/invoices/:id/ksef/upo", async (c) => {
     const [k] = await c.get("deps").db`select upo_xml, ksef_number from ksef_submissions where invoice_id = ${uuid(c.req.param("id"), "id")}`;
     if (!k?.upo_xml) throw fail("not_found", "UPO not available yet", 404);
-    return new Response(k.upo_xml, { headers: { "content-type": "application/xml", "content-disposition": `attachment; filename="UPO-${k.ksef_number}.xml"` } });
+    return new Response(k.upo_xml, { headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox", "content-type": "application/xml", "content-disposition": `attachment; filename="UPO-${k.ksef_number}.xml"` } });
   });
 
   r.post("/invoices/:id/ksef/operator", async (c) => {

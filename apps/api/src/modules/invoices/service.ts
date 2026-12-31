@@ -34,7 +34,7 @@ import { renderTemplate, type Compiled } from "../../../../../packages/domain/sr
 import type { PdfRenderer } from "./pdf.ts";
 import { assertReverseChargeTemplate, resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
+import { correctionBase, resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -328,13 +328,19 @@ export function refuseDeleted(inv: { deleted_at?: unknown }) {
  */
 export async function deleteInvoice(db: Db, id: string, source: EventSource): Promise<{ mode: "draft" | "issued" }> {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, status, deleted_at from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, status, corrected_invoice_id, deleted_at from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (inv.status === "draft") {
       await tx`delete from invoices where id = ${id}`;
       return { mode: "draft" as const };
     }
     if (inv.deleted_at) return { mode: "issued" as const };
+    if (inv.corrected_invoice_id) {
+      await tx`select id from invoices where id = ${inv.corrected_invoice_id} for update`;
+      const [later] = await tx`select 1 from invoices i join invoices p on p.corrected_invoice_id = i.corrected_invoice_id
+        where i.id = ${id} and p.issued_at > i.issued_at and p.deleted_at is null limit 1`;
+      if (later) throw fail("conflict", "Hide later corrections first", 409, { field: "laterCorrection" });
+    }
     const [kor] = await tx`select 1 from invoices where corrected_invoice_id = ${id} and deleted_at is null limit 1`;
     if (kor) throw fail("invoice_has_corrections", "This invoice has corrections; delete them first", 409);
     // Same lock as the issued edit: a worker claim waits for this transaction, and a claimed submission is refused.
@@ -360,7 +366,7 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
 /** Undoes a delete. A local restore must succeed even when resuming delivery is not allowed. */
 export async function restoreInvoice(db: Db, id: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
-    const [inv] = await tx`select id, corrected_invoice_id, deleted_at, environment, seller_snapshot, totals_snapshot, buyer_accounts_for_tax from invoices where id = ${id} for update`;
+    const [inv] = await tx`select id, kind, corrected_invoice_id, deleted_at, environment, seller_snapshot, totals_snapshot, buyer_accounts_for_tax from invoices where id = ${id} for update`;
     if (!inv) throw fail("not_found", "Invoice not found", 404);
     if (!inv.deleted_at) return;
     if (inv.corrected_invoice_id) {
@@ -369,6 +375,7 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource, sc
     }
     await tx`update invoices set deleted_at = null where id = ${id}`;
     const [sub] = await tx`select id, environment, cancelled_at, reviewed_buyer_tax from ksef_submissions where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at) await correctionBase(tx, inv);
     if (sub?.cancelled_at && reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? sub.reviewed_buyer_tax) !== null
       && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
       && (inv.environment !== "prod" || await confirmedSnapshot(tx, inv.seller_snapshot))) {
@@ -509,6 +516,11 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   const isKor = inv.kind === "correction";
   // Lock the original before reading its state, so a concurrent edit or correction of it cannot leave this one stale.
   const [orig] = isKor ? await tx`select number, issue_date from invoices where id = ${inv.corrected_invoice_id} for update` : [];
+  if (isKor) {
+    const [hidden] = await tx`select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
+      where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is not null and s.state = 'accepted' limit 1`;
+    if (hidden) throw fail("conflict", "Restore accepted corrections first", 409, { field: "hiddenCorrection" });
+  }
   const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
   checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
 
@@ -579,7 +591,7 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
   await tx`update invoices set status = 'issued', number = ${number}, number_format = ${numbering.format}, number_reset = ${numbering.reset}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
     totals_snapshot = ${p.totalsSnapshot}, amount_due_minor = ${p.amountDue}, document_html = ${html}, document_sha256 = ${sha}, template_version_id = ${tpl.versionId},
     fx_rate = ${fx?.rate ?? null}, fx_table_no = ${fx?.tableNo ?? null}, fx_date = ${fx?.date ?? null},
-    issued_at = coalesce(issued_at, now()), version = version + 1, updated_at = now()
+    issued_at = coalesce(issued_at, clock_timestamp()), version = version + 1, updated_at = now()
     where id = ${inv.id}`;
 }
 
@@ -813,7 +825,7 @@ export async function removePayment(db: Db, invoiceId: string, paymentId: string
 export async function invoiceDetail(db: Db, id: string) {
   const [inv] = await db`
     select i.*, f.rate::text as income_rate, f.table_no as income_table, f.table_date as income_table_date,
-      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.reviewed_buyer_tax, k.ksef_number, (k.upo_xml is not null) as upo_available, k.created_at as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
+      case when i.origin = 'imported' then i.buyer_snapshot->>'name' else b.name end as buyer_name, k.state as ksef_state, k.delivery_method, k.reviewed_buyer_tax, k.ksef_number, (k.upo_xml is not null) as upo_available, coalesce(k.manual_submitted_at, k.created_at) as ksef_sent_at, k.accepted_at as ksef_accepted_at, (k.cancelled_at is not null) as ksef_cancelled, u.id as source_upload_id
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join received_invoices u on u.invoice_id = i.id
     left join invoice_income_fx f on f.invoice_id = i.id and f.income_date = i.sale_date
@@ -894,7 +906,7 @@ export async function invoiceDetail(db: Db, id: string) {
     settlement: settle,
     payments: payments.map((p: any) => ({ id: p.id, amountMinor: Number(p.amount_minor), settledMinor: Number(p.settled_minor), transactionId: p.transaction_id, occurredAt: p.occurred_at, transactionAmountMinor: Number(p.transaction_amount_minor) })),
     corrections: corrections.map((c: any) => ({ id: c.id, number: c.number, status: c.status, amountDueMinor: c.amount_due_minor == null ? null : Number(c.amount_due_minor) })),
-    ksef: { state: inv.ksef_state ?? "not_sent", ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
+    ksef: { state: inv.ksef_state ?? "not_sent", deliveryMethod: inv.delivery_method ?? null, ksefNumber: inv.ksef_number ?? null, upoAvailable: !!inv.upo_available, sentAt: inv.ksef_sent_at ?? null, acceptedAt: inv.ksef_accepted_at ?? null, cancelled: !!inv.ksef_cancelled },
     attachments: (await db`select id, file_name, file_mime, file_size, created_at from invoice_attachments where invoice_id = ${id} order by created_at, id`).map((a: any) => ({
       id: a.id,
       fileName: a.file_name,

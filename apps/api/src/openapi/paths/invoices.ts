@@ -9,6 +9,8 @@ const environment = { type: "string", enum: ["test", "demo", "prod"], descriptio
 const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
 const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
 const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
+const receiptInput = { environment, version, upoXml: str(131072, { description: "Unmodified, signed single-invoice UPO v4-3, up to 128 KiB UTF-8." }) };
+const receiptSummary = { environment, ksefNumber: str(35), acceptedAt: ref("Instant"), xmlSha256: str(44), upoSha256: str(64) };
 const html = (description = "HTML document") => ({ description, content: { "text/html": { schema: { type: "string" } } } });
 const pdf = (description = "PDF document") => ({ description, content: { "application/pdf": { schema: { type: "string", format: "binary" } } } });
 
@@ -300,8 +302,9 @@ export const invoices: ModuleSpec = {
       ksef: object({
         state: ksefState,
         ksefNumber: nullable({ type: "string" }),
+        deliveryMethod: nullable({ type: "string", enum: ["automatic", "manual"] }),
         upoAvailable: { type: "boolean" },
-        sentAt: { ...nullable(ref("Instant")), description: "When the invoice was queued for KSeF." },
+        sentAt: { ...nullable(ref("Instant")), description: "Queue time for automatic delivery, signed submission time for a manual receipt." },
         acceptedAt: nullable(ref("Instant")),
         cancelled: { type: "boolean", description: "A queued submission stopped by deleting the invoice before the worker picked it up. Restoring queues it again only when the environment and seller allow delivery." },
       }),
@@ -344,6 +347,7 @@ export const invoices: ModuleSpec = {
         state: ksefState,
         submissionId: ref("Uuid"),
         environment,
+        deliveryMethod: { type: "string", enum: ["automatic", "manual"] },
         schema: { type: "string", example: "FA (3) 1-0E" },
         xmlSha256: { type: "string", description: "Base64 SHA-256 of the FA(3) XML." },
         sessionReference: nullable({ type: "string" }),
@@ -366,6 +370,7 @@ export const invoices: ModuleSpec = {
         "submissionId",
         "environment",
         "schema",
+        "deliveryMethod",
         "xmlSha256",
         "sessionReference",
         "invoiceReference",
@@ -819,7 +824,7 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Queue the invoice for KSeF delivery",
-        description: "Idempotent: 202 when a submission was created, 200 with the existing one otherwise. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
+        description: "Idempotent: 202 when a submission was created, 200 for an existing automatic submission, 409 for a manually confirmed invoice. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
         parameters: [pathId()],
         responses: {
@@ -837,6 +842,28 @@ export const invoices: ModuleSpec = {
         operationId: "downloadInvoiceKsefXml",
         parameters: [pathId()],
         responses: { 200: { description: "FA(3) XML as a UTF-8 attachment", content: { "application/xml": { schema: { type: "string" } } } }, ...errors(400, 401, 404, 409, 422, 503) },
+      },
+    },
+    "/invoicing/invoices/{id}/ksef/manual/verify": {
+      post: {
+        tags,
+        summary: "Verify a manual upload receipt offline without changing the invoice",
+        description: "Checks the configured signer, signed environment and invoice identity against the exact current FA(3) bytes. No submission or job. Missing verifier or signer pin returns 503.",
+        operationId: "verifyManualKsefReceipt",
+        parameters: [pathId()],
+        requestBody: jsonBody(object(receiptInput)),
+        responses: { 200: jsonResponse(object(receiptSummary)), ...errors(400, 401, 403, 404, 409, 413, 422, 503) },
+      },
+    },
+    "/invoicing/invoices/{id}/ksef/manual/confirm": {
+      post: {
+        tags,
+        summary: "Record a verified manual KSeF acceptance and freeze the invoice",
+        description: "Rechecks the receipt, reviewed number and version. Idempotent for the same evidence. A stopped rejection, 440 duplicate or restored pre-send cancellation with a finished job may be resolved for identical frozen bytes. Active or ambiguous submissions, stale corrections and reused numbers return 409. Never queues a send.",
+        operationId: "confirmManualKsefReceipt",
+        parameters: [pathId()],
+        requestBody: jsonBody(object({ ...receiptInput, ksefNumber: str(35, { minLength: 35 }) })),
+        responses: { 200: jsonResponse(object({ ...receiptSummary, state: { type: "string", const: "accepted" }, submissionId: ref("Uuid") })), ...errors(400, 401, 403, 404, 409, 413, 422, 503) },
       },
     },
     "/invoicing/invoices/{id}/ksef/upo": {

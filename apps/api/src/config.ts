@@ -39,6 +39,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (!["test", "demo", "prod"].includes(ksef)) throw new ConfigError("KSEF_ENV must be test, demo or prod");
   if (ksef === "prod" && env.KSEF_ALLOW_PRODUCTION !== "true") throw new ConfigError("KSEF_ENV=prod requires KSEF_ALLOW_PRODUCTION=true");
 
+  const pinName = `KSEF_UPO_SIGNER_SHA256_${ksef.toUpperCase()}`;
+  const ksefUpoSignerSha256 = env[pinName]?.trim().toLowerCase() || undefined;
+  if (ksefUpoSignerSha256 && !/^[a-f0-9]{64}$/.test(ksefUpoSignerSha256)) throw new ConfigError(`${pinName} must be 64 hex digits`);
+
   let ai: AppConfig["ai"] = null;
   let aiServer: AppConfig["aiServer"] = null;
   if (env.AI_PROVIDER) {
@@ -66,6 +70,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     staticDir: env.STATIC_DIR ?? join(import.meta.dir, "..", "..", "..", "dist", "web"),
     ai,
     ksefEnvironment: ksef,
+    ksefUpoSignerSha256,
     allowKsefProduction: env.KSEF_ALLOW_PRODUCTION === "true",
     iosShortcutUrl,
     aiServer,
