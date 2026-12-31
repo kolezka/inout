@@ -111,6 +111,7 @@ test("the invoice cursor is exclusive and fails visibly if the draft disappears"
   expect(page.invoices[0].id).toBe(older.body.id);
   expect(page.invoices.map((i: { id: string }) => i.id)).not.toContain(newer.body.id);
   expect(page.nextBefore).toBeNull();
+  expect(page).not.toHaveProperty("openReceivables");
   expect((await c.get(`${invoices}?before=invalid`)).status).toBe(400);
   expect((await c.del(`${invoices}/${cursor.body.id}`)).status).toBe(200);
   expect((await c.get(url)).status).toBe(400);

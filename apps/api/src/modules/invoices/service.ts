@@ -971,7 +971,7 @@ export async function listInvoices(db: Db, opts: { deleted?: boolean; before?: s
       coalesce((select sum(p.settled_minor) from invoice_payments p where p.invoice_id = i.id), 0) as paid,
       i.amount_due_minor + coalesce((select sum(c.amount_due_minor) from invoices c where c.corrected_invoice_id = i.id and c.status = 'issued' and c.deleted_at is null), 0) as due,
       k.state as ksef_state, k.environment as ksef_environment, (k.cancelled_at is not null) as ksef_cancelled,
-      coalesce(j.state = 'held', false) as ksef_held, i.deleted_at
+      coalesce(j.state = 'held', false) as ksef_held, (k.upo_xml is not null) as upo_available, i.deleted_at
     from invoices i join buyers b on b.id = i.buyer_id left join ksef_submissions k on k.invoice_id = i.id
     left join jobs j on j.dedupe_key = 'ksef:' || k.id
     where (i.deleted_at is not null) = ${deleted}
@@ -1000,6 +1000,7 @@ export async function listInvoices(db: Db, opts: { deleted?: boolean; before?: s
       ksefEnvironment: r.ksef_environment ?? null,
       ksefCancelled: r.ksef_cancelled,
       ksefHeld: r.ksef_held,
+      ksefUpoAvailable: r.upo_available,
       deletedAt: r.deleted_at ? new Date(r.deleted_at).toISOString() : null,
     };
   });

@@ -12,6 +12,7 @@ const invoices = "/api/v1/invoicing/invoices";
 const ids = new Map<string, string>();
 const writes: string[] = [];
 let offline = false;
+let nextPage: "fail" | "pay" | null = null;
 const switches = ["test", "prod", "demo", "test"] as const;
 
 beforeAll(async () => {
@@ -22,9 +23,9 @@ beforeAll(async () => {
   expect((await c.put(seller, { name: "Firma Przykładowa", nip: generateSyntheticNip(), addressLine1: "Testowa 1", vatStatus: "vat" })).status).toBe(200);
   const buyerId = (await c.post("/api/v1/invoicing/buyers", { name: "Studio Przykład", nip: generateSyntheticNip(), addressLine1: "Testowa 2" })).body.id;
   const today = warsawDay(new Date());
-  for (const [environment, state] of [["prod", "accepted"], ["demo", "accepted"], ["test", "accepted"], ["test", "queued"], ["demo", "not_sent"]] as const) {
+  for (const [environment, state] of [["prod", "accepted"], ["prod", "queued"], ["demo", "accepted"], ["test", "accepted"], ["test", "queued"], ["demo", "not_sent"]] as const) {
     ctx.config.ksefEnvironment = environment;
-    if (environment === "prod") {
+    if (environment === "prod" && state === "accepted") {
       const { revision } = (await c.get(seller)).body;
       expect((await c.post(`${seller}/confirm`, { revision, environment, confirmed: true })).status).toBe(200);
     }
@@ -44,6 +45,7 @@ beforeAll(async () => {
   }
   await ctx.db`insert into jobs (queue, payload, dedupe_key, state)
     select 'ksef', jsonb_build_object('submissionId', id), 'ksef:' || id, 'done' from ksef_submissions where cancelled_at is not null`;
+  expect((await c.del(`${invoices}/${ids.get("prod-queued")}`)).status).toBe(200);
   ctx.config.ksefEnvironment = "test";
   const correction = await c.post(`${invoices}/${ids.get("test-accepted")}/corrections`, {
     buyerId, issueDate: today, saleDate: today, dueDate: today, correctionReason: "Rabat",
@@ -58,9 +60,20 @@ beforeAll(async () => {
     values (${held}, 'test', 'queued', 'FA (3)', '<fixture/>', 'fixture') returning id)
     insert into jobs (queue, payload, dedupe_key, state)
     select 'ksef', jsonb_build_object('submissionId', id), 'ksef:' || id, 'held' from submission`;
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+  server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === invoices && url.searchParams.has("before")) {
+      if (nextPage === "fail") return new Response("Offline page", { status: 503 });
+      if (nextPage === "pay") {
+        nextPage = null;
+        const payment = await c.post(`${invoices}/${ids.get("prod-accepted")}/payments`, {
+          newTransaction: { amountMinor: 12300, occurredAt: new Date().toISOString() },
+        });
+        if (payment.status !== 201) throw new Error(`Synthetic payment failed: ${payment.status}`);
+      }
+    }
     if (req.method !== "GET" && new URL(req.url).pathname.startsWith("/api/v1/invoicing/")) writes.push(req.url);
-    if (offline && ["/api/v1/invoicing/seller", `${invoices}/${ids.get("test-accepted")}/ksef`, `${invoices}/${ids.get("demo-not_sent")}/ksef`].includes(new URL(req.url).pathname))
+    if (offline && ["/api/v1/invoicing/seller", `${invoices}/${ids.get("prod-queued")}/ksef`, `${invoices}/${ids.get("test-accepted")}/ksef`, `${invoices}/${ids.get("demo-not_sent")}/ksef`].includes(new URL(req.url).pathname))
       return new Response("Offline fixture", { status: 503 });
     return ctx.app.fetch(req);
   } });
@@ -174,17 +187,79 @@ test("failed secondary reads leave the invoice and stored UPO visible without en
   expect(writes).toEqual([]);
 }, 30_000);
 
-test("PROD acceptance remains searchable past a full page of newer TEST drafts with tied timestamps", async () => {
-  await ctx.db`insert into invoices (kind, environment, series_id, buyer_id, issue_date, sale_date, due_date)
-    select 'vat', environment, series_id, buyer_id, issue_date, sale_date, due_date
+test("a failed delivery read must not leave a restore action that can requeue PROD", async () => {
+  offline = true;
+  try {
+    ctx.config.ksefEnvironment = "prod";
+    await page.goto("about:blank");
+    await page.goto(`${server.url}#invoices/${ids.get("prod-queued")}`);
+    await page.waitFor("!!document.querySelector('.error[role=alert]')");
+    expect(await page.text("[data-testid=deleted-banner]")).toContain("Faktura usunięta");
+    expect(await page.eval("!!document.querySelector('[data-testid=restore]:enabled')")).toBe(false);
+  } finally { offline = false; }
+  expect(writes).toEqual([]);
+}, 30_000);
+
+test("accepted with receipt retrieval held stays accepted and calls out the missing UPO", async () => {
+  const id = ids.get("demo-accepted");
+  await ctx.db`with stopped as (update ksef_submissions set upo_xml = null, upo_sha256 = null where invoice_id = ${id} returning id)
+    insert into jobs (queue, payload, dedupe_key, state)
+    select 'ksef', jsonb_build_object('submissionId', id), 'ksef:' || id, 'held' from stopped`;
+  try {
+    await open("prod");
+    expect(await page.text("[data-testid=invoice-list]")).toContain("Brak UPO");
+    await page.fill("[data-testid=invoice-ksef]", "problem");
+    expect(await page.text("[data-testid=invoice-list]")).toContain("KSeF DEMO · przyjęta");
+    for (const active of ["prod", "demo"] as const) {
+      await open(active, "demo-accepted");
+      expect(await page.text("[data-testid=ksef]")).toContain("KSeF DEMO · Przyjęta");
+      expect(await page.text("[data-testid=upo-held]")).toContain("Brak UPO");
+      expect(await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=resume-ksef]')")).toBe(false);
+    }
+  } finally {
+    await ctx.db`delete from jobs where dedupe_key = (select 'ksef:' || id from ksef_submissions where invoice_id = ${id})`;
+    await ctx.db`update ksef_submissions set upo_xml = '<upo/>', upo_sha256 = 'fixture' where invoice_id = ${id}`;
+  }
+  expect(writes).toEqual([]);
+}, 30_000);
+
+async function extraDrafts(newer: boolean) {
+  await ctx.db`insert into invoices (kind, environment, series_id, buyer_id, issue_date, sale_date, due_date, created_at, notes)
+    select 'vat', environment, series_id, buyer_id, issue_date, sale_date, due_date,
+      now() + case when ${newer} then interval '1 day' else interval '-1 day' end, 'page fixture'
     from invoices cross join generate_series(1,501) where id = ${ids.get("test-accepted")}`;
+}
+
+async function loadPages(mode: typeof nextPage) {
+  nextPage = mode;
   await page.goto("about:blank");
   await page.goto(`${server.url}#invoices`);
-  await page.waitFor("document.querySelectorAll('[data-testid=invoice-list] .row').length === 10");
+  await page.waitFor("document.querySelectorAll('[data-testid=invoice-list] .row').length === 10 || !!document.querySelector('[role=alert]')");
+}
+
+test("a failed later page keeps known receipts visible without reporting partial totals", async () => {
+  await extraDrafts(false);
+  try {
+    await loadPages("fail");
+    expect(await page.text("[data-testid=invoice-list]")).toContain("KSeF PROD · przyjęta");
+    expect(await page.text("[role=alert]")).toContain("Lista niepełna");
+    expect(await page.eval("!!document.querySelector('[data-testid=receivables-total]')")).toBe(false);
+  } finally {
+    nextPage = null;
+    await ctx.db`delete from invoices where status = 'draft' and notes = 'page fixture'`;
+  }
+  expect(writes).toEqual([]);
+}, 30_000);
+
+test("PROD acceptance stays searchable past 501 newer drafts and a payment between pages", async () => {
+  await extraDrafts(true);
+  await loadPages("pay");
   expect(await page.text("[data-testid=invoice-tabs] .cnt")).toBe("507");
   await page.fill("[data-testid=invoice-environment]", "prod");
   await page.fill("[data-testid=invoice-ksef]", "accepted");
   expect(await page.text("[data-testid=invoice-list]")).toContain("KSeF PROD · przyjęta");
   expect(await page.text(".active-f")).toContain("1 z 507");
+  expect(await page.text("[data-testid=invoice-list]")).toContain("Opłacona");
+  expect((await page.text("[data-testid=receivables-total]")).replace(/\s/g, "")).toBe("479,70zł");
   expect(writes).toEqual([]);
 }, 30_000);

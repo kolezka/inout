@@ -229,7 +229,10 @@ export function invoiceRoutes() {
     const cursor = c.req.query("before");
     const before = cursor === undefined ? undefined : uuid(cursor, "before");
     if (deleted !== undefined && deleted !== "true" && deleted !== "false") throw fail("validation_failed", "deleted must be true or false", 400, { field: "deleted" });
-    const [invoices, receivables] = await Promise.all([listInvoices(db, { deleted: deleted === "true", before }), openReceivables(db)]);
+    const [invoices, receivables] = await Promise.all([
+      listInvoices(db, { deleted: deleted === "true", before }),
+      before ? undefined : openReceivables(db),
+    ]);
     const nextBefore = invoices.length === INVOICE_PAGE_SIZE ? invoices.at(-1)!.id : null;
     return c.json({ invoices, nextBefore, openReceivables: receivables, activeKsefEnvironment: config.ksefEnvironment });
   });

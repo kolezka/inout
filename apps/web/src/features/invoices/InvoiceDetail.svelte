@@ -5,7 +5,7 @@
   import { invoiceFileName } from "../../../../../packages/domain/src/invoices.ts";
   import { displayTaxId } from "../../../../../packages/domain/src/parties.ts";
   import { warsawDay, daysBetween } from "../../lib/route.ts";
-  import { environment, envLabel, statusEnvironment, type Environment } from "./ksef-environment.ts";
+  import { confirmRestore, environment, envLabel, statusEnvironment, type Environment } from "./ksef-environment.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
   import ManualKsef, { ORIGINAL_REQUIRED, environmentName, type Receipt } from "./ManualKsef.svelte";
   import { hasNpI } from "./editor-form.ts";
@@ -266,6 +266,7 @@
     }
   }
   async function restore() {
+    if (!detailsReady || (inv.ksef?.cancelled && !(await confirmRestore(target)))) return;
     busy = true;
     error = "";
     try {
@@ -354,7 +355,9 @@
   const showBuyerTax = $derived(!!inv && !imported && hasNpI(inv.lines, inv.beforeHasNpI));
   const missingBuyerTax = $derived(showBuyerTax && inv.buyerAccountsForTax == null);
   const paused = $derived(kstate === "queued" && !!(ksef?.cancelledAt ?? ksef?.cancelled));
-  const held = $derived(kstate === "queued" && (ksef?.job?.state === "held" || ksef?.held));
+  const jobHeld = $derived(ksef?.job?.state === "held" || ksef?.held);
+  const held = $derived(kstate === "queued" && jobHeld);
+  const upoHeld = $derived(kstate === "accepted" && jobHeld && !ksef?.upoAvailable);
   const cancelledBeforeSend = $derived(paused && ksef.job?.state === "done" && !ksef.sessionReference && !ksef.invoiceReference);
   const canConfirm = $derived(inScope && inv?.status === "issued" && inv.origin === "app" && !deleted && ((ksef?.state === "not_sent" && !missingBuyerTax) || stoppedSend || cancelledBeforeSend));
   const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
@@ -411,6 +414,7 @@
     if (!imported && !detailsReady) return error
       ? { tone: "warn", title: "Nie udało się odświeżyć danych", body: "Przed dalszymi działaniami odśwież fakturę." }
       : null;
+    if (upoHeld) return null;
     if (missingBuyerTax && inv.status === "draft")
       return { tone: "warn", title: "Uzupełnij rozliczenie podatku dla np I", body: "Przed wystawieniem faktury wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I." };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
@@ -494,6 +498,11 @@
           </span>
         </div>
       {/if}
+      {#if upoHeld}
+        <div class="alert warn mt" role="alert" data-testid="upo-held">
+          <span class="grow"><b>Brak UPO z KSeF {targetLabel}</b><span class="sec">Faktura została przyjęta, ale pobieranie UPO wstrzymano. Sprawdź potwierdzenie. Nie wysyłaj faktury ponownie.</span></span>
+        </div>
+      {/if}
       {#if next}
         <div class="alert {next.tone} mt" data-testid={deleted ? "deleted-banner" : "next"}>
           <span class="grow"><b>{next.title}</b><span class="sec">{next.body}</span></span>
@@ -501,7 +510,7 @@
       {/if}
       <div class="actions" style="margin-bottom:16px">
         {#if deleted}
-          <button class="btn" disabled={busy} onclick={restore} data-testid="restore">Przywróć</button>
+          <button class="btn" disabled={busy || !detailsReady} onclick={restore} data-testid="restore">Przywróć</button>
           {#if imported}
             {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
           {:else}

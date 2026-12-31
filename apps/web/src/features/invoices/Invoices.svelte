@@ -3,7 +3,7 @@
   import { MISC } from "../../lib/icons.ts";
   import Tile from "../../lib/Tile.svelte";
   import Chevron from "../../lib/Chevron.svelte";
-  import { environment, environments, envLabel, statusEnvironment, type Environment } from "./ksef-environment.ts";
+  import { confirmRestore, environment, environments, envLabel, statusEnvironment, type Environment } from "./ksef-environment.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
   import InvoiceDetail from "./InvoiceDetail.svelte";
   import Received from "./Received.svelte";
@@ -27,7 +27,8 @@
   let received = $state<any[]>([]);
   let imported = $state<any[]>([]);
   let importInput = $state<HTMLInputElement>();
-  let receivables = $state<{ count: number; remainingMinor: number; byCurrency?: { currency: string; count: number; remainingMinor: number }[] } | null>(null);
+  let loaded = $state(false);
+  let partial = $state(false);
   let env = $state<Environment | null>(null);
   let loadId = 0;
   let error = $state("");
@@ -50,7 +51,8 @@
     const first = await get(path);
     let cursor = first.nextBefore;
     while (cursor) {
-      const next = await get(`${path}&before=${encodeURIComponent(cursor)}`);
+      const next = await get(`${path}&before=${encodeURIComponent(cursor)}`).catch((e) => ({ problem: errorText(e) }));
+      if (next.problem) return { ...first, problem: next.problem };
       if (next.activeKsefEnvironment !== first.activeKsefEnvironment) throw new Error("KSeF environment changed");
       first.invoices.push(...next.invoices);
       cursor = next.nextBefore;
@@ -69,7 +71,9 @@
       deletedList = dl.invoices;
       received = r.invoices;
       imported = u.invoices;
-      receivables = l.openReceivables ?? null;
+      loaded = true;
+      partial = !!(l.problem || dl.problem);
+      if (partial) error = `Lista niepełna. ${l.problem || dl.problem} Odśwież listę przed sprawdzeniem należności.`;
       env = environment(l.activeKsefEnvironment);
     } catch (e) {
       if (request !== loadId) return;
@@ -87,10 +91,18 @@
   const ranged = $derived(list.filter(inRange));
   const rangedDeleted = $derived(deletedList.filter(inRange));
   const shown = $derived(filter === "deleted" ? rangedDeleted : filter === "open" ? ranged.filter(isOpen) : filter === "overdue" ? ranged.filter(isOverdue) : filter === "drafts" ? ranged.filter((i) => i.status === "draft") : ranged);
-  async function restore(id: string) {
+  async function restore(i: any) {
     error = "";
     try {
-      await post(`/invoicing/invoices/${id}/restore`, {});
+      if (i.ksefCancelled) {
+        const delivery = await get(`/invoicing/invoices/${i.id}/ksef`);
+        if (!delivery.cancelledAt) {
+          error = "Zmieniono stan wysyłki. Odśwież listę faktur.";
+          return;
+        }
+        if (!(await confirmRestore(environment(delivery.environment)))) return;
+      }
+      await post(`/invoicing/invoices/${i.id}/restore`, {});
       await load();
     } catch (e) {
       error = errorText(e);
@@ -108,10 +120,13 @@
   };
   const rowEnv = (i: any) => statusEnvironment(i.ksefState, i.environment, i.ksefEnvironment);
   const rowState = (i: any) => i.ksefState === "queued" && (i.ksefCancelled || i.ksefHeld) ? "paused" : i.ksefState;
+  const upoHeld = (i: any) => i.ksefState === "accepted" && i.ksefHeld && !i.ksefUpoAvailable;
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
   const isOverdue = (i: any) => isOpen(i) && !!i.dueDate && i.dueDate < today;
   const counts = $derived({ open: list.filter(isOpen).length, overdue: list.filter(isOverdue).length, drafts: list.filter((i) => i.status === "draft").length });
+  // Use exactly the open rows we display, not an earlier summary captured before the last page.
+  const openByCurrency = $derived(sumByCurrency(list.filter(isOpen)));
   const overdueByCurrency = $derived(sumByCurrency(list.filter(isOverdue)));
   const overdueAny = $derived(overdueByCurrency.some((r) => r.remainingMinor > 0));
   const EMPTY: Record<Filter, string> = { open: "Nic do zapłaty.", overdue: "Nic po terminie.", all: "Brak faktur.", drafts: "Brak szkiców.", deleted: "Brak usuniętych faktur." };
@@ -158,7 +173,7 @@
       (!buyer || i.buyerName === buyer) &&
       (!currency || i.currency === currency) &&
       (!scope || (i.origin !== "imported" && rowEnv(i) === scope)) &&
-      (!ksef || (i.origin !== "imported" && ksefGroup(rowState(i)) === ksef)));
+      (!ksef || (i.origin !== "imported" && (ksefGroup(rowState(i)) === ksef || (ksef === "problem" && upoHeld(i))))));
     const by = (a: any, b: any) =>
       sort === "oldest" ? String(a.issueDate ?? "").localeCompare(String(b.issueDate ?? "")) :
       sort === "due" ? String(a.dueDate ?? "9999").localeCompare(String(b.dueDate ?? "9999")) :
@@ -195,6 +210,7 @@
     {@const state = rowState(i)}
     {@const [text, tone] = KSEF[state] ?? ["do sprawdzenia", "b-orange"]}
     <span class="badge ksef-status {state === 'accepted' && target !== 'prod' ? 'b-blue' : tone}" data-testid="ksef-status">KSeF {envLabel(target)}{i.status === "draft" ? "" : ` · ${text}`}</span>
+    {#if upoHeld(i)}<span class="badge b-orange">Brak UPO</span>{/if}
   {/if}
 {/snippet}
 
@@ -231,14 +247,16 @@
     {:else}
 
     <ImportedUploads list={imported} {go} reload={load} bind:input={importInput} />
-    {#if !receivables}
+    {#if !loaded}
       {#if !error}<p role="status">Wczytywanie faktur…</p>{/if}
     {:else}
+    {#if !partial}
     <div class="kpis" style="margin-bottom:16px">
-      <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{moneyByCurrency(receivables?.byCurrency ?? [{ currency: "PLN", remainingMinor: receivables?.remainingMinor ?? 0 }])}</div><div class="f">Otwarte: {counts.open} · wszystkie środowiska</div></div>
+      <div class="stat"><div class="l">Do zapłaty od nabywców</div><div class="v num" data-testid="receivables-total">{moneyByCurrency(openByCurrency)}</div><div class="f">Otwarte: {counts.open} · wszystkie środowiska</div></div>
       <div class="stat"><div class="l">Po terminie</div><div class="v num" class:neg-red={overdueAny}>{moneyByCurrency(overdueByCurrency)}</div><div class="f">{counts.overdue ? `${counts.overdue} po terminie płatności` : "Wszystko w terminie"}</div></div>
       <div class="stat"><div class="l">Szkice</div><div class="v num">{counts.drafts}</div><div class="f">Szkic można zapisać i wystawić później</div></div>
     </div>
+    {/if}
     <section class="card" aria-label="Lista faktur">
       <div class="toolbar">
         <input type="search" placeholder="Szukaj: numer, nabywca" aria-label="Szukaj faktur" data-testid="invoice-search" bind:value={q} />
@@ -288,7 +306,7 @@
                 {@render status(i)}
               </button>
               <span class="num">{money(i.amountDueMinor ?? 0, i.currency)}</span>
-              <button class="btn secondary" onclick={() => restore(i.id)} data-testid="restore-row">Przywróć</button>
+              <button class="btn secondary" disabled={partial} onclick={() => restore(i)} data-testid="restore-row">Przywróć</button>
             </div>
           {:else}
           <button class="row" onclick={() => go(`invoices/${i.id}`)}>
@@ -308,7 +326,7 @@
           </button>
           {/if}
         {:else}
-          <div class="row sec">{shown.length && active.length ? "Brak faktur dla tych filtrów." : !shown.length && (filter === "deleted" ? deletedList.length > rangedDeleted.length : list.length > ranged.length) ? "Brak faktur w tym okresie." : EMPTY[filter]}</div>
+          <div class="row sec">{partial ? "Brak dopasowań w pobranej części listy." : shown.length && active.length ? "Brak faktur dla tych filtrów." : !shown.length && (filter === "deleted" ? deletedList.length > rangedDeleted.length : list.length > ranged.length) ? "Brak faktur w tym okresie." : EMPTY[filter]}</div>
         {/each}
       </div>
       {#if filtered.length > PAGE_SIZES[0]}

@@ -213,6 +213,7 @@ export const invoices: ModuleSpec = {
       ksefState,
       ksefEnvironment: nullable(submissionEnvironment),
       ksefHeld: held,
+      ksefUpoAvailable: { type: "boolean" },
       ksefCancelled: { type: "boolean", description: "Delivery paused before a queued send." },
       origin: { type: "string", enum: ["app", "imported"], description: "`imported`: issued outside the app and uploaded; no series, document or KSeF." },
       sourceUploadId: { ...nullable(ref("Uuid")), description: "For imported invoices, the upload whose file is the original." },
@@ -535,13 +536,13 @@ export const invoices: ModuleSpec = {
       get: {
         tags,
         summary: "List invoices with open receivables",
-        description: "Newest first, at most 500 per page. Follow nextBefore until null, keeping the same deleted filter. Deleted invoices are left out unless `deleted=true`, which lists only them. Receivables never count deleted invoices.",
+        description: "Newest first, at most 500 per page. Follow nextBefore until null, keeping the same deleted filter. Deleted invoices are left out unless `deleted=true`, which lists only them. Only the first page includes openReceivables, which never counts deleted invoices.",
         operationId: "listInvoices",
         parameters: [
           query("deleted", { type: "string", enum: ["true", "false"], default: "false" }, "`true`: only deleted invoices."),
           query("before", ref("Uuid"), "Exclusive cursor from nextBefore. Reload if the cursor invoice was removed."),
         ],
-        responses: { 200: jsonResponse(object({ invoices: arrayOf(ref("Invoice")), nextBefore: nullable(ref("Uuid")), openReceivables: ref("Receivables"), activeKsefEnvironment })), ...errors(400, 401) },
+        responses: { 200: jsonResponse(object({ invoices: arrayOf(ref("Invoice")), nextBefore: nullable(ref("Uuid")), openReceivables: ref("Receivables"), activeKsefEnvironment }, ["openReceivables"])), ...errors(400, 401) },
       },
       post: {
         tags,
