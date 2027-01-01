@@ -130,6 +130,18 @@ await buildWeb();
 const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r, s) => app.fetch(r, s) });
 const ORIGIN = `http://127.0.0.1:${server.port}`;
 const pdf = chromiumPdf();
+const receivedIssueDate = "2026-12-01";
+const importedIssueDate = "2026-12-02";
+
+// Both lists filter accepted invoices by issue date, regardless of when the files were uploaded.
+async function selectInvoiceFixtureRange(page: Page) {
+  await page.click("[data-testid=range-label]");
+  await page.fill("[data-testid=range-from]", receivedIssueDate);
+  await page.fill("[data-testid=range-to]", importedIssueDate);
+  await page.click("[data-testid=range-apply]");
+  await page.waitFor("!document.querySelector('.drp-pop')");
+}
+
 // Fake provider: records what would leave the app and answers with a placeholder plus a number of its own.
 const sentToAi: ChatRequest[] = [];
 const fakeAi: InsightsProvider = {
@@ -148,7 +160,7 @@ const fakeAi: InsightsProvider = {
       return {
         fields: {
           buyerName: f("Klient Zewnętrzny E2E"), buyerTaxId: f(IMPORTED_BUYER_NIP), buyerAddress: f("ul. Zewnętrzna 3, 00-950 Warszawa"), sellerTaxId: f(""),
-          number: f("ZEW/1/2026"), issueDate: f("2026-12-02"), saleDate: f("2026-12-02"), dueDate: f("2026-12-16"), currency: f("PLN"),
+          number: f("ZEW/1/2026"), issueDate: f(importedIssueDate), saleDate: f("2026-12-02"), dueDate: f("2026-12-16"), currency: f("PLN"),
           net: f("500,00"), vat: f("115,00"), gross: f("615,00"),
         },
         lines: [{ name: "Wdrożenie E2E", net: "500,00", vatRate: "23", gross: "615,00" }],
@@ -159,7 +171,7 @@ const fakeAi: InsightsProvider = {
         supplierName: f(scan ? "Skan Dostawca E2E" : "Dostawca E2E sp. z o.o."),
         supplierTaxId: f("1234567802"),
         number: f(scan ? "S/3/2026" : "FV/7/2026"),
-        issueDate: f("2026-12-01"),
+        issueDate: f(receivedIssueDate),
         dueDate: f("2026-12-15", 0.4, "Słabo czytelna cyfra w dokumencie: 1?.12.2026"),
         currency: f("PLN"),
         net: f("100,00"),
@@ -831,7 +843,7 @@ try {
     // Screens without a date (Ustawienia) have no range picker.
     await page.click(".sidebar button", "Ustawienia");
     await page.waitFor("!document.querySelector('.drp')");
-    // Preset back to this month for the rest of the run.
+    // The assistant checks this month's expenses.
     await page.click(".sidebar button", "Pulpit");
     await page.click("[data-testid=range-label]");
     await page.click(".drp-presets button", "Ten miesiąc");
@@ -877,6 +889,7 @@ try {
     await page.click(".sidebar button", "Faktury");
     await page.click("[data-testid=tab-received]");
     await page.waitFor("location.hash === '#invoices/received' && !!document.querySelector('[data-testid=received-dropzone]')");
+    await selectInvoiceFixtureRange(page);
     const bytes = await pdf.render("<html><body><h1>Faktura VAT FV/7/2026</h1><p>Sprzedawca: Dostawca E2E sp. z o.o., NIP 1234567802</p><p>Usługa E2E 100,00 + 23% = 123,00 zł. Termin 15.12.2026</p></body></html>");
     const b64 = Buffer.from(bytes).toString("base64");
     await page.waitFor(`(() => {
@@ -945,7 +958,10 @@ try {
     if (await page.eval("!!document.querySelector('[data-testid=send-ksef], [data-testid=download-pdf], [data-testid=download-xml], [data-testid=ksef]')")) throw new Error("KSeF or document actions shown on an imported invoice");
     await page.screenshot(join(ART, "desktop-imported-detail.png"));
     await page.goto(`${ORIGIN}/#invoices`);
+    await selectInvoiceFixtureRange(page);
     await page.waitFor("[...document.querySelectorAll('[data-testid=invoice-list] .row')].some((r) => r.textContent.includes('ZEW/1/2026') && r.textContent.includes('Wczytana'))");
+    await page.click("[data-testid=range-label]");
+    await page.click(".drp-presets button", "Ten miesiąc");
   });
 
   await step("bank import: upload a synthetic Revolut CSV, accept a match, create an entry, mark a transfer", async () => {
