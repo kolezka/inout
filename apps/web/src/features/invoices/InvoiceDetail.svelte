@@ -7,6 +7,7 @@
   import { warsawDay, daysBetween } from "../../lib/route.ts";
   import InvoiceEditor from "./InvoiceEditor.svelte";
   import ManualKsef, { ORIGINAL_REQUIRED, environmentName, type Receipt } from "./ManualKsef.svelte";
+  import RepairFx, { reviewFx, type FxReview } from "./RepairFx.svelte";
   import { hasNpI } from "./editor-form.ts";
   let { id, correcting = false, go }: { id: string; correcting?: boolean; go: (hash: string) => void } = $props();
 
@@ -15,6 +16,11 @@
   let liveSeller = $state<any>(null);
   let ksef = $state<any>(null);
   let manual = $state(false);
+  let repair = $state<FxReview | null>(null);
+  let reviewingFx = $state(false);
+  let loading = $state(false);
+  let loadFailed = $state(false);
+  let loadId = 0;
   let acceptedNotice = $state<HTMLDivElement>();
   let error = $state("");
   let busy = $state(false);
@@ -24,7 +30,7 @@
   const cur = $derived(inv?.currency ?? "PLN");
   // Issued outside the app: no document, KSeF or corrections of ours; the uploaded file is the original.
   const imported = $derived(inv?.origin === "imported");
-  // Deleted issued invoices stay readable until restored; nothing on them can change.
+  // Deleted invoices remain read-only apart from restoration, including the reviewed USD repair.
   const deleted = $derived(!!inv?.deletedAt);
   const foreign = $derived(cur !== "PLN");
   const period = $derived(inv?.servicePeriod);
@@ -39,14 +45,27 @@
   const money = (m: number | null | undefined) => pln(m, cur);
 
   async function load() {
-    manual = false;
+    // Never mix a new invoice version with the previous submission, rate or owner confirmation.
+    const request = ++loadId;
+    manual = reviewingFx = loadFailed = false;
+    loading = true;
     error = "";
     try {
-      inv = await get(`/invoicing/invoices/${id}`);
-      liveSeller = inv.sellerSnapshot ? null : ((await get("/invoicing/seller")).seller ?? null);
-      ksef = inv.status === "issued" && inv.origin !== "imported" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
+      const invoice = await get(`/invoicing/invoices/${id}`);
+      const seller = invoice.sellerSnapshot ? null : ((await get("/invoicing/seller")).seller ?? null);
+      const delivery = invoice.status === "issued" && invoice.origin !== "imported" ? await get(`/invoicing/invoices/${id}/ksef`) : null;
+      const review = await reviewFx(invoice, delivery);
+      if (request !== loadId) return;
+      inv = invoice;
+      liveSeller = seller;
+      ksef = delivery;
+      repair = review;
     } catch (e) {
+      if (request !== loadId) return;
+      loadFailed = true;
       error = errorText(e);
+    } finally {
+      if (request === loadId) loading = false;
     }
   }
   $effect(() => {
@@ -221,7 +240,7 @@
     if (inv.status === "draft") return { title: "Usunąć szkic?", body: "Tego nie można cofnąć.", ok: "Usuń szkic" };
     const title = `Usunąć fakturę ${inv.number}?`;
     const undo = inv.kind === "correction" && kstate === "queued"
-      ? "Przywrócenie wznowi wysyłkę. Będzie możliwe tylko wtedy, gdy podstawa korekty nadal odpowiada stanowi w KSeF."
+      ? `Przywrócenie może wznowić wysyłkę, jeśli podstawa korekty nadal odpowiada stanowi w KSeF.${cur === "USD" ? " Po naprawie kursu wysyłka pozostanie wstrzymana." : ""}`
       : "Możesz ją przywrócić z listy Usunięte.";
     if (imported) return { title, body: `Faktura wystawiona poza aplikacją zniknie z listy i należności. Wczytany plik zostaje. ${undo}`, ok: "Usuń fakturę" };
     if (kstate === "accepted")
@@ -306,6 +325,7 @@
     submitted: "Wysłana, czekamy na KSeF",
     accepted: "Przyjęta przez KSeF",
     rejected: "Odrzucona przez KSeF",
+    closed_unaccepted: "Zamknięta bez przyjęcia",
     needs_reconciliation: "Wymaga sprawdzenia. Nie wysyłamy ponownie automatycznie.",
   };
   const PAY_TEXT: Record<string, string> = { transfer: "Przelew", cash: "Gotówka", card: "Karta" };
@@ -322,13 +342,14 @@
   const remaining = $derived(inv?.settlement?.remainingMinor ?? 0);
   const overdueDays = $derived(inv && inv.status === "issued" && remaining > 0 && inv.dueDate && inv.dueDate < today ? daysBetween(inv.dueDate, today) : 0);
   const kstate = $derived(ksef?.state ?? inv?.ksef?.state ?? "not_sent");
+  const closed = $derived(kstate === "closed_unaccepted");
   const stoppedSend = $derived((kstate === "rejected" && ksef?.job?.state === "done") ||
     (kstate === "needs_reconciliation" && ksef?.statusCode === 440 && ksef.job?.state === "held"));
   const showBuyerTax = $derived(!!inv && !imported && hasNpI(inv.lines, inv.beforeHasNpI));
   const missingBuyerTax = $derived(showBuyerTax && inv.buyerAccountsForTax == null);
   const paused = $derived(kstate === "queued" && !!ksef?.cancelledAt);
   const cancelledBeforeSend = $derived(paused && ksef.job?.state === "done" && !ksef.sessionReference && !ksef.invoiceReference);
-  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && ((ksef?.state === "not_sent" && !missingBuyerTax) || stoppedSend || cancelledBeforeSend));
+  const canConfirm = $derived(inv?.status === "issued" && inv.origin === "app" && !deleted && ((ksef?.state === "not_sent" && (!missingBuyerTax || inv.legacyTaxReview)) || stoppedSend || cancelledBeforeSend));
   const confirmedManually = $derived(kstate === "accepted" && (ksef?.deliveryMethod ?? inv?.ksef?.deliveryMethod) === "manual");
   const waitingForSeller = $derived(kstate === "queued" && !paused && !!ksef?.job?.sellerBlockedAt);
   const delayed = $derived(ksef?.job?.state === "pending" && Date.now() - Date.parse(ksef.job.runAt) > 15 * 60_000);
@@ -346,7 +367,7 @@
         { label: "Zapłacona", sub: paid ? "" : `termin ${shortDate(inv.dueDate)}`, state: paid ? "done" : "now" },
       ];
     }
-    const ks = kstate === "accepted" ? "done" : kstate === "rejected" || kstate === "needs_reconciliation" ? "err" : issued ? "now" : "todo";
+    const ks = kstate === "accepted" || closed ? "done" : kstate === "rejected" || kstate === "needs_reconciliation" ? "err" : issued ? "now" : "todo";
     const out = [
       { label: "Szkic", sub: "", state: issued ? "done" : "now" },
       { label: "Wystawiona", sub: issued ? shortDate(inv.issueDate) : "", state: issued ? "done" : "todo" },
@@ -363,12 +384,20 @@
   // One next action, in the order the owner has to deal with them.
   const next = $derived.by(() => {
     if (!inv) return null;
-    if (inv.deletedAt)
+    if (repair) return {
+      tone: "warn", title: "Usunięta korekta ma inny kurs USD niż faktura pierwotna",
+      body: `Kurs korekty: ${fxRateText(repair.rate)} PLN. Kurs przyjętej faktury ${repair.originalNumber}: ${fxRateText(repair.originalRate)} PLN. Jeśli korekty nigdy nie wysłano do KSeF, możesz poprawić kurs i przywrócić ją bez wznawiania wysyłki.`,
+    };
+    if (inv.deletedAt) {
+      const fxNote = inv.kind === "correction" && cur === "USD" && inv.ksef?.cancelled ? " Po naprawie kursu wysyłka pozostanie wstrzymana." : "";
       return {
         tone: "warn",
         title: "Faktura usunięta",
-        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Po przywróceniu wysyłka zostanie wznowiona tylko wtedy, gdy środowisko i dane sprzedawcy na to pozwolą. W przypadku korekty najpierw sprawdzimy jej podstawę." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}`,
+        body: `Ukryta ${when(inv.deletedAt)}. Nie ma jej na liście, w należnościach ani w propozycjach z banku. Numer pozostaje zajęty.${inv.ksef?.cancelled ? " Przywrócenie może wznowić wysyłkę, jeśli pozwalają na to środowisko i dane sprzedawcy. W przypadku korekty najpierw sprawdzimy jej podstawę." : kstate === "accepted" ? " W KSeF faktura pozostaje ważna." : ""}${fxNote}`,
       };
+    }
+    if (closed) return { tone: "", title: "Wysyłka zamknięta bez przyjęcia",
+      body: "Na podstawie niezależnego potwierdzenia zamknięto wysyłkę w InOut. Nie jest to odrzucenie przez KSeF. Korekta nadal wpływa na saldo. Ukryj ją przed wystawieniem następnej. InOut nie wyśle jej ponownie." };
     if (missingBuyerTax && inv.status === "draft")
       return { tone: "warn", title: "Uzupełnij rozliczenie podatku dla np I", body: "Przed wystawieniem faktury wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek od pozycji np I." };
     if (inv.status === "draft") return { tone: "", title: "Szkic, jeszcze nie faktura", body: "Wystawienie nadaje numer i zamraża dokument. Saldo się nie zmienia." };
@@ -380,7 +409,7 @@
       return {
         tone: "warn",
         title: "Brak informacji o rozliczeniu podatku dla np I",
-        body: inv.editable
+        body: inv.legacyTaxReview ? "Jeśli masz UPO, wybierz „Potwierdź ręczną wysyłkę” i odpowiedz na pytanie o podatek. Nie edytuj korekty ani nie wysyłaj jej ponownie." : inv.editable
           ? "Jeśli KSeF przyjął fakturę wysłaną ręcznie, nie edytuj jej ani nie wysyłaj ponownie. W przeciwnym razie wybierz „Edytuj” i wskaż, czy nabywca musi rozliczyć VAT lub podobny podatek."
           : "Nie można już edytować tej faktury. Sprawdź adnotację na dokumencie i status w KSeF przed dalszymi działaniami.",
       };
@@ -427,7 +456,11 @@
   </div>
   <div class="wrap">
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#if inv}
+    {#if loading}
+      <p class="sec" role="status">Wczytuję dane faktury…</p>
+    {:else if loadFailed}
+      <button class="btn secondary" onclick={load}>Odśwież fakturę</button>
+    {:else if inv}
       <section class="card" style="margin-top:0" aria-label="Etapy faktury">
         <ol class="steps" style="list-style:none;margin:0" data-testid="steps">
           {#each steps as s, i}
@@ -456,7 +489,11 @@
       {/if}
       <div class="actions" style="margin-bottom:16px">
         {#if deleted}
-          <button class="btn" disabled={busy} onclick={restore} data-testid="restore">Przywróć</button>
+          {#if repair}
+            <button class="btn" disabled={busy || reviewingFx} aria-haspopup="dialog" onclick={() => (reviewingFx = true)} data-testid="repair-fx">Sprawdź i popraw kurs…</button>
+          {:else}
+            <button class="btn" disabled={busy} onclick={restore} data-testid="restore">Przywróć</button>
+          {/if}
           {#if imported}
             {#if inv.sourceUploadId}<a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/issued-uploads/{inv.sourceUploadId}/file" target="_blank" rel="noopener" data-testid="imported-original">Oryginał</a>{/if}
           {:else}
@@ -477,16 +514,16 @@
         {:else}
           {#if paused}<button class="btn" disabled={busy || manual || missingBuyerTax} onclick={sendKsef} data-testid="resume-ksef">Wznów wysyłkę do KSeF</button>{/if}
           {#if kstate === "not_sent"}<button class="btn" disabled={busy || manual || missingBuyerTax} onclick={sendKsef} data-testid="send-ksef">Wyślij do KSeF</button>{/if}
-          <button class="btn secondary" disabled={busy || (missingBuyerTax && kstate === "not_sent")} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>
+          {#if !closed}<button class="btn secondary" disabled={busy || (missingBuyerTax && kstate === "not_sent")} onclick={downloadXml} data-testid="download-xml">{kstate === "not_sent" ? "Pobierz XML do KSeF" : "Pobierz XML KSeF"}</button>{/if}
           {#if canConfirm}
-            <button class="btn secondary" disabled={busy} aria-haspopup="dialog" onclick={() => { error = ""; manual = true; }} data-testid="manual-ksef">Potwierdź ręczną wysyłkę…</button>
+            <button class="btn secondary" disabled={busy || manual} aria-haspopup="dialog" onclick={() => { error = ""; manual = true; }} data-testid="manual-ksef">Potwierdź ręczną wysyłkę…</button>
           {/if}
-          {#if inv.editable && !confirmedManually}<button class="btn secondary" disabled={busy || manual} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
+          {#if inv.editable && !confirmedManually && !closed}<button class="btn secondary" disabled={busy || manual} onclick={() => go(`invoices/${id}/edit`)} data-testid="edit-issued">Edytuj</button>{/if}
           {#if remaining > 0 && !pay}
             <button class="btn" class:secondary={kstate === "not_sent"} disabled={busy} onclick={() => openPay("new")} data-testid="pay-new">Dodaj płatność</button>
             <button class="btn secondary" disabled={busy} onclick={() => openPay("link")} data-testid="pay-link">Powiąż istniejący wpływ</button>
           {/if}
-          {#if kstate !== "not_sent" && kstate !== "accepted"}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
+          {#if kstate !== "not_sent" && kstate !== "accepted" && !closed}<button class="btn secondary" disabled={busy} onclick={load}>Odśwież status KSeF</button>{/if}
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/pdf" download data-testid="download-pdf">Pobierz PDF</a>
           <a class="btn secondary" style="text-decoration:none" href="/api/v1/invoicing/invoices/{id}/document" download data-testid="download">Pobierz HTML</a>
           {#if inv.kind === "vat" && remaining > 0 && !pay}<button class="btn secondary" disabled={busy} onclick={markPaid} data-testid="mark-paid">Oznacz jako zapłaconą</button>{/if}
@@ -496,6 +533,9 @@
         {#if !deleted}<button class="btn secondary" style="color:var(--bad)" disabled={busy} onclick={removeInvoice} data-testid="delete-invoice">Usuń</button>{/if}
       </div>
 
+      {#if reviewingFx && repair}
+        <RepairFx review={repair} onCancel={() => (reviewingFx = false)} onRefresh={load} />
+      {/if}
       {#if manual && canConfirm}
         <ManualKsef invoice={inv} formatTime={dateTimeText} onCancel={() => (manual = false)} onRefresh={refreshAfterManual} />
       {/if}
@@ -680,6 +720,7 @@
               <h2 class="card-h">KSeF</h2>
               <dl class="desc" style="border:0;border-radius:0" data-testid="ksef">
                 <div><dt>Status</dt><dd>{ksefStatus}</dd></div>
+                {#if closed && ksef.sessionReference}<div><dt>Sesja KSeF</dt><dd class="footnote num">{ksef.sessionReference}</dd></div>{/if}
                 {#if waitingForSeller}<div><dt>Oczekuje od</dt><dd class="num">{dateTimeText(ksef.job.sellerBlockedAt)}</dd></div>{/if}
                 {#if confirmedManually}<div><dt>Wysyłka</dt><dd>Ręczna · potwierdzona UPO</dd></div>{/if}
                 {#if inv.ksef?.sentAt}<div><dt>{confirmedManually ? "Wysłano ręcznie" : "Dodano do kolejki"}</dt><dd class="num" data-testid="ksef-sent">{dateTimeText(inv.ksef.sentAt)}</dd></div>{/if}
@@ -696,7 +737,7 @@
               <div><dt>Mechanizm podzielonej płatności</dt><dd data-testid="split-payment">{inv.splitPayment ? "Tak" : "Nie"}</dd></div>
               {#if showBuyerTax}
                 <div><dt>Nabywca rozlicza VAT lub podobny podatek od pozycji np I</dt><dd data-testid="buyer-tax-answer">
-                  {#if missingBuyerTax}Brak odpowiedzi.{#if kstate !== "not_sent" && !deleted} Sprawdź adnotację w zapisanym XML KSeF.{/if}
+                  {#if missingBuyerTax}Brak odpowiedzi.{#if kstate !== "not_sent" && !deleted && !closed} Sprawdź adnotację w zapisanym XML KSeF.{/if}
                   {:else}{inv.buyerAccountsForTax ? "Tak" : "Nie"}{/if}
                 </dd></div>
               {/if}

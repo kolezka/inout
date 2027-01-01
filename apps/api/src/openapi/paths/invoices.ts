@@ -6,11 +6,14 @@ const tags = ["Invoicing"];
 const str = (maxLength: number, extra: Schema = {}): Schema => ({ type: "string", maxLength, ...extra });
 const language = { type: "string", enum: ["pl", "en"] };
 const environment = { type: "string", enum: ["test", "demo", "prod"], description: "KSeF environment the invoice was created for." };
-const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation"] };
+const ksefState = { type: "string", enum: ["not_sent", "queued", "submitted", "accepted", "rejected", "needs_reconciliation", "closed_unaccepted"] };
 const numberingReset = { type: "string", enum: ["yearly", "monthly", "never"], description: "When the counter starts again at 1. `never`: one counter for the life of the series." };
 const version = { type: "integer", minimum: 1, description: "Current version, for optimistic locking. A stale value returns 409." };
-const receiptInput = { environment, version, upoXml: str(131072, { description: "Unmodified, signed single-invoice UPO v4-3, up to 128 KiB UTF-8." }) };
+const receiptInput = { environment, version, buyerAccountsForTax: { type: "boolean", description: "Required only for legacyTaxReview; supply the explicit decision on both verify and confirm. Cannot change the historical declaration." }, upoXml: str(131072, { description: "Unmodified, signed single-invoice UPO v4-3, up to 128 KiB UTF-8." }) };
 const receiptSummary = { environment, ksefNumber: str(35), acceptedAt: ref("Instant"), xmlSha256: str(44), upoSha256: str(64) };
+const confirmed = { type: "boolean", const: true };
+const laterCorrection = object({ number: str(256), sessionReference: str(256), xmlSha256: str(44), reviewToken: str(64) });
+const laterReview = object({ reviewToken: str(64), nonAcceptanceConfirmed: confirmed, evidenceReference: str(300, { minLength: 8 }) });
 const html = (description = "HTML document") => ({ description, content: { "text/html": { schema: { type: "string" } } } });
 const pdf = (description = "PDF document") => ({ description, content: { "application/pdf": { schema: { type: "string", format: "binary" } } } });
 
@@ -264,6 +267,7 @@ export const invoices: ModuleSpec = {
       splitPayment: { type: "boolean" },
       buyerAccountsForTax: { ...nullable({ type: "boolean" }), description: "Explicit np I decision, including a separate operator review of a frozen submission. Null: not applicable or undecided, including older invoices." },
       correctionBaseHasNpI: { type: "boolean", description: "The latest state of this original would include np I before a new correction." },
+      legacyTaxReview: { type: "boolean", description: "Historical USD correction with no submission and an undecided np I. Manual receipt verification needs an explicit answer." },
       beforeHasNpI: { type: "boolean", description: "The correction includes np I in its before state, even if removed afterwards." },
       saleKind: { type: "string", enum: ["service", "goods"] },
       documentTitle: { ...nullable({ type: "string" }), description: "Owner's document title; null prints the default." },
@@ -574,10 +578,22 @@ export const invoices: ModuleSpec = {
         tags,
         summary: "Restore a deleted invoice",
         description:
-          "Clears the delete and records a `restored` event. A cancelled KSeF submission resumes only if the environment and seller allow it; otherwise it stays cancelled until explicitly queued. A correction cannot be restored while the invoice it corrects is deleted (409 `invoice_deleted`). Restoring an invoice that is not deleted changes nothing.",
+          "Clears the delete and records a `restored` event. A cancelled KSeF submission resumes only if the environment, seller and tax decision allow it and it has no local FX repair; otherwise it stays cancelled until explicitly queued. A correction cannot be restored while the invoice it corrects is deleted (409 `invoice_deleted`). Restoring an invoice that is not deleted changes nothing.",
         operationId: "restoreInvoice",
         parameters: [pathId()],
         responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409) },
+      },
+    },
+    "/invoicing/invoices/{id}/repair-fx": {
+      post: {
+        tags,
+        summary: "Repair a hidden unsent USD correction without resuming delivery",
+        description: "Review the cancelled XML digest, accepted original rate and invoice version. Confirm no upload, including manual. Supply buyerAccountsForTax only for unresolved np I. Archives the previous documents and restores the compatible correction locally. Stale proof, attempts or conflicting corrections block the repair.",
+        operationId: "repairCorrectionFx",
+        parameters: [pathId()],
+        requestBody: jsonBody(object({ version, xmlSha256: str(44, { minLength: 44 }), originalRate: str(20), notSent: confirmed,
+          buyerAccountsForTax: { type: "boolean" } }, ["buyerAccountsForTax"])),
+        responses: { 200: jsonResponse(ref("InvoiceDetail")), ...errors(400, 401, 403, 404, 409, 422, 503) },
       },
     },
     "/invoicing/invoices/{id}/issued": {
@@ -824,7 +840,7 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Queue the invoice for KSeF delivery",
-        description: "Idempotent: 202 when a submission was created, 200 for an existing automatic submission, 409 for a manually confirmed invoice. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
+        description: "Idempotent: 202 when a submission was created, 200 for an existing automatic submission, 409 for a manually confirmed invoice or one closed without acceptance. New delivery without an explicit `np I` decision is refused (422). Resumes a cancelled submission after a local restore only if delivery is authorized. A correction can be sent only after its original was accepted (409). Imported invoices are never sent (400).",
         operationId: "sendInvoiceToKsef",
         parameters: [pathId()],
         responses: {
@@ -848,21 +864,21 @@ export const invoices: ModuleSpec = {
       post: {
         tags,
         summary: "Verify a manual upload receipt offline without changing the invoice",
-        description: "Checks the configured signer, signed environment and invoice identity against the exact current FA(3) bytes. No submission or job. Missing verifier or signer pin returns 503.",
+        description: "Checks the configured signer, signed environment and invoice identity against exact FA(3) bytes. A historical USD match or eligible later held correction requires additional review. No writes. Missing verifier or signer pin returns 503.",
         operationId: "verifyManualKsefReceipt",
         parameters: [pathId()],
-        requestBody: jsonBody(object(receiptInput)),
-        responses: { 200: jsonResponse(object(receiptSummary)), ...errors(400, 401, 403, 404, 409, 413, 422, 503) },
+        requestBody: jsonBody(object(receiptInput, ["buyerAccountsForTax"])),
+        responses: { 200: jsonResponse(object({ ...receiptSummary, legacyUsd: confirmed, laterCorrection }, ["legacyUsd", "laterCorrection"])), ...errors(400, 401, 403, 404, 409, 413, 422, 503) },
       },
     },
     "/invoicing/invoices/{id}/ksef/manual/confirm": {
       post: {
         tags,
         summary: "Record a verified manual KSeF acceptance and freeze the invoice",
-        description: "Rechecks the receipt, reviewed number and version. Idempotent for the same evidence. A stopped rejection, 440 duplicate or restored pre-send cancellation with a finished job may be resolved for identical frozen bytes. Active or ambiguous submissions, stale corrections and reused numbers return 409. Never queues a send.",
+        description: "Rechecks the receipt, reviewed number and version. Idempotent for the same evidence. Echo legacyUsd only for an exact historical match. If laterCorrection was returned, provide laterReview only with independently documented non-acceptance; this closes that later job atomically. Search misses are insufficient. A stopped rejection, 440 duplicate or restored pre-send cancellation with a finished job may be resolved for identical frozen bytes. Active or ambiguous submissions, stale corrections and reused numbers return 409. Never queues a send.",
         operationId: "confirmManualKsefReceipt",
         parameters: [pathId()],
-        requestBody: jsonBody(object({ ...receiptInput, ksefNumber: str(35, { minLength: 35 }) })),
+        requestBody: jsonBody(object({ ...receiptInput, ksefNumber: str(35, { minLength: 35 }), legacyUsd: confirmed, laterReview }, ["legacyUsd", "laterReview", "buyerAccountsForTax"])),
         responses: { 200: jsonResponse(object({ ...receiptSummary, state: { type: "string", const: "accepted" }, submissionId: ref("Uuid") })), ...errors(400, 401, 403, 404, 409, 413, 422, 503) },
       },
     },

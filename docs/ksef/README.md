@@ -142,9 +142,58 @@ After an ambiguous failure:
 2. If the session is gone or not found, query `POST /invoices/query/metadata` with `subjectType: "Subject1"` and a
    date range around the send, then match `invoiceHash`. Proven live: found within seconds using
    `dateType: "PermanentStorage"` (use `Invoicing` for something not yet permanently stored).
-3. If neither finds it, resend the identical bytes. Proven live: resending an already accepted invoice gives status
-   440 "Duplikat faktury" with the original KSeF number in `extensions`, so a resend cannot create a second invoice.
-   Resend the same XML bytes only; a rebuilt XML with a new `DataWytworzeniaFa` has a different hash.
+3. If neither finds it, **stop**. A miss does not establish non-acceptance. Keep the session, exact XML and
+   evidence. A 440 duplicate identifies an earlier acceptance, not a rejection. Do not retry delivery to find out.
+   Use `retry_reconcile` only for another lookup, or the reviewed legacy path below if independently resolved.
+
+## Recovering legacy corrections without sending
+
+These actions require an owner session. They use local data and signed evidence, not a KSeF connection.
+Keep the original files. Preview does not store them. If in doubt, cancel and reconcile outside InOut.
+
+* **Earlier correction with a signed UPO, later send inconclusive.** Open the earlier correction and verify its UPO.
+  The preview can identify one later pre-032 held submission with matching FX and next amounts, an intact XML digest,
+  a session, no invoice reference and a final unsuccessful lookup. A live job, contradictory status history
+  (including 440), another competitor or a wrong base still blocks recovery. Compare the number and session.
+  Only if you have **independent, documented confirmation** that KSeF did not accept the later correction,
+  tick the declaration and give its reference (8 to 300 characters, no XML or secrets). InOut records your
+  attestation; it does not verify the external document. Confirmation repeats all checks, closes that job
+  as `done` and saves the earlier UPO in one transaction. `closed_unaccepted` is not a KSeF rejection.
+  Session, XML, hashes and attempts remain. It cannot be resent. It stays issued locally and affects the
+  balance until hidden. Hide it before issuing a replacement. Never count both deltas.
+* **Cancelled USD correction with only the exchange rate wrong.** In deleted invoices select **Sprawdź kurs**,
+  compare both rates, and use **Sprawdź i popraw kurs** only if it was never sent, including manually. Resolve
+  an unanswered `np I` explicitly without changing the prior declaration. The original must be accepted in the
+  same environment. The correction must still fit both local and accepted amounts and have no worker attempts,
+  conflicting successors or evidence of delivery. Even a prior worker claim stopped at preflight is not
+  a proven pre-claim cancellation. Leave such cases blocked for individual review. The repair archives the previous HTML, XML, hashes, rate
+  and review in `correction_fx_repairs`, rebuilds the document from frozen snapshots with the original rate,
+  and restores the item locally. Delivery remains cancelled, including after a later hide/restore. Only a separate
+  explicit send can resume it. A stale version, digest, rate or balance requires fresh review.
+* **USD correction without saved XML.** For an issue last saved before migration 032, verification may
+  additionally build the historical FA(3) without `KursWaluty` from the
+  same snapshots and accepted reference. It must match the signed hash byte for byte and pass XSD; never
+  strip tags from a supplied document. Check the historical-format warning before saving. An existing frozen
+  payload always wins. No fallback for export or enqueue. If `legacyTaxReview` is true the owner must
+  explicitly answer the `np I` question (`buyerAccountsForTax` on **both** verify and confirm). The old
+  renderer always set `P_18` to 1 for `np I`. An incompatible decision stops recovery; do not change the
+  answer to get a match. The review stays with the receipt, not the original invoice or printed document.
+
+API clients echo `legacyUsd: true` only when shown, and for `laterCorrection` supply `laterReview` with its
+`reviewToken`, `nonAcceptanceConfirmed: true` and `evidenceReference`. A different receipt, session, hash,
+version or new lookup invalidates the review. `POST .../repair-fx` takes the reviewed `version`, `xmlSha256`,
+`originalRate`, `notSent: true` and, only when missing, `buyerAccountsForTax`.
+
+**Switch and rollback.** Stop old API writers and drain workers **before** migrations 031 and 032. Neither
+migration rewrites old invoices or requeues work. Migration 032 bounds eligibility because older writers
+could have remained active during 027 and 028. Do not mix versions. Keep migrations and history on rollback.
+Keep the old API and workers offline for these records, including XML downloads: the old GET handler can
+return a closed submission's XML. The database guard only protects writes. It refuses older automatic
+resumption of repaired submissions and updates to closed submissions. An old restore can therefore fail rather
+than send. Use the recovery-aware API again for those records. The explicit send marker is scoped to the
+submission and [current transaction](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-SET)
+(`set_config` with `is_local` true); a [BEFORE trigger](https://www.postgresql.org/docs/18/sql-createtrigger.html)
+checks the old and new delivery before the write. Run `bun test ./tests/e2e/recovery.ts` for offline UI checks.
 
 ## Manual upload and receipt confirmation
 
@@ -161,9 +210,9 @@ After an ambiguous failure:
 The Taxpayer Application checks more than the XSD. Its invoice form checks `P_1` against today's date
 in Poland. InOut always keeps the original issue date, even for later downloads. For USD invoices the
 form expects a rate per line, so new XML includes the invoice's stored rate in `FaWiersz/KursWaluty`.
-InOut refuses to generate USD XML without a stored rate. If a restored correction has a different rate
-from the accepted original, review and save the correction again before exporting or sending it.
-Previously saved submissions are not rewritten. See the [MF application manual, pp. 38 and 109](https://ksef.podatki.gov.pl/media/qocjn3ai/podrecznik-uzytkownika-aplikacji-podatnika-ksef-20_06082026.pdf#page=38)
+InOut refuses to generate USD XML without a stored rate. If a correction with no submission has a different
+rate from the accepted original, restore it, review and save it again before exporting or sending it.
+Do not use ordinary restore to fix a cancelled delivery with a mismatched rate. See the reviewed repair below. See the [MF application manual, pp. 38 and 109](https://ksef.podatki.gov.pl/media/qocjn3ai/podrecznik-uzytkownika-aplikacji-podatnika-ksef-20_06082026.pdf#page=38)
 and [MF handbook II, pp. 18 and 45](https://ksef.podatki.gov.pl/media/rronoxyt/podrecznik-ksef-20-cz-ii-wystawianie-i-otrzymywanie-faktur-w-ksef-06082026.pdf#page=45).
 
 The runtime image includes `xmllint` for offline validation before download. Install `libxml2-utils` on

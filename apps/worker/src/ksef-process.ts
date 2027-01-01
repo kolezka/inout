@@ -67,7 +67,7 @@ async function setState(db: Db, id: string, fields: Record<string, unknown>) {
   const allowed = ["state", "session_reference", "invoice_reference", "ksef_number", "status_code", "status_description", "upo_xml", "upo_sha256", "accepted_at", "last_error"];
   for (const k of Object.keys(fields)) if (!allowed.includes(k)) throw new Error(`bad field ${k}`);
   const [row] = await db`update ksef_submissions set ${db(fields)}, updated_at = now()
-    where id = ${id} and delivery_method = 'automatic' returning id`;
+    where id = ${id} and delivery_method = 'automatic' and state <> 'closed_unaccepted' returning id`;
   if (!row) throw new Error("KSeF submission no longer belongs to worker");
 }
 
@@ -294,15 +294,16 @@ async function claimJob(db: Db, gw: KsefGateway, workerId: string) {
   return job ?? null;
 }
 
+// A late worker must not re-open a job already stopped by the owner.
 export async function finishJob(db: Db, jobId: number, r: StepResult) {
-  if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId}`;
-  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, seller_blocked_at = null, buyer_tax_blocked_at = null, updated_at = now() where id = ${jobId}`;
+  if (r.next === "done") await db`update jobs set state = 'done', locked_at = null, updated_at = now() where id = ${jobId} and state = 'running'`;
+  else if (r.next === "held") await db`update jobs set state = 'held', last_error = ${r.reason}, locked_at = null, seller_blocked_at = null, buyer_tax_blocked_at = null, updated_at = now() where id = ${jobId} and state = 'running'`;
   // Neither owner review nor authentication consumes the status, reconciliation or receipt budget.
   else await db`update jobs set state = 'pending', run_at = now() + make_interval(secs => ${r.delayMs / 1000}),
     buyer_tax_blocked_at = case when ${r.next === "wait" && r.buyerTaxBlocked === true} then coalesce(buyer_tax_blocked_at, now()) else null end,
     seller_blocked_at = case when ${r.next === "wait" && r.sellerBlocked === true} then coalesce(seller_blocked_at, now()) else null end,
     attempts = greatest(0, attempts - ${r.next === "retry" ? 0 : 1}::int), last_error = ${r.reason}, locked_at = null, updated_at = now()
-    where id = ${jobId}`;
+    where id = ${jobId} and state = 'running'`;
 }
 
 export async function runOnce(db: Db, gw: KsefGateway, workerId = "w"): Promise<boolean> {

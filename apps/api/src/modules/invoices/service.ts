@@ -1,5 +1,7 @@
 import { confirmedSnapshot, environmentEnabled, requireEnvironment, sellerSnap, type KsefScope } from "./seller.ts";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { buildFa3Xml, sha256Base64 } from "../../../../../integrations/ksef/fa3.ts";
 import { recordEvent, listEvents, type EventSource } from "./events.ts";
 import type { Db } from "../../db.ts";
 import { fail, uuid } from "../../../../../packages/contracts/src/index.ts";
@@ -30,11 +32,11 @@ import type { DocLanguage } from "../../../../../packages/domain/src/parties.ts"
 import { documentView, renderInvoiceHtml, type DocumentInput, type FxInfo, type PartySnapshot } from "./document.ts";
 import { normaliseRate, type FxLookup } from "./nbp.ts";
 import { checkPeriod, fxReferenceDate, incomeView, parsePeriod, periodRate, preparePeriodFx, saveIncomeFx, tableDay, type ServicePeriod } from "./periodic-fx.ts";
-import { renderTemplate, type Compiled } from "../../../../../packages/domain/src/template.ts";
+import { compileTemplate, renderTemplate, type Compiled } from "../../../../../packages/domain/src/template.ts";
 import type { PdfRenderer } from "./pdf.ts";
 import { assertReverseChargeTemplate, resolveTemplate } from "./templates.ts";
 import { insertTransaction } from "../ledger/service.ts";
-import { correctionBase, resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
+import { correctionBase, fa3InputFromInvoice, legacyUsdCorrection, resumeCancelled, storedReverseCharge, submissionXml } from "../ksef/service.ts";
 
 export type Env3 = "test" | "demo" | "prod";
 
@@ -363,6 +365,13 @@ export async function deleteInvoice(db: Db, id: string, source: EventSource): Pr
   });
 }
 
+async function overlapsCorrection(tx: Db, id: string) {
+  const [overlap] = await tx`select 1 from invoices i join invoices p on p.corrected_invoice_id = i.corrected_invoice_id
+    left join ksef_submissions k on k.invoice_id = p.id where i.id = ${id} and p.id <> i.id and p.status = 'issued'
+      and ((p.deleted_at is null and p.issued_at >= i.issued_at) or (p.deleted_at is not null and k.state = 'accepted')) limit 1`;
+  return !!overlap;
+}
+
 /** Undoes a delete. A local restore must succeed even when resuming delivery is not allowed. */
 export async function restoreInvoice(db: Db, id: string, source: EventSource, scope: KsefScope) {
   return db.begin(async (tx) => {
@@ -374,9 +383,20 @@ export async function restoreInvoice(db: Db, id: string, source: EventSource, sc
       if (orig.deleted_at) throw fail("invoice_deleted", "The corrected invoice is deleted; restore it first", 409);
     }
     await tx`update invoices set deleted_at = null where id = ${id}`;
-    const [sub] = await tx`select id, environment, cancelled_at, reviewed_buyer_tax from ksef_submissions where invoice_id = ${id} for update`;
-    if (sub?.cancelled_at) await correctionBase(tx, inv);
-    if (sub?.cancelled_at && reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? sub.reviewed_buyer_tax) !== null
+    const [sub] = await tx`select id, state, environment, cancelled_at, reviewed_buyer_tax,
+      exists (select 1 from correction_fx_repairs where submission_id = k.id) as repaired
+      from ksef_submissions k where invoice_id = ${id} for update`;
+    if (sub?.cancelled_at || sub?.state === "closed_unaccepted") await correctionBase(tx, inv);
+    // Check both directions: the item being restored may predate a visible recovered sibling.
+    const [recovered] = inv.corrected_invoice_id ? await tx`select 1 from invoices p join ksef_submissions k on k.invoice_id = p.id
+      where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is null and
+        (k.state = 'closed_unaccepted' or exists (select 1 from correction_fx_repairs where submission_id = k.id)) limit 1` : [];
+    if (recovered) {
+      if (await overlapsCorrection(tx, id) || !isDeepStrictEqual(await currentStateOf(tx, inv.corrected_invoice_id, id), inv.totals_snapshot.before)
+        || (await settlementOf(tx, inv.corrected_invoice_id)).amountDueMinor !== inv.totals_snapshot.after.grossMinor)
+        throw fail("conflict", "Cannot restore an overlapping correction", 409, { field: "correctionBase" });
+    }
+    if (sub?.cancelled_at && !sub.repaired && reverseChargeFor(inv.totals_snapshot, inv.buyer_accounts_for_tax ?? sub.reviewed_buyer_tax) !== null
       && sub.environment === inv.environment && environmentEnabled(scope, inv.environment)
       && (inv.environment !== "prod" || await confirmedSnapshot(tx, inv.seller_snapshot))) {
       await resumeCancelled(tx, sub.id);
@@ -520,6 +540,9 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
     const [hidden] = await tx`select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
       where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is not null and s.state = 'accepted' limit 1`;
     if (hidden) throw fail("conflict", "Restore accepted corrections first", 409, { field: "hiddenCorrection" });
+    const [closed] = await tx`select 1 from invoices p join ksef_submissions s on s.invoice_id = p.id
+      where p.corrected_invoice_id = ${inv.corrected_invoice_id} and p.deleted_at is null and s.state = 'closed_unaccepted' limit 1`;
+    if (closed) throw fail("conflict", "Hide the correction closed without acceptance first", 409, { field: "closedCorrection" });
   }
   const before = isKor ? await currentStateOf(tx, inv.corrected_invoice_id, inv.id) : null;
   checkProfile(seller, totals, inv.currency, buyer.kind, before ? before.byRate.map((r) => r.vatRate) : []);
@@ -558,11 +581,9 @@ async function prepareDocument(tx: Db, inv: any, seller: { vat_status: string; e
   return { buyer, totals, issueDate, fx, totalsSnapshot, amountDue, correction };
 }
 
-/** Renders and stores the issued document. A first issue sets issued_at; an edit keeps it. */
-async function storeDocument(tx: Db, inv: any, number: string, numbering: SeriesFormat, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>, pdf?: PdfRenderer) {
-  const buyerSnapshot = buyerSnap(p.buyer);
-  const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
-  const html = await renderDocument({
+function issuedDocumentInput(inv: any, number: string, seller: PartySnapshot, buyer: PartySnapshot,
+  p: Pick<DocumentInput, "totals" | "correction" | "fx" | "issueDate">, marking: boolean): DocumentInput {
+  return {
     kind: inv.kind,
     number,
     issueDate: p.issueDate,
@@ -572,8 +593,8 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     placeOfIssue: inv.place_of_issue,
     paymentMethod: inv.payment_method,
     notes: inv.notes,
-    seller: sellerSnapshot,
-    buyer: buyerSnapshot,
+    seller,
+    buyer,
     totals: p.totals,
     correction: p.correction,
     environment: inv.environment,
@@ -582,10 +603,17 @@ async function storeDocument(tx: Db, inv: any, number: string, numbering: Series
     fx: p.fx,
     splitPayment: inv.split_payment,
     buyerAccountsForTax: inv.buyer_accounts_for_tax,
-    testMarking: await testMarking(tx),
+    testMarking: marking,
     documentTitle: inv.document_title,
     transferTitle: inv.transfer_title,
-  }, tpl.compiled, pdf);
+  };
+}
+
+/** Renders and stores the issued document. A first issue sets issued_at; an edit keeps it. */
+async function storeDocument(tx: Db, inv: any, number: string, numbering: SeriesFormat, sellerSnapshot: PartySnapshot, p: Awaited<ReturnType<typeof prepareDocument>>, pdf?: PdfRenderer) {
+  const buyerSnapshot = buyerSnap(p.buyer);
+  const tpl = await resolveTemplate(tx, inv.template_id, inv.language);
+  const html = await renderDocument(issuedDocumentInput(inv, number, sellerSnapshot, buyerSnapshot, p, await testMarking(tx)), tpl.compiled, pdf);
   const sha = createHash("sha256").update(html).digest("hex");
   const fx = p.fx;
   await tx`update invoices set status = 'issued', number = ${number}, number_format = ${numbering.format}, number_reset = ${numbering.reset}, seller_snapshot = ${sellerSnapshot}, buyer_snapshot = ${buyerSnapshot},
@@ -725,6 +753,121 @@ export async function editIssuedInvoice(db: Db, id: string, version: number, d: 
       const dropped = await tx`delete from invoice_shares where invoice_id = ${id} returning invoice_id`;
       if (dropped.length) await recordEvent(tx, id, "share_disabled", opts.source);
     }
+  });
+}
+
+/** A cancelled row alone is not evidence that no worker previously claimed the job. */
+async function lockUnsentCorrection(tx: Db, inv: any, xmlSha256: string) {
+  const [sub] = await tx`select * from ksef_submissions k where invoice_id = ${inv.id}
+    and environment = ${inv.environment} and schema_code = 'FA (3) 1-0E' and delivery_method = 'automatic'
+    and state = 'queued' and cancelled_at is not null and session_reference is null and invoice_reference is null
+    and manual_submitted_at is null and accepted_at is null and ksef_number is null and upo_xml is null and upo_sha256 is null
+    and status_code is null and status_description is null and last_error is null and operator_note is null and reviewed_buyer_tax is null
+    and not exists (select 1 from correction_fx_repairs where submission_id = k.id) for update`;
+  if (!sub) throw fail("conflict", "Expected a cancelled, unsent correction in this environment", 409);
+  if (sub.xml_sha256_b64 !== xmlSha256 || sha256Base64(sub.xml) !== xmlSha256)
+    throw fail("conflict", "Review the current frozen XML before repairing it", 409, { field: "xmlSha256" });
+
+  const key = "ksef:" + sub.id;
+  const jobs = await tx`select * from jobs where dedupe_key = ${key} or (queue = 'ksef' and payload->>'submissionId' = ${sub.id}) for update`;
+  const job = jobs[0];
+  if (jobs.length !== 1 || job.queue !== "ksef" || job.dedupe_key !== key || !isDeepStrictEqual(job.payload, { submissionId: sub.id })
+    || job.state !== "done" || job.attempts !== 0 || job.locked_at != null || job.locked_by != null || job.last_error != null
+    || job.seller_blocked_at != null || job.buyer_tax_blocked_at != null)
+    throw fail("conflict", "The KSeF job is not an unclaimed, cancelled send", 409);
+
+  // Each earlier restore, if any, must have a matching delete. No worker or other operator actions.
+  const attempts = await tx`select kind, outcome, detail from ksef_attempts where submission_id = ${sub.id} order by id for update`;
+  if (!attempts.length || attempts.length % 2 !== 0 || !attempts.every((a: any, i: number) =>
+    a.kind === "operator" && a.outcome === (i === 0 ? "queued" : i % 2 ? "cancelled" : "requeued") && isDeepStrictEqual(a.detail, {})))
+    throw fail("conflict", "The KSeF history does not prove a pre-claim cancellation", 409);
+  return sub;
+}
+
+/** Repair only the FX of a hidden pre-claim KOR. Never call resumeCancelled, including on a later restore. */
+export async function repairCorrectionFx(db: Db, id: string,
+  review: { version: number; xmlSha256: string; originalRate: string; notSent: true; buyerAccountsForTax?: boolean },
+  opts: Pick<IssueOptions, "scope" | "source" | "pdf">) {
+  if (review.notSent !== true) throw fail("validation_failed", "Confirm the correction was never sent", 400, { field: "notSent" });
+  await db.begin(async (tx) => {
+    const [inv] = await tx`select i.*, exists (
+      select 1 from invoice_lines l where l.invoice_id = i.id and to_jsonb(l.net_minor) is distinct from
+        i.totals_snapshot->'after'->'lines'->(l.position - 1)->'netMinor'
+      ) as changed_line_amount from invoices i where i.id = ${id} for no key update`;
+    if (!inv) throw fail("not_found", "Invoice not found", 404);
+    requireEnvironment(opts.scope, inv.environment);
+    if (inv.version !== review.version) throw fail("conflict", "Invoice was changed elsewhere, reload", 409);
+    if (!inv.deleted_at || inv.status !== "issued" || inv.origin !== "app" || inv.kind !== "correction" || inv.currency !== "USD"
+      || !inv.fx_rate || !inv.fx_table_no || !inv.fx_date || !inv.issued_at || !inv.document_html)
+      throw fail("conflict", "Only a deleted, issued USD correction with a frozen rate can be repaired", 409);
+
+    const [orig] = await tx`select * from invoices where id = ${inv.corrected_invoice_id} for no key update`;
+    if (!orig || orig.deleted_at || orig.origin !== "app" || orig.kind !== "vat" || orig.status !== "issued" || orig.environment !== inv.environment
+      || orig.currency !== inv.currency || orig.buyer_id !== inv.buyer_id || !isDeepStrictEqual(orig.buyer_snapshot, inv.buyer_snapshot)
+      || orig.seller_snapshot.nip !== inv.seller_snapshot.nip || orig.language !== inv.language || orig.sale_kind !== inv.sale_kind || orig.split_payment !== inv.split_payment)
+      throw fail("conflict", "The original invoice no longer matches this correction", 409, { field: "correctionBase" });
+    const originalRate = orig.fx_rate ? normaliseRate(String(orig.fx_rate)) : null;
+    if (!originalRate || !orig.fx_date || !orig.fx_table_no || originalRate !== review.originalRate || orig.fx_rate === inv.fx_rate)
+      throw fail("conflict", "The reviewed original rate is stale or no repair is needed", 409, { field: "originalRate" });
+    const sub = await lockUnsentCorrection(tx, inv, review.xmlSha256);
+    const [accepted] = await tx`select ksef_number from ksef_submissions where invoice_id = ${orig.id} and environment = ${inv.environment}
+      and state = 'accepted' and cancelled_at is null for share`;
+    if (!accepted?.ksef_number) throw fail("ksef_original_not_accepted", "The original invoice needs an accepted KSeF number in this environment", 409);
+
+    // Check the local chain as well as the accepted chain checked by submissionXml. A local-only
+    // successor or a hidden accepted predecessor can otherwise make the restored balance wrong.
+    const before = await currentStateOf(tx, orig.id);
+    const after = totalsFromLines(await loadLines(tx, id));
+    const delta = correctionDelta(before, after);
+    if (await overlapsCorrection(tx, id) || inv.changed_line_amount || !isDeepStrictEqual(inv.totals_snapshot, { before, after, delta, ...delta }) || Number(inv.amount_due_minor) !== delta.grossMinor
+      || (await settlementOf(tx, orig.id)).amountDueMinor !== before.grossMinor)
+      throw fail("conflict", "The correction does not match the current local balance and lines", 409, { field: "correctionBase" });
+
+    const needsDecision = reverseChargeFor({ before, after }, inv.buyer_accounts_for_tax) === null;
+    const decision = needsDecision ? review.buyerAccountsForTax : inv.buyer_accounts_for_tax;
+    const charge = reverseChargeFor({ before, after }, decision);
+    if (charge === null || charge !== storedReverseCharge(sub.xml) || (!needsDecision && review.buyerAccountsForTax !== undefined))
+      throw fail("validation_failed", "Review buyer tax liability without changing the existing declaration", 422, { field: "buyerAccountsForTax" });
+
+    // Reproduce the frozen document with the issued template version and banner, not today's
+    // address book, seller, default template or settings. Refuse an unexplained difference.
+    const [version] = inv.template_version_id ? await tx`select html from invoice_template_versions where id = ${inv.template_version_id}` : [];
+    const template = version ? compileTemplate(version.html) : undefined;
+    const previousFx = { rate: normaliseRate(String(inv.fx_rate)), tableNo: inv.fx_table_no, date: isoDate(inv.fx_date) };
+    const fx = { rate: originalRate, tableNo: orig.fx_table_no, date: isoDate(orig.fx_date) };
+    const correction = { originalNumber: orig.number, originalIssueDate: isoDate(orig.issue_date), reason: inv.correction_reason, before, delta };
+    const doc = issuedDocumentInput({ ...inv, buyer_accounts_for_tax: decision }, inv.number, inv.seller_snapshot, inv.buyer_snapshot,
+      { issueDate: isoDate(inv.issue_date), totals: after, correction, fx: previousFx }, true);
+    const marking = [true, false].find(testMarking => renderInvoiceHtml({ ...doc, testMarking }, template) === inv.document_html);
+    if (marking === undefined || createHash("sha256").update(inv.document_html).digest("hex") !== inv.document_sha256)
+      throw fail("conflict", "Cannot reproduce the frozen correction document", 409);
+    const html = await renderDocument({ ...doc, testMarking: marking, fx }, template, opts.pdf);
+    const sha = createHash("sha256").update(html).digest("hex");
+
+    // The freeze trigger allows visibility and scoped issuance edits only as separate writes.
+    // Neither becomes visible until the ordinary delivery checks on the saved row pass.
+    const [visible] = await tx`update invoices set deleted_at = null where id = ${id} returning *`;
+    const blocked = await issuedEditBlocker(tx, visible, true);
+    if (blocked) throw fail("invoice_frozen", blocked, 409);
+    await tx`select set_config('inout.invoice_reedit', ${id}, true)`;
+    const [saved] = await tx`update invoices set fx_rate = ${fx.rate}, fx_table_no = ${fx.tableNo}, fx_date = ${fx.date},
+      buyer_accounts_for_tax = ${decision}, document_html = ${html}, document_sha256 = ${sha}, version = version + 1, updated_at = now()
+      where id = ${id} returning *`;
+    await tx`select set_config('inout.invoice_reedit', '', true)`;
+    const { xml, hash } = await submissionXml(tx, saved);
+    const input = fa3InputFromInvoice(saved, { number: orig.number, issueDate: correction.originalIssueDate, ksefNumber: accepted.ksef_number });
+    // Both historical encodings are known: no rate, or the correction's old rate on every line.
+    if (sub.xml !== buildFa3Xml({ ...input, exchangeRate: undefined }) && sub.xml !== buildFa3Xml({ ...input, exchangeRate: previousFx.rate }))
+      throw fail("conflict", "The frozen XML differs from this correction beyond the exchange rate", 409, { field: "xmlSha256" });
+    await tx`insert into correction_fx_repairs (submission_id, source, invoice_version, not_sent, previous_rate, previous_table_no, previous_fx_date,
+      previous_buyer_accounts_for_tax, previous_xml, previous_xml_sha256_b64, previous_document_html, previous_document_sha256,
+      original_rate, original_table_no, original_fx_date, buyer_accounts_for_tax, xml_sha256_b64, document_sha256)
+      values (${sub.id}, ${opts.source}, ${inv.version}, ${review.notSent}, ${previousFx.rate}, ${previousFx.tableNo}, ${previousFx.date},
+        ${inv.buyer_accounts_for_tax}, ${sub.xml}, ${sub.xml_sha256_b64}, ${inv.document_html}, ${inv.document_sha256},
+        ${fx.rate}, ${fx.tableNo}, ${fx.date}, ${decision}, ${hash}, ${sha})`;
+    await tx`update ksef_submissions set xml = ${xml}, xml_sha256_b64 = ${hash}, updated_at = now() where id = ${sub.id}`;
+    await recordEvent(tx, id, "edited", opts.source);
+    await recordEvent(tx, id, "restored", opts.source);
   });
 }
 
@@ -880,6 +1023,8 @@ export async function invoiceDetail(db: Db, id: string) {
     language: inv.language,
     splitPayment: inv.split_payment as boolean,
     buyerAccountsForTax: (inv.buyer_accounts_for_tax ?? inv.reviewed_buyer_tax ?? null) as boolean | null,
+    legacyTaxReview: !inv.ksef_state && inv.kind === "correction" && inv.status === "issued" &&
+      reverseChargeFor(totals, inv.buyer_accounts_for_tax) === null && await legacyUsdCorrection(db, inv),
     beforeHasNpI: hasNpI(before),
     correctionBaseHasNpI: hasNpI(correctionBase),
     saleKind: inv.sale_kind as SaleKind,

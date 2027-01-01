@@ -75,7 +75,7 @@
     }
   }
   const SETTLE: Record<string, [string, string]> = { unpaid: ["Nieopłacona", "b-orange"], partially_paid: ["Częściowo", "b-blue"], paid: ["Opłacona", "b-green"], nothing_due: ["Brak należności", "b-gray"] };
-  const KSEF: Record<string, [string, string]> = { not_sent: ["", ""], queued: ["KSeF: w kolejce", "b-blue"], submitted: ["KSeF: wysłana", "b-blue"], accepted: ["KSeF ✓", "b-green"], rejected: ["KSeF: odrzucona", "b-red"], needs_reconciliation: ["KSeF: wymaga uwagi", "b-orange"] };
+  const KSEF: Record<string, [string, string]> = { not_sent: ["", ""], queued: ["KSeF: w kolejce", "b-blue"], submitted: ["KSeF: wysłana", "b-blue"], accepted: ["KSeF ✓", "b-green"], rejected: ["KSeF: odrzucona", "b-red"], closed_unaccepted: ["KSeF: bez przyjęcia", "b-gray"], needs_reconciliation: ["KSeF: wymaga uwagi", "b-orange"] };
   const tile = (i: any) => (i.status === "draft" ? MISC.draft : i.kind === "correction" ? MISC.correction : i.settlementStatus === "paid" ? MISC.paid : MISC.doc);
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw" }).format(new Date());
   const isOverdue = (i: any) => isOpen(i) && !!i.dueDate && i.dueDate < today;
@@ -99,8 +99,9 @@
     { id: "pending", label: "W drodze" },
     { id: "problem", label: "Wymaga uwagi" },
     { id: "not_sent", label: "Niewysłane" },
+    { id: "closed_unaccepted", label: "Zamknięte bez przyjęcia" },
   ];
-  const ksefGroup = (k: string) => (k === "accepted" ? "accepted" : k === "queued" || k === "submitted" ? "pending" : k === "rejected" || k === "needs_reconciliation" ? "problem" : "not_sent");
+  const ksefGroup = (k: string) => (k === "accepted" || k === "closed_unaccepted" ? k : k === "queued" || k === "submitted" ? "pending" : k === "rejected" || k === "needs_reconciliation" ? "problem" : "not_sent");
   const PAGE_SIZES = [10, 20, 50];
   let q = $state("");
   let buyer = $state("");
@@ -229,7 +230,12 @@
                 <span class="footnote sec ellip" style="display:block">{i.buyerName} · {i.issueDate}</span>
               </button>
               <span class="num">{money(i.amountDueMinor ?? 0, i.currency)}</span>
-              <button class="btn secondary" onclick={() => restore(i.id)} data-testid="restore-row">Przywróć</button>
+              {#if i.kind === "correction" && i.currency === "USD" && i.ksefState === "queued"}
+                <!-- Only the detail has both rates and the pre-send cancellation record. -->
+                <button class="btn secondary" onclick={() => go(`invoices/${i.id}`)} data-testid="review-restore">Sprawdź kurs</button>
+              {:else}
+                <button class="btn secondary" onclick={() => restore(i.id)} data-testid="restore-row">Przywróć</button>
+              {/if}
             </div>
           {:else}
           <button class="row" onclick={() => go(`invoices/${i.id}`)}>
